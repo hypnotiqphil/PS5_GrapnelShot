@@ -57,6 +57,18 @@ inline std::unordered_set<uint64_t> parse(const std::string& text, uint32_t vend
     return keys;
 }
 
+/// (grapnel) Whether a fault is written to the file, for later runs too, or kept for this run alone: on the PS5 the driver's
+/// compiler also faults when the console is nearly out of memory (a long session: 233 MiB free at the lowest and no free piece
+/// over 7 MiB when 17 programs faulted one after another in under a minute), and a program written then would stay out of every
+/// later run, its draws lost (a floor drawn as one flat colour) though it builds well with memory to spare. So a fault with less
+/// than low_mb of memory free, or no free piece of low_piece_mb, stays in this run's quarantine only, and the next start asks the
+/// driver again. free_mb or piece_mb -1: not known (a PC): written, as before
+inline bool fault_lasts(int64_t free_mb, int64_t piece_mb, int64_t low_mb, int64_t low_piece_mb) {
+    if (free_mb >= 0 && free_mb < low_mb) return false;
+    if (piece_mb >= 0 && piece_mb < low_piece_mb) return false;
+    return true;
+}
+
 /// The programs kept out of the driver, and the gate that lets one build of a program at a time into it
 class Quarantine {
 public:

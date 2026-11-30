@@ -1404,6 +1404,27 @@ driver_faults::Quarantine& fault_quarantine() {
     });
     return q;
 }
+/// (grapnel) The free memory when a fault was caught, in MiB (the free direct memory and its largest piece on the PS5); -1 where
+/// not known (a PC). Under RX_VK_FAULT_LOW_MB (1024) or a largest piece under RX_VK_FAULT_LOW_PIECE_MB (64), the fault is kept
+/// for this run only (driver_faults::fault_lasts): the driver faults when the console is nearly out of memory too
+int64_t fault_low_mb() {
+    static const int64_t v = getenv("RX_VK_FAULT_LOW_MB") ? atoll(getenv("RX_VK_FAULT_LOW_MB")) : 1024;
+    return v;
+}
+int64_t fault_low_piece_mb() {
+    static const int64_t v = getenv("RX_VK_FAULT_LOW_PIECE_MB") ? atoll(getenv("RX_VK_FAULT_LOW_PIECE_MB")) : 64;
+    return v;
+}
+#if defined(__PROSPERO__)
+extern "C" int hos_ps5_memory_free(uint64_t* direct_mb, uint64_t* flexible_mb, uint64_t* largest_mb);   // (host/posix/ps5_platform.c)
+#endif
+void fault_free_mb(int64_t* free_mb, int64_t* piece_mb) {
+    *free_mb = *piece_mb = -1;
+#if defined(__PROSPERO__)
+    uint64_t direct = 0, flexible = 0, largest = 0;
+    if (hos_ps5_memory_free(&direct, &flexible, &largest)) *free_mb = (int64_t)direct, *piece_mb = (int64_t)largest;
+#endif
+}
 void driver_fault_note(uint64_t key) {
     static std::mutex mu;
     std::lock_guard lk(mu);
@@ -2987,9 +3008,19 @@ VkPipeline build_graphics(const Program& p, const NvnState& s, const Targets& at
             logf("vk: graphics pipeline for %016llx recovered with optimization disabled", (unsigned long long)p.key);
     }
     if (gated && fault_quarantine().end(p.key, r == kDriverFault)) {
-        logf("vk: the driver faulted building a pipeline of %016llx: that program is not asked of it again (%s)",
-             (unsigned long long)p.key, driver_faults_path().c_str());
-        driver_fault_note(p.key);
+        // (grapnel) written for later runs only when memory was not short: a fault with the console nearly out of memory is
+        // this run's alone (driver_faults::fault_lasts), and the next start asks the driver again
+        int64_t free_mb = -1, piece_mb = -1;
+        fault_free_mb(&free_mb, &piece_mb);
+        if (driver_faults::fault_lasts(free_mb, piece_mb, fault_low_mb(), fault_low_piece_mb())) {
+            logf("vk: the driver faulted building a pipeline of %016llx: that program is not asked of it again (%s)",
+                 (unsigned long long)p.key, driver_faults_path().c_str());
+            driver_fault_note(p.key);
+        } else {
+            logf("vk: the driver faulted building a pipeline of %016llx with memory short (%lld MiB free, largest piece %lld MiB): "
+                 "left out for this run only, asked again at the next start (RX_VK_FAULT_LOW_MB, RX_VK_FAULT_LOW_PIECE_MB)",
+                 (unsigned long long)p.key, (long long)free_mb, (long long)piece_mb);
+        }
     }
     if (cold && r == VK_PIPELINE_COMPILE_REQUIRED) return *cold = true, VK_NULL_HANDLE;
     if (part >= 0) {

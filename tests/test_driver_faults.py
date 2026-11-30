@@ -124,7 +124,22 @@ static void not_serial() {
     assert(q.begin(0xF1) == Quarantine::kFaulted && q.begin(0xF1, false) == Quarantine::kFaulted);
 }
 
+// (grapnel) a fault with memory short is this run's alone; with memory to spare, or memory not known (a PC), it is written
+static void short_memory_not_written() {
+    assert(driver_faults::fault_lasts(-1, -1, 1024, 64));        // (a PC: as before)
+    assert(driver_faults::fault_lasts(4300, 3600, 1024, 64));    // (a fault early in a session: a real one, kept)
+    assert(!driver_faults::fault_lasts(599, 7, 1024, 64));       // (the 80-minute session's faults: this run only)
+    assert(!driver_faults::fault_lasts(233, 200, 1024, 64));     // (free memory short)
+    assert(!driver_faults::fault_lasts(3000, 7, 1024, 64));      // (enough memory, but in pieces too small)
+    assert(driver_faults::fault_lasts(1024, 64, 1024, 64));      // (at the thresholds: kept)
+    assert(driver_faults::fault_lasts(10, 1, 0, 0));             // (RX_VK_FAULT_LOW_MB=0 and _PIECE_MB=0: every fault kept)
+    Quarantine q;   // (not written, it is still out of the driver for the rest of the run)
+    q.set_serial(false);
+    assert(q.end(0x77, true) && q.begin(0x77) == Quarantine::kFaulted);
+}
+
 int main() {
+    short_memory_not_written();
     file_lines();
     refused_after_fault();
     second_build_waits(true);
@@ -168,6 +183,15 @@ def main():
     calls = [m.start() for m in re.finditer(r"\b(?:guarded_graphics|graphics_with)\(", build)]
     assert calls and 0 <= i_begin < calls[0] and calls[-1] < i_end, (i_begin, calls, i_end)   # (the AMD retry too, #1747)
     assert "driver_fault_note(p.key)" in build[i_end:]
+    # (grapnel: written only when the fault lasts: memory not short when it was caught)
+    after = build[i_end:]
+    i_lasts = after.find("driver_faults::fault_lasts(free_mb, piece_mb, fault_low_mb(), fault_low_piece_mb())")
+    assert 0 < after.find("fault_free_mb(&free_mb, &piece_mb);") < i_lasts < after.find("driver_fault_note(p.key)"), \
+        "a fault is written for later runs without asking whether memory was short"
+    free_fn = draw[draw.index("void fault_free_mb(int64_t* free_mb, int64_t* piece_mb) {"):]
+    free_fn = free_fn[:free_fn.index("\n}\n")]
+    assert "*free_mb = *piece_mb = -1;" in free_fn and "#if defined(__PROSPERO__)" in free_fn and \
+        "hos_ps5_memory_free(&direct, &flexible, &largest)" in free_fn, "the free memory at a fault is not read on the console"
     assert re.search(r"kBusy\) return gate_busy = true, cold \? \(\*cold = true, VK_NULL_HANDLE\) : VK_NULL_HANDLE;", build), \
         "a busy program answers a cold probe as cold, and a quick build (which does not wait either) with none, both saying busy"
     # (#1747's retry without the optimizer followed the guard's VK_ERROR_UNKNOWN, which a fault was then: it still does)
@@ -190,8 +214,8 @@ def main():
         subprocess.run([args.cxx, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-I", str(ROOT / "gpu/vk"), str(source),
                         "-o", str(exe), "-pthread"], check=True)
         subprocess.run([str(exe)], check=True)
-    print("PASS: driver faults: a faulted program stays out of the driver, in this run and on this driver later; one build "
-          "of a program in the driver at a time")
+    print("PASS: driver faults: a faulted program stays out of the driver, in this run and on this driver later (not later "
+          "when memory was short); one build of a program in the driver at a time")
 
 
 if __name__ == "__main__":
