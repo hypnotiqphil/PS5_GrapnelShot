@@ -62,7 +62,12 @@ struct PipeEntry {
     std::atomic<bool> ready{false};
     std::atomic<VkPipeline> pipeline{0};
     std::atomic<unsigned char> how{0}, quick{0};
+    std::atomic<unsigned> area{0};       // (grapnel: the area it was last drawn in, vk_draw.cpp PR1)
+    std::atomic<bool> job_open{false};
 };
+// (grapnel: pipelines of areas left behind let go, vk_draw.cpp PR1: off here)
+std::atomic<unsigned> pr_area{0};
+int pr_keep() { return 0; }
 // (the census's first-use report, gpu/vk/vk_programs.h: off here)
 struct { bool on = false; void skipped() {} void pipeline(bool, bool) {} void pipeline_made(unsigned char) {} } use;
 struct { long long pipes_new = 0; } use_counters;

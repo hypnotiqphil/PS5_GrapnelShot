@@ -60,7 +60,7 @@ struct Program {
     uintptr_t compute_pipeline = 0;
     std::vector<uintptr_t> fallback_compute;
 };
-struct PipeEntry { uintptr_t pipeline = 0; std::atomic<bool> ready{false}; };
+struct PipeEntry { uintptr_t pipeline = 0; std::atomic<bool> ready{false}; std::atomic<bool> job_open{false}; };   // (grapnel: job_open, PR1)
 struct Job { Program* p = nullptr; PipeEntry* e = nullptr; };
 void check(bool ok) { if (!ok) std::abort(); }
 int main() {

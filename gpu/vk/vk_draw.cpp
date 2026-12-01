@@ -85,6 +85,7 @@
 #endif
 #include "vk_programs.h"
 #include "vk_pipelines.h"
+#include "pipe_areas.h"   // (grapnel: pipelines of areas left behind let go)
 #include "warm_bounded.h"
 #include "crash_markers.h"   // (the files that count the starts that crashed in a step: a close puts them back)
 #include "console_prepare.h"   // (ps5, lot 82: the console's own shader preparation's rules)
@@ -1325,8 +1326,41 @@ struct PipeEntry {
     std::atomic<VkPipeline> pipeline{VK_NULL_HANDLE};   // (a fast-linked one first, the worker's full build over it)
     std::atomic<uint8_t> how{0};   // (the census: how play made it, UseCounters::made_how; 0: before play, or not made)
     std::atomic<uint8_t> quick{0};   // (longshot: quick_pipeline's, before the full build: quick_pipe.h's kNone, kMaking, kTried)
+    std::atomic<uint32_t> area{0};       // (grapnel, PR1: the area it was last drawn in, pr_area)
+    std::atomic<bool> job_open{false};   // (grapnel, PR1: a worker's build of it is queued or running: not let go)
 };
 std::unordered_map<uint64_t, std::unique_ptr<PipeEntry>> pipelines;   // (the replay thread's)
+// (grapnel, from rimidalv333's Longshot Oberon, PR1) Pipelines of areas left behind let go (pipe_areas.h says how an area is
+// told and which leave). The sweep runs on the replay thread at its next pipeline lookup after an area is entered, not with the
+// parallel replay on (other threads' tables would hold what leaves); every thread's own tables (mine, pipe_fast) forget what
+// it let go at their next lookup (pr_epoch); each pipeline let go is destroyed once the GPU is past every recording made so far
+// (vk_retirement_value, pipeline_area_present). RX_VK_PIPE_AREAS=<n>: the areas a pipeline outlives undrawn (3 on the PS5,
+// where memory is short; off elsewhere, as before); 0 turns it off
+std::atomic<uint32_t> pr_area{0};
+std::atomic<uint32_t> pr_epoch{0};
+std::atomic<bool> pr_sweep_req{false};
+struct PrDead {
+    VkPipeline pl;
+    uint64_t after;
+};
+std::mutex pr_dead_mu;
+std::vector<PrDead> pr_dead;              // (pr_dead_mu)
+std::unordered_set<uint64_t> pr_gone;     // (the keys let go, until asked for again: the replay thread's, for the log's count)
+int64_t pr_let_go = 0, pr_again = 0;      // (the replay thread's)
+std::atomic<int64_t> pr_destroyed{0};
+int pr_keep() {
+    static const int k = [] {
+#if defined(__PROSPERO__)
+        constexpr int platform_default = 3;
+#else
+        constexpr int platform_default = 0;
+#endif
+        const int v = pipe_areas::keep_of(getenv("RX_VK_PIPE_AREAS"), platform_default);
+        if (v) logf("vk: pipelines not drawn in the last %d areas are let go at each new area (RX_VK_PIPE_AREAS; 0: kept)", v);
+        return v;
+    }();
+    return k;
+}
 // (longshot) Pipelines made ahead of their first draw by the load at a program's create call (vk_programs.cpp), by their keys.
 // `pipelines` is the replay's own and has no lock outside the parallel replay, so a background job puts what it made here and
 // the draw's lookup takes it the first time it asks for that key (graphics_pipeline)
@@ -2615,6 +2649,17 @@ uint64_t pipeline_key(const Program& p, const NvnState& s, const Targets& at, Vk
 bool predicted_key(uint64_t key);   // (the predicted pipelines' keys, below)
 void predicted_use(int how);
 PipeEntry* graphics_pipeline(const Program& p, const NvnState& s, const Targets& at, VkPrimitiveTopology topo, const uint8_t color_types[8]) {
+    static thread_local FlatMap<uint64_t, PipeEntry*> mine;   // (entries live as long as the cache, or until PR1 lets them go)
+    {   // (grapnel, PR1: a new area's sweep, on this thread; then this thread's tables forget what was let go)
+        static thread_local uint32_t pr_seen = 0;
+        if (pr_sweep_req.load(std::memory_order_relaxed)) [[unlikely]] pipeline_sweep();
+        const uint32_t ep = pr_epoch.load(std::memory_order_acquire);
+        if (ep != pr_seen) [[unlikely]] {
+            pr_seen = ep;
+            pipe_fast[0].on = pipe_fast[1].on = false;
+            mine.clear();
+        }
+    }
     // the key: what is baked into it (the rest is dynamic state)
     // (longshot: and which variant: p.key is the same for all the variants of a program by its textures' types, and a draw of
     // one ran another's shaders under its own descriptors)
@@ -2650,7 +2695,6 @@ PipeEntry* graphics_pipeline(const Program& p, const NvnState& s, const Targets&
         return e;
     };
     const uint64_t key = pipeline_key(p, s, at, topo);
-    static thread_local FlatMap<uint64_t, PipeEntry*> mine;   // (entries live as long as the cache)
     if (auto m = mine.find(key); m != mine.end()) return FINE_X(FC_PIPE_MAP, 1), remember(m->second);
     PROF_EXACT();   // (new to this thread, or new: rare, and a pipeline made can take milliseconds)
     ParLock lk;
@@ -2658,6 +2702,8 @@ PipeEntry* graphics_pipeline(const Program& p, const NvnState& s, const Targets&
     if (it != pipelines.end()) return remember(mine[key] = it->second.get());
     pcache_init();
     PipeEntry* e = pipelines.emplace(key, std::make_unique<PipeEntry>()).first->second.get();
+    e->area.store(pr_area.load(std::memory_order_relaxed), std::memory_order_relaxed);   // (grapnel, PR1)
+    if (!pr_gone.empty() && pr_gone.erase(key)) pr_again++;   // (grapnel, PR1: one let go, drawn again)
     if (kept_ready_n.load(std::memory_order_acquire)) {   // (made at its program's create call: ready, as one the precompile built)
         VkPipeline kept = VK_NULL_HANDLE;
         {
@@ -2714,10 +2760,17 @@ PipeEntry* graphics_pipeline(const Program& p, const NvnState& s, const Targets&
     auto job = std::make_shared<Job>();
     job->e = e, job->p = &p, job->s = s, job->at = at, job->topo = topo, job->cold[0] = cold[0], job->cold[1] = cold[1];
     job->predicted = predicted;
+    e->job_open.store(true, std::memory_order_release);   // (grapnel, PR1: not let go while its build is queued or running)
     jobs_push([job] {
         // (over a linked one or a quick one, which are left alone: draws recorded with them may still be on their way. Neither is
         // destroyed: nothing here knows when the recordings that read the handle are done on the GPU, so a replaced quick
         // pipeline stays for the session, one more per entry that got one, counted in quick_pipeline's log line)
+        // (grapnel, PR1: the entry closed on every way out of this job, after its last write to it; the cold libraries it
+        // queues read job->p, never the entry)
+        struct Close {
+            PipeEntry* e;
+            ~Close() { e->job_open.store(false, std::memory_order_release); }
+        } close{job->e};
         if (!program_cache_complete_graphics(*job->p)) {
             job->e->ready.store(true, std::memory_order_release);
             return;
@@ -2749,6 +2802,7 @@ PipeEntry* graphics_pipeline(const Program& p, const NvnState& s, const Targets&
     }, false, &e->ready, [job]() noexcept {
         // Keep a linked pipeline if one was already usable; otherwise null means the completed build failed.
         job->e->ready.store(true, std::memory_order_release);
+        job->e->job_open.store(false, std::memory_order_release);   // (grapnel, PR1)
     });   // (a draw that waits for it runs it at once if it is still queued: jobs_wait)
     return remember(e);
 }
@@ -8280,6 +8334,11 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
         }
         const int64_t pipes_new = use_counters.pipes_new;
         pe = graphics_pipeline(p, s, at, topo, types);
+        static const bool pr_on = pr_keep() != 0;
+        if (pr_on) {   // (grapnel, PR1: the area it was last drawn in)
+            const uint32_t a = pr_area.load(std::memory_order_relaxed);
+            if (pe->area.load(std::memory_order_relaxed) != a) pe->area.store(a, std::memory_order_relaxed);
+        }
         if (use.on) use.pipeline(pe->ready.load(std::memory_order_acquire), use_counters.pipes_new != pipes_new);
     }
     if (!pe->ready.load(std::memory_order_acquire)) {
@@ -12212,6 +12271,71 @@ void dry_mark_written(NvnState& s, bool compute, bool first) {
         }
 }
 
+/// (grapnel, PR1) The new area's sweep (pr_area, above), on the replay thread at its next pipeline lookup. Not with the parallel
+/// replay on (other threads' tables would hold what leaves), nor before the timeline gives a value past every recording made so
+/// far. Under note_mu: the precompile's workers put entries in the table under it (off on the PS5, but not left to chance)
+void pipeline_sweep() {
+    pr_sweep_req.store(false, std::memory_order_relaxed);
+    const int keep = pr_keep();
+    const uint32_t g = pr_area.load(std::memory_order_relaxed);
+    if (!keep || g < (uint32_t)keep || par_active.load(std::memory_order_relaxed)) return;
+    const uint64_t after = vk_retirement_value();
+    if (!after) return;
+    std::lock_guard nl(note_mu);
+    const size_t before = pipelines.size();
+    std::vector<PrDead> out;
+    for (auto it = pipelines.begin(); it != pipelines.end();) {
+        PipeEntry* e = it->second.get();
+        const VkPipeline pl = e->pipeline.load(std::memory_order_acquire);
+        if (!pipe_areas::let_go(e->area.load(std::memory_order_relaxed), g, keep, pl != VK_NULL_HANDLE,
+                                e->ready.load(std::memory_order_acquire), e->job_open.load(std::memory_order_acquire),
+                                e->quick.load(std::memory_order_relaxed) == quick_pipe::kMaking)) {
+            ++it;
+            continue;
+        }
+        try {
+            out.push_back({pl, after});
+            if (pr_gone.size() < 400000) pr_gone.insert(it->first);
+        } catch (const std::exception&) {
+            break;   // (no memory for the list: what is left stays, as before)
+        }
+        it = pipelines.erase(it);
+    }
+    if (out.empty()) return;
+    pr_let_go += (int64_t)out.size();
+    pr_epoch.fetch_add(1, std::memory_order_acq_rel);
+    {
+        std::lock_guard lk(pr_dead_mu);
+        pr_dead.insert(pr_dead.end(), out.begin(), out.end());
+    }
+    logf("vk: area %u: %zu pipelines not drawn in the last %d areas let go, %zu kept (%lld let go so far, %lld of them drawn "
+         "again and made again, %lld destroyed; RX_VK_PIPE_AREAS)", g, out.size(), keep, before - out.size(),
+         (long long)pr_let_go, (long long)pr_again, (long long)pr_destroyed.load());
+}
+/// (grapnel, PR1) Each present (vk_replay.cpp log_frame_stats): the area count (pr_area) and the let-go pipelines the GPU is
+/// done with destroyed
+void pipeline_area_present() {
+    if (!pr_keep()) return;
+    static pipe_areas::AreaDetector areas;
+    if (areas.present(st_draws, (int64_t)texture_made())) {
+        const uint32_t g = pr_area.fetch_add(1, std::memory_order_acq_rel) + 1;
+        pr_sweep_req.store(true, std::memory_order_release);
+        logf("vk: area %u entered (RX_VK_PIPE_AREAS)", g);
+    }
+    std::vector<VkPipeline> done;
+    {
+        std::lock_guard lk(pr_dead_mu);
+        if (pr_dead.empty()) return;
+        const uint64_t completed = vk_timeline_completed();
+        std::erase_if(pr_dead, [&](const PrDead& x) {
+            if (x.after > completed) return false;
+            done.push_back(x.pl);
+            return true;
+        });
+    }
+    for (VkPipeline pl : done) vkDestroyPipeline(dev.device, pl, nullptr);
+    pr_destroyed += (int64_t)done.size();
+}
 void draw_stats(int64_t* draws, int64_t* skipped, int64_t* dispatches, int64_t* pipes) {
     *draws = st_draws, *skipped = st_skipped, *dispatches = st_dispatches, *pipes = st_pipelines.load();
 }

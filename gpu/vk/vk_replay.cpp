@@ -4831,6 +4831,7 @@ uint64_t made_ring[32];
 int64_t made_ring_present = 0;
 void log_frame_stats() {
     log_slow_frame();
+    pipeline_area_present();   // (grapnel, PR1: an area entered, and the let-go pipelines the GPU is done with destroyed)
     made_ring[presents % 32] = texture_made();
     made_ring_present = presents;
     if (presents % 600 == 0) programs_census_log("play");
