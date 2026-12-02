@@ -221,7 +221,8 @@ class Api(unittest.TestCase):
         self.assertEqual(core.FLEXIBLE_MB, 580)
         self.assertTrue(os.path.isfile(os.path.join(core.DATA, "hookshot_env.txt")))
         with open(os.path.join(core.DATA, "skip.txt")) as f:
-            self.assertEqual(f.read(), "528c39df51bae6e5\n")
+            # (grapnel: empty since the Lost Woods enemy's body, 528c39df51bae6e5, is prepared on the PC instead of left out)
+            self.assertEqual(f.read(), "")
         with open(os.path.join(core.DATA, "hookshot_env.txt")) as f:
             text = f.read()
         self.assertNotIn("LOG_UDP", text)   # (the public settings name no PC)
