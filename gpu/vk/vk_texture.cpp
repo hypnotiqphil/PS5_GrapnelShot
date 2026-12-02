@@ -67,6 +67,7 @@
 #include "keep_rendered.h"
 #include "load_peak.h"
 #include "tex_peaks.h"
+#include "tex_reserve.h"   // (grapnel: the PS5's texture reserve, from Longshot Oberon)
 #include "guest_holes.h"
 #include "target_overlap.h"
 #include "tex_storage.h"
@@ -90,6 +91,26 @@ extern "C" int64_t hos_ps5_free_estimate;
 #endif
 
 namespace mkwvk {
+// (grapnel, from rimidalv333's Longshot Oberon) The texture reserve (tex_reserve.h): the last RX_VK_TEX_RESERVE_MB of the console's
+// free direct memory (1024) are the game's. 0: off; off the console (where the free memory is not measured): off
+uint64_t tex_reserve_bytes() {
+#if defined(__PROSPERO__)
+    static const uint64_t v = (uint64_t)std::max(0, getenv("RX_VK_TEX_RESERVE_MB") ? atoi(getenv("RX_VK_TEX_RESERVE_MB")) : 1024) << 20;
+    return v;
+#else
+    return 0;
+#endif
+}
+/// (grapnel) The free direct memory in bytes as the console last counted it (hos_ps5_free_estimate: measured every 50 ms and kept
+/// up by every allocation since); -1 where not known
+int64_t tex_free_now() {
+#if defined(__PROSPERO__)
+    return __atomic_load_n(&hos_ps5_free_estimate, __ATOMIC_RELAXED);
+#else
+    return -1;
+#endif
+}
+static std::atomic<uint64_t> tex_pressed_n{0}, tex_restored_n{0};   // (grapnel: made smaller; made again at their own size)
 uint64_t gpu_completed_now();   // (vk_replay.cpp: the replay's timeline as the GPU has it now; the staging below)
 namespace {
 
@@ -3057,6 +3078,22 @@ Texture* create(const Key& key, const nvn_tex* t, VkFormat vf, bool astc, int bw
         while (!x.sparse && astc && x.skip + 1 < x.levels && bytes_at(x.skip) > skip_from &&
                (std::max(x.width, x.height) >> x.skip) > max_dim)
             x.skip++;
+        // (grapnel, the texture reserve: memory short, a new decoded ASTC texture made smaller for now; tex_reserve.h. Not a render
+        // target's, not a sparse one)
+        if (astc && !x.sparse && !as_target && tex_reserve_bytes()) {
+            const int64_t free_now = tex_free_now();
+            const uint32_t cap = free_now < 0 ? 0 : tex_reserve::cap((uint64_t)free_now, tex_reserve_bytes());
+            const uint32_t extra = tex_reserve::extra_skip(x.width, x.height, x.levels, x.skip, cap, x.layers == 1);
+            if (extra) {
+                x.skip += extra, x.pressed = true;
+                const uint64_t n = ++tex_pressed_n;
+                if (n <= 5 || n % 200 == 0)
+                    logf("vk: memory short (%lld MiB free, %llu kept for the game): new ASTC textures made at %u texels at most "
+                         "for now (%llu so far, %llu made again at their own size; RX_VK_TEX_RESERVE_MB)", (long long)(free_now >> 20),
+                         (unsigned long long)(tex_reserve_bytes() >> 20), cap, (unsigned long long)n,
+                         (unsigned long long)tex_restored_n.load());
+            }
+        }
         while (!x.sparse && x.skip + 1 < x.levels && bytes_at(x.skip) > max_bytes) x.skip++;
         if (x.skip) {
             static int logged;
@@ -5635,7 +5672,9 @@ void texture_frame(uint64_t completed) {
     // for what 60 presents had not used, never came to them (19 presents in the last 2.9 s). A texture made lately is one
     // the load made ahead of its first draw: evicted, it would only be made again. RX_VK_EVICT_PRESSURE_TEST=1: as if the
     // memory were always short (off the console, where there is no such count)
-    static const int64_t pressure_mb = getenv("RX_VK_EVICT_PRESSURE_MB") ? std::max(0, atoi(getenv("RX_VK_EVICT_PRESSURE_MB"))) : 0;
+    // (grapnel: unset, the console's texture reserve, so old textures go under it too, as Longshot Oberon's do; 0: off, as before)
+    static const int64_t pressure_mb = getenv("RX_VK_EVICT_PRESSURE_MB") ? std::max(0, atoi(getenv("RX_VK_EVICT_PRESSURE_MB")))
+                                                                         : (int64_t)(tex_reserve_bytes() >> 20);
     static const bool pressure_test = env_on("RX_VK_EVICT_PRESSURE_TEST");
     int64_t pressure_free_mb = -1;
 #ifdef __PROSPERO__
@@ -6393,6 +6432,31 @@ void texture_frame(uint64_t completed) {
                  (unsigned long long)(keep_gave_b >> 20), (unsigned long long)keep_offs,
                  (unsigned long long)(st_remade_n[0] + st_remade_n[1]),
                  (unsigned long long)((st_remade_bytes[0] + st_remade_bytes[1]) >> 20));
+        }
+    }
+    // (grapnel, the texture reserve) the textures made smaller while memory was short, let go a few at a time once there is room
+    // again (tex_reserve::restore_room), the most recently used first, so the next draw makes each at its own size. After the keep
+    // rule above, which would hold them (they are recent and memory is roomy). Not one the GPU wrote, one finalized, or one
+    // recorded work may still read
+    if (tex_reserve_bytes()) {
+        static const uint64_t room_line = tex_reserve::restore_room(getenv("RX_VK_RESTORE_ROOM_MB"), tex_reserve_bytes());
+        static const int restore_n = getenv("RX_VK_RESTORE_N") ? std::clamp(atoi(getenv("RX_VK_RESTORE_N")), 1, 32) : 4;
+        const int64_t free_now = tex_free_now();
+        if (free_now > 0 && (uint64_t)free_now > room_line) {
+            int n = 0;
+            for (auto it = order.rbegin(); it != order.rend() && n < restore_n; ++it) {
+                Texture* tex = it->second;
+                if (!tex->pressed || tex->gpu_written || tex->released || tex->last_value > completed) continue;
+                if (std::any_of(evict.begin(), evict.end(), [&](const Evict& e) { return e.tex == tex; })) continue;
+                evict.push_back({tex, false, false, false, false, false});
+                pending_bytes += tex->bytes + tex->pad;
+                n++;
+                const uint64_t r = ++tex_restored_n;
+                if (r <= 5 || r % 200 == 0)
+                    logf("vk: room again (%lld MiB free): the textures made smaller made again at their own size, %llu so far of "
+                         "%llu (RX_VK_RESTORE_ROOM_MB)", (long long)(free_now >> 20), (unsigned long long)r,
+                         (unsigned long long)tex_pressed_n.load());
+            }
         }
     }
     {   // (longshot) nor one whose storage another image was drawn into after its own last drawing (evict_reason.h's
