@@ -55,6 +55,11 @@ RX_VK_TARGET_POOL_KEEP=1
 RADV_PS5_SYNC_CS=1
 RX_VK_BATCH_MAX=1
 RADV_PS5_LATE_ALLOC=off
+# (grapnel, from rimidalv333's Longshot Oberon's NG1) the driver's NGG geometry path off: PS5_Mesa describes the GPU as GFX10.3, so
+# RADV compiles vertex work for NGG, which this GPU's GC 10.1.3 traits don't match (Oberon: GPU hangs on lit draws, gone with it
+# off, the frame rate unchanged). Tried here for a program the driver's compiler faults on with NGG (8d8acf47a9d2ab68: an enemy
+# drawn without its body). The PC's preparation reads this file too, so its cache is made the same way. Remove the line: NGG on
+RADV_DEBUG=nongg
 
 # ---- memory given back during play ----
 RX_VK_STAGING_KEEP_MB=64
