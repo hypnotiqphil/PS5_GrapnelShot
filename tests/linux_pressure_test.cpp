@@ -154,6 +154,9 @@ VkShaderModule make_module(const std::vector<uint32_t>& spirv, uint64_t program 
     return h;
 }
 
+// (grapnel, Longshot Oberon's HK1: vk_progcache.cpp's kept-context helpers, the cut functions' calls; here the stubs above)
+size_t zstd_compress_kept(void* dst, size_t cap, const void* src, size_t n, int level) { return ZSTD_compress(dst, cap, src, n, level); }
+size_t zstd_decompress_kept(void* dst, size_t cap, const void* src, size_t n) { return ZSTD_decompress(dst, cap, src, n); }
 #include "cache_functions.inc"
 
 } // namespace mkwvk

@@ -83,6 +83,9 @@ struct Texture {
     uint64_t made_frame = 0;  // (ps5) the present it was made in: new, the eviction under memory pressure leaves it
     bool pressed = false;     // (grapnel, the PS5's texture reserve: made smaller while memory was short, made again at its own
                               // size once there is room; tex_reserve.h, vk_texture.cpp)
+    bool first_small = false; // (grapnel, from Longshot Oberon's TP1: made small because its frame's new textures were past their
+                              // budget; made again at its own size on screen once the turn settles. tex_first.h, vk_texture.cpp)
+    uint32_t first_small_skip = 0;   // (grapnel: the levels that rule left out, for its size at its own size)
     uint64_t first_render_frame = 0;   // the present it was first rendered into in (0: never)
     uint64_t last_value = 0;  // the timeline value of the last submission that used it
     uint64_t bytes = 0;       // device memory it holds (the texels', or a sparse image's chunks)

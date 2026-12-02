@@ -102,7 +102,7 @@ def check_sources():
     i_rest = frame.index("tex_reserve::restore_room(")
     assert i_keep < i_rest, "the restore's choices would be held back by the keep rule"
     rest = frame[i_rest:frame.index("{   // (longshot) nor one whose storage another image", i_rest)]
-    assert "if (!tex->pressed || tex->gpu_written || tex->released || tex->last_value > completed) continue;" in rest
+    assert "if (!tex->pressed || tex->first_small || tex->gpu_written || tex->released || tex->last_value > completed) continue;" in rest
     assert "e.tex == tex" in rest, "a texture already chosen chosen twice"
     assert "evict.push_back({tex, false, false, false, false, false});" in rest, "a restore writes nothing back"
     assert "order.rbegin()" in rest and "n < restore_n" in rest

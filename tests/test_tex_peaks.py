@@ -27,7 +27,9 @@ NEEDLES = (
     'getenv("RX_VK_TARGET_POOL_TRIM") ? (uint64_t)std::max(1, atoi(getenv("RX_VK_TARGET_POOL_TRIM"))) : 16;',
     "n < tex_peaks::trim_most(pool_pressed, pool_bytes > cap, pool_trim_most());",
     # (the age, per texture, the pressure's own rule left alone)
-    "const uint64_t need = tex_peaks::need_unused(need_unused, burst_unused, burst && !pressed, !sweep, tex->gpu_written,\n"
+    # (grapnel, Longshot Oberon's TH1: the burst's shorter age only under the keep room, evict_slide.h; still never under pressure)
+    "const bool burst_short = burst && !pressed && !slide_roomy;",
+    "const uint64_t need = tex_peaks::need_unused(need_unused, burst_unused, burst_short, !sweep, tex->gpu_written,\n"
     "                                                     frame_no - tex->made_frame, burst_made ? burst_made : need_unused);",
     'getenv("RX_VK_EVICT_BURST_MADE") ? (uint64_t)std::max(0, atoi(getenv("RX_VK_EVICT_BURST_MADE"))) : 0;',
     "if (frame_no - last < need && !shifted) continue;",

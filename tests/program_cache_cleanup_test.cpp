@@ -130,6 +130,9 @@ struct { int64_t play_loads = 0, play_load_ns = 0; } census;
 std::atomic<bool> programs_in_play{false};
 void programs_load_wait(uint64_t) {}   // (the load at a program's create call, gpu/vk/vk_programs.cpp: none here)
 void module_id_learned(uint64_t, uint64_t, VkShaderModule) {}   // (shader module identifiers, vk_programs.cpp: none here)
+// (grapnel, Longshot Oberon's HK1: vk_progcache.cpp's kept-context helpers, the cut functions' calls; here the stubs above)
+size_t zstd_compress_kept(void* dst, size_t cap, const void* src, size_t n, int level) { return ZSTD_compress(dst, cap, src, n, level); }
+size_t zstd_decompress_kept(void* dst, size_t cap, const void* src, size_t n) { return ZSTD_decompress(dst, cap, src, n); }
 #include "cache_functions.inc"
 
 void save(uint64_t key, bool empty_second = false, int bad_answer = 0) {

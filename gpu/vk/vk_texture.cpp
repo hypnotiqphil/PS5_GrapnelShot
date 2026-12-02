@@ -68,6 +68,8 @@
 #include "load_peak.h"
 #include "tex_peaks.h"
 #include "tex_reserve.h"   // (grapnel: the PS5's texture reserve, from Longshot Oberon)
+#include "evict_slide.h"   // (grapnel: the eviction's slide with free memory, from Longshot Oberon)
+#include "tex_first.h"     // (grapnel: a turn's new textures small first, from Longshot Oberon)
 #include "guest_holes.h"
 #include "target_overlap.h"
 #include "tex_storage.h"
@@ -111,6 +113,23 @@ int64_t tex_free_now() {
 #endif
 }
 static std::atomic<uint64_t> tex_pressed_n{0}, tex_restored_n{0};   // (grapnel: made smaller; made again at their own size)
+// (grapnel, from Longshot Oberon's TP1-TP6) A turn's new textures small first (tex_first.h): RX_VK_TEX_FIRST_SMALL_MB of new decoded
+// ASTC textures a frame at their own size (24 on the console; 0: off), the rest of the frame's made small, and made again at their
+// own size on screen once the turn settles. Off the console: off unless set
+uint64_t tex_first_budget() {
+    static const uint64_t v = [] {
+        const char* e = getenv("RX_VK_TEX_FIRST_SMALL_MB");
+#if defined(__PROSPERO__)
+        return (uint64_t)(e ? std::max(0, atoi(e)) : 24) << 20;
+#else
+        return (uint64_t)(e ? std::max(0, atoi(e)) : 0) << 20;
+#endif
+    }();
+    return v;
+}
+static std::atomic<uint64_t> tf_frame{~0ull}, tf_bytes{0}, tf_small_n{0}, tf_restored_n{0}, tf_last_small{0};
+static std::mutex tf_mu;
+static std::unordered_map<uint64_t, uint64_t> tf_remaking;   // (game address -> guest size: let go to be made again at their own size)
 uint64_t gpu_completed_now();   // (vk_replay.cpp: the replay's timeline as the GPU has it now; the staging below)
 namespace {
 
@@ -3092,6 +3111,33 @@ Texture* create(const Key& key, const nvn_tex* t, VkFormat vf, bool astc, int bw
                          "for now (%llu so far, %llu made again at their own size; RX_VK_TEX_RESERVE_MB)", (long long)(free_now >> 20),
                          (unsigned long long)(tex_reserve_bytes() >> 20), cap, (unsigned long long)n,
                          (unsigned long long)tex_restored_n.load());
+            }
+        }
+        // (grapnel, from Longshot Oberon's TP1/TP2: tex_first.h) past the frame's budget of new textures, made small first. Not one
+        // made small for the memory just above, nor one let go to be made again at its own size (it skips the budget)
+        if (astc && !x.sparse && !as_target && !x.pressed && tex_first_budget()) {
+            bool remake = false;
+            {
+                std::lock_guard lk(tf_mu);
+                if (const auto it = tf_remaking.find(t->gpu); it != tf_remaking.end()) remake = true, tf_remaking.erase(it);
+            }
+            if (!remake) {
+                static const uint32_t tf_cap = tex_first::cap_of(getenv("RX_VK_TEX_FIRST_SMALL_CAP"));
+                if (tf_frame.exchange(frame_no, std::memory_order_relaxed) != frame_no) tf_bytes.store(0, std::memory_order_relaxed);
+                if (tex_first::past(tf_bytes.load(std::memory_order_relaxed), bytes_at(x.skip), tex_first_budget())) {
+                    const uint32_t extra = tex_reserve::extra_skip(x.width, x.height, x.levels, x.skip, tf_cap, x.layers == 1);
+                    if (extra) {
+                        x.skip += extra, x.first_small_skip = extra, x.first_small = x.pressed = true;
+                        tf_last_small.store(frame_no, std::memory_order_relaxed);
+                        const uint64_t n = ++tf_small_n;
+                        if (n <= 5 || n % 500 == 0)
+                            logf("vk: a frame's new textures past %llu MB: the rest made at %u texels at most first, at their own size "
+                                 "a few frames later (%llu so far, %llu made again; RX_VK_TEX_FIRST_SMALL_MB)",
+                                 (unsigned long long)(tex_first_budget() >> 20), tf_cap, (unsigned long long)n,
+                                 (unsigned long long)tf_restored_n.load());
+                    }
+                }
+                tf_bytes.fetch_add(bytes_at(x.skip), std::memory_order_relaxed);
             }
         }
         while (!x.sparse && x.skip + 1 < x.levels && bytes_at(x.skip) > max_bytes) x.skip++;
@@ -6274,8 +6320,62 @@ void texture_frame(uint64_t completed) {
     static const uint64_t pressure_new =
         getenv("RX_VK_EVICT_PRESSURE_NEW") ? (uint64_t)std::max(0, atoi(getenv("RX_VK_EVICT_PRESSURE_NEW"))) : 600;
     uint64_t pressure_gone = 0, pressure_bytes = 0;
+    // (grapnel, from Longshot Oberon's TH1: evict_slide.h) over the budget, with room, a texture is kept longer before it goes (by
+    // the free memory, in time rather than presents), a burst's shorter age only under the keep room, and a pass lets go of a few
+    // live textures at most. Not under memory pressure, in a sweep or for the compaction's hold. RX_VK_EVICT_SLIDE=0: as before
+    uint64_t slide_unused = min_unused;
+    bool slide_roomy = false, slide_cap = false;
+    uint64_t slide_cap_n = 0, slide_cap_b = 0;
+    static uint64_t slide_passes, slide_age_sum, slide_capped_passes, slide_held, slide_max_live, slide_told_at;
+    static evict_slide::Rate slide_rate;
+    {
+        static const bool slide_on = [] {
+            const char* e = getenv("RX_VK_EVICT_SLIDE");
+#if defined(__PROSPERO__)
+            return !e || atoi(e) != 0;
+#else
+            return e && atoi(e) != 0;   // (off the console the free memory is not counted: off)
+#endif
+        }();
+        static uint64_t rate_frame = 0;
+        static auto rate_t = std::chrono::steady_clock::now();
+        const auto now_t = std::chrono::steady_clock::now();
+        if (frame_no > rate_frame)
+            slide_rate.note(frame_no - rate_frame,
+                            std::chrono::duration_cast<std::chrono::nanoseconds>(now_t - rate_t).count());
+        rate_frame = frame_no, rate_t = now_t;
+        const int64_t free_now = tex_free_now();
+        if (slide_on && tex_reserve_bytes() && free_now >= 0 && !pressed && !sweep && evict_to == 0) {   // (evict_to: the compaction's hold has the pass)
+
+            static const uint64_t top = getenv("RX_VK_EVICT_KEEP_PRESENTS")
+                                            ? (uint64_t)std::max(1, atoi(getenv("RX_VK_EVICT_KEEP_PRESENTS"))) : 300;
+            static const uint64_t hi = evict_slide::keep_room(getenv("RX_VK_EVICT_KEEP_ROOM_MB"), tex_reserve_bytes());
+            const uint64_t lo = tex_reserve_bytes(), room = (uint64_t)free_now;
+            const double scale = evict_slide::rate_scale(slide_rate.per_s);
+            slide_unused = std::max(min_unused, evict_slide::scaled(evict_slide::keep_presents(room, lo, hi, min_unused, top), scale));
+            slide_roomy = room >= hi;
+            slide_cap = true;
+            static const uint64_t cap_n = getenv("RX_VK_EVICT_CAP_N") ? (uint64_t)std::max(1, atoi(getenv("RX_VK_EVICT_CAP_N"))) : 64;
+            static const uint64_t cap_b =
+                (uint64_t)(getenv("RX_VK_EVICT_CAP_MB") ? std::max(1, atoi(getenv("RX_VK_EVICT_CAP_MB"))) : 64) << 20;
+            slide_cap_n = cap_n, slide_cap_b = cap_b;
+            slide_passes++, slide_age_sum += slide_unused;
+            if (!slide_told_at || frame_no - slide_told_at >= 600) {
+                slide_told_at = frame_no;
+                logf("vk: over the budget, textures kept until unused for %llu presents now (%lld MiB free, %.0f presents a second; "
+                     "%llu at 30 fps at %llu MB and more, %llu at %llu MB and less; mean %llu over %llu passes); at most %llu textures "
+                     "or %llu MB a pass: %llu passes capped, %llu textures held back, most in one pass %llu (RX_VK_EVICT_SLIDE)",
+                     (unsigned long long)slide_unused, (long long)(free_now >> 20), slide_rate.per_s, (unsigned long long)top,
+                     (unsigned long long)(hi >> 20), (unsigned long long)min_unused, (unsigned long long)(lo >> 20),
+                     (unsigned long long)(slide_age_sum / std::max<uint64_t>(1, slide_passes)), (unsigned long long)slide_passes,
+                     (unsigned long long)cap_n, (unsigned long long)(cap_b >> 20), (unsigned long long)slide_capped_passes,
+                     (unsigned long long)slide_held, (unsigned long long)slide_max_live);
+            }
+        }
+    }
     const uint64_t need_unused =
-        pressed ? std::min(min_unused, pressure_unused) : sweep ? std::max<uint64_t>(120, min_unused) : min_unused;
+        pressed ? std::min(min_unused, pressure_unused) : sweep ? std::max<uint64_t>(120, min_unused) : slide_unused;
+    const bool burst_short = burst && !pressed && !slide_roomy;   // (grapnel: a burst's shorter age only under the keep room)
     const uint64_t need_dead = dead_targets ? std::min(need_unused, dead_min_unused) : need_unused;
     static uint64_t n_dead, b_dead, dead_logged_at;
     static uint64_t burst_early_n, burst_early_bytes;   // (ps5: what only the burst's shorter age let go, so far)
@@ -6297,6 +6397,7 @@ void texture_frame(uint64_t completed) {
             if (frame_no - last < need_unused && !shifted) continue;
             if (shifted || drawn_over(tex)) hold_dead += tex->bytes + tex->pad;
         }
+    uint64_t slide_live_n = 0, slide_live_b = 0, slide_held_now = 0;   // (grapnel, TH1: live ones chosen this pass; held back by the cap)
     for (auto& [last, tex] : order) {
         // (total_bytes can have drifted below the textures' sum (destroy_later clamps it): the chosen ones' bytes past it mean the
         // budget is met, not a wrapped difference that never is)
@@ -6305,7 +6406,7 @@ void texture_frame(uint64_t completed) {
             break;
         const bool shifted = drawn_over_shifted(tex);
         // (ps5: in a burst, a sampled texture may go sooner: RX_VK_EVICT_BURST_UNUSED above; not under memory pressure's own rule)
-        const uint64_t need = tex_peaks::need_unused(need_unused, burst_unused, burst && !pressed, !sweep, tex->gpu_written,
+        const uint64_t need = tex_peaks::need_unused(need_unused, burst_unused, burst_short, !sweep, tex->gpu_written,
                                                      frame_no - tex->made_frame, burst_made ? burst_made : need_unused);
         if (frame_no - last < need && !shifted) continue;   // (younger: only a dead transient target goes)
         const bool early = frame_no - last < need_unused && !shifted;   // (ps5: only the burst's shorter age lets it go)
@@ -6377,10 +6478,22 @@ void texture_frame(uint64_t completed) {
         // tiled pattern over the Deku Tree's planks and Hyrule Field's path, with a 16 GB card's textures at the 6 GB budget
         // (issue 386). RX_VK_EVICT_NO_FLUSH=1: not written back, as before)
         static const bool no_flush = env_on("RX_VK_EVICT_NO_FLUSH");
+        if (slide_cap && !by_hold && !overwritten) {   // (grapnel, Oberon's TH1: a live one past the pass's cap waits for the next)
+            if (evict_slide::cap_full(slide_live_n, slide_live_b, slide_cap_n, slide_cap_b)) {
+                slide_held_now++;
+                continue;
+            }
+            slide_live_n++, slide_live_b += tex->bytes + tex->pad;
+        }
         evict.push_back({tex, !no_flush && !overwritten && tex->gpu_written && !tex->released && flushable(*tex), shifted, overwritten,
                          for_pressure, early});
         pending_bytes += tex->bytes + tex->pad;
         if (by_hold && !overwritten) hold_live += tex->bytes + tex->pad;
+    }
+    if (slide_cap) {   // (grapnel, TH1's counts for its line)
+        slide_held += slide_held_now;
+        if (slide_held_now) slide_capped_passes++;
+        slide_max_live = std::max(slide_max_live, slide_live_n);
     }
     // (ps5, lot 63) RX_VK_EVICT_KEEP_FREE_MB (above): of the sampled textures the pass chose, the most recently used stay while
     // the free direct memory as the pass would leave it allows: tex_peaks.h's KeepRule and KeepPass. What the pass chose it chose
@@ -6434,6 +6547,39 @@ void texture_frame(uint64_t completed) {
                  (unsigned long long)((st_remade_bytes[0] + st_remade_bytes[1]) >> 20));
         }
     }
+    // (grapnel, from Longshot Oberon's TP3-TP6: tex_first.h) the textures a turn made small, made again at their own size once it
+    // settled and more than the reserve is free: those on screen now (drawn in the last 2 presents), the largest first, up to the
+    // frame's budget a pass. Not one the GPU wrote, one finalized, or one recorded work may still read
+    if (tex_first_budget()) {
+        static const uint64_t calm = getenv("RX_VK_TEX_FIRST_SMALL_CALM") ? (uint64_t)std::max(0, atoi(getenv("RX_VK_TEX_FIRST_SMALL_CALM"))) : 3;
+        static const uint64_t back = getenv("RX_VK_TEX_FIRST_SMALL_BACK_MB")
+                                         ? (uint64_t)std::max(1, atoi(getenv("RX_VK_TEX_FIRST_SMALL_BACK_MB"))) << 20
+                                         : tex_first_budget();
+        const int64_t free_now = tex_free_now();
+        if (tex_first::settled(frame_no, tf_last_small.load(std::memory_order_relaxed), calm) && free_now > 0 &&
+            (uint64_t)free_now > tex_reserve_bytes()) {
+            std::vector<Texture*> seen;
+            std::vector<uint64_t> own;
+            for (auto it = order.rbegin(); it != order.rend() && frame_no - it->first <= 2; ++it) {
+                Texture* tex = it->second;
+                if (!tex->first_small || tex->gpu_written || tex->released || tex->last_value > completed) continue;
+                if (std::any_of(evict.begin(), evict.end(), [&](const Evict& e) { return e.tex == tex; })) continue;
+                seen.push_back(tex);
+                own.push_back(tex_first::own_bytes(tex->width, tex->height, tex->layers, tex->first_small_skip));
+            }
+            for (size_t i : tex_first::pick_back(own, back)) {
+                Texture* tex = seen[i];
+                {
+                    std::lock_guard lk(tf_mu);
+                    tf_remaking[tex->gpu] = tex->guest_size;
+                    if (tf_remaking.size() > 4096) tf_remaking.clear();   // (never made again: not kept for ever)
+                }
+                evict.push_back({tex, false, false, false, false, false});
+                pending_bytes += tex->bytes + tex->pad;
+                tf_restored_n++;
+            }
+        }
+    }
     // (grapnel, the texture reserve) the textures made smaller while memory was short, let go a few at a time once there is room
     // again (tex_reserve::restore_room), the most recently used first, so the next draw makes each at its own size. After the keep
     // rule above, which would hold them (they are recent and memory is roomy). Not one the GPU wrote, one finalized, or one
@@ -6446,7 +6592,7 @@ void texture_frame(uint64_t completed) {
             int n = 0;
             for (auto it = order.rbegin(); it != order.rend() && n < restore_n; ++it) {
                 Texture* tex = it->second;
-                if (!tex->pressed || tex->gpu_written || tex->released || tex->last_value > completed) continue;
+                if (!tex->pressed || tex->first_small || tex->gpu_written || tex->released || tex->last_value > completed) continue;   // (first_small: below)
                 if (std::any_of(evict.begin(), evict.end(), [&](const Evict& e) { return e.tex == tex; })) continue;
                 evict.push_back({tex, false, false, false, false, false});
                 pending_bytes += tex->bytes + tex->pad;
@@ -6585,7 +6731,7 @@ void texture_frame(uint64_t completed) {
             const uint64_t b = t->bytes + t->pad, a = frame_no - t->last_frame;
             by_age[t->gpu_written ? 1 : 0][a < 8 ? 0 : a < 20 ? 1 : a < 60 ? 2 : 3] += b;
             if (a < 8) continue;
-            const uint64_t need = tex_peaks::need_unused(need_unused, burst_unused, burst && !pressed, !sweep, t->gpu_written,
+            const uint64_t need = tex_peaks::need_unused(need_unused, burst_unused, burst_short, !sweep, t->gpu_written,
                                                          frame_no - t->made_frame, burst_made ? burst_made : need_unused);
             if (t->last_value > completed) in_work += b;
             else if (t->gpu_written && !t->released) kept_drawn += b;

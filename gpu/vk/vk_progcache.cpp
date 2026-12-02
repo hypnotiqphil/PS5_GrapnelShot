@@ -34,6 +34,28 @@
 #include <vector>
 
 #include "zstd.h"
+namespace mkwvk {
+// (grapnel, from Longshot Oberon's HK1) RX_VK_HEAP_KEEP (on; =0 off): zstd's contexts kept by each thread, not made and freed by
+// every ZSTD_compress / ZSTD_decompress (a compress context is ~0.5 MB, a decompress one ~160 KB). Each program read from the
+// program cache packs its SPIR-V: an area's first view reads hundreds (588 by 45 s, 1313 by 102 s in one session) on the replay
+// thread, each a context made and freed, and the heap left with holes between the programs' long-lived blocks
+bool heap_keep_on() {
+    static const bool v = [] { const char* e = getenv("RX_VK_HEAP_KEEP"); return !e || atoi(e) != 0; }();
+    return v;
+}
+size_t zstd_compress_kept(void* dst, size_t cap, const void* src, size_t n, int level) {
+    if (!heap_keep_on()) return ZSTD_compress(dst, cap, src, n, level);
+    static thread_local ZSTD_CCtx* c = ZSTD_createCCtx();
+    if (!c) return ZSTD_compress(dst, cap, src, n, level);
+    return ZSTD_compressCCtx(c, dst, cap, src, n, level);
+}
+size_t zstd_decompress_kept(void* dst, size_t cap, const void* src, size_t n) {
+    if (!heap_keep_on()) return ZSTD_decompress(dst, cap, src, n);
+    static thread_local ZSTD_DCtx* d = ZSTD_createDCtx();
+    if (!d) return ZSTD_decompress(dst, cap, src, n);
+    return ZSTD_decompressDCtx(d, dst, cap, src, n);
+}
+}   // namespace mkwvk
 
 #include "shader_recompiler/shader_info.h"
 #include "longshot_env.h"
@@ -397,7 +419,7 @@ void program_cache_save(const Program& p, const std::vector<std::vector<uint32_t
     bool compressed_ok = false;
     if (disk_zstd && o.size() >= 256) {
         compressed.resize(ZSTD_compressBound(o.size()));
-        const size_t n = ZSTD_compress(compressed.data(), compressed.size(), o.data(), o.size(), 3);
+        const size_t n = zstd_compress_kept(compressed.data(), compressed.size(), o.data(), o.size(), 3);
         if (!ZSTD_isError(n) && n + 8 < o.size()) {
             compressed.resize(n);
             compressed_ok = true;
@@ -440,7 +462,7 @@ bool program_cache_payload(const uint8_t* stored, size_t stored_size, uint32_t k
     std::memcpy(&usize, stored, 8);
     if (usize < 4 || usize > (1ull << 31)) return false;
     plain.resize((size_t)usize);
-    const size_t n = ZSTD_decompress(plain.data(), plain.size(), stored + 8, stored_size - 8);
+    const size_t n = zstd_decompress_kept(plain.data(), plain.size(), stored + 8, stored_size - 8);
     if (ZSTD_isError(n) || n != plain.size()) return false;
     *payload = plain.data();
     *payload_size = plain.size();
@@ -500,7 +522,7 @@ VkShaderModule lazy_pack(Stage& st, const std::vector<uint32_t>& spirv, uint64_t
     // after, would leave a hole in the heap between the long-lived blocks each time)
     static thread_local std::vector<uint8_t> scratch;
     scratch.resize(ZSTD_compressBound(spirv.size() * 4));
-    const size_t n = ZSTD_compress(scratch.data(), scratch.size(), spirv.data(), spirv.size() * 4, 1);
+    const size_t n = zstd_compress_kept(scratch.data(), scratch.size(), spirv.data(), spirv.size() * 4, 1);
     if (ZSTD_isError(n)) return VK_NULL_HANDLE;
     auto p = std::make_shared<PackedSpirv>();
     p->words = spirv.size(), p->key = key;
@@ -514,7 +536,7 @@ VkShaderModule lazy_pack(Stage& st, const std::vector<uint32_t>& spirv, uint64_t
 VkShaderModule lazy_make(VkShaderModule tagged) {
     const PackedSpirv* p = lazy_of(tagged);
     std::vector<uint32_t> spirv(p->words);
-    const size_t got = ZSTD_decompress(spirv.data(), spirv.size() * 4, p->z.data(), p->z.size());
+    const size_t got = zstd_decompress_kept(spirv.data(), spirv.size() * 4, p->z.data(), p->z.size());
     if (ZSTD_isError(got) || got != spirv.size() * 4) return lazy_made_failed++, VK_NULL_HANDLE;
     VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
     ci.codeSize = spirv.size() * 4, ci.pCode = spirv.data();
