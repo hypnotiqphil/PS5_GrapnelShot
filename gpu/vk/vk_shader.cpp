@@ -1298,18 +1298,8 @@ uint64_t translator_stamp() {
     // (and what of the GPU the translator is told (make_profile): its warps' lanes and the driver's shuffle workaround, and
     // which stages it pins to 32 lanes, which keep the short path: profile_graphics. An explicit warp override bypasses
     // the pinned graphics profile even if the base profile already has the requested width)
-    // (grapnel) the task and mesh stages' pin counts only where those stages are the GPU's own: with the compute fallback they never
-    // run as such (their programs are compute ones), and the driver's answer for them changes with its NGG path (the PS5's
-    // RADV_DEBUG=nongg drops them from the stages it pins), which threw the whole program cache away for nothing. Counted as
-    // pinned then, which keeps the stamp every cache so far was made with. The translation itself: the fallback's task and mesh
-    // programs take profile_pinned (the compute stage's pin), never profile_graphics's task or mesh stage
     const uint32_t lanes[] = {profile().warp_size_potentially_larger_than_guest ? 1u : 0u, profile().max_subgroup_size,
-                              profile().has_broken_spirv_fragment_shuffle ? 1u : 0u,
-                              (uint32_t)dev.sg32_stages
-#if defined(__PROSPERO__)   // (grapnel: above; a PC's caches as they were)
-                                  | (dev.mesh_shader ? 0u : (uint32_t)(VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT))
-#endif
-                              ,
+                              profile().has_broken_spirv_fragment_shuffle ? 1u : 0u, (uint32_t)dev.sg32_stages,
                               getenv("RX_VK_WARP64") ? 1u : 0u,
                               // (and where the translation starts a storage binding: offsets are counted from there, so a cache
                               // made on a 16-aligned GPU is no use on a 64-aligned one in the same folder, a laptop's two GPUs)

@@ -688,6 +688,21 @@ bool create_device() {
     // that write their vertices to buffers, drawn through an ordinary graphics pipeline. It needs buffer device addresses.
     dev.mesh_fallback = !dev.mesh_shader && f12.bufferDeviceAddress && !env_on("RX_VK_NO_MESH_FALLBACK");
     if (dev.mesh_fallback) logf("vk: no mesh shaders: task and mesh programs run as compute shaders (issue 640 fallback)");
+#if defined(__PROSPERO__)
+    // (grapnel) With no mesh shaders of its own, the task and mesh stages never run as such (their programs are compute ones,
+    // translated with the compute stage's pin: profile_pinned), so they count as pinned to 32 lanes whatever the driver says.
+    // With RADV_DEBUG=nongg the PS5's driver no longer lists them (requiredSubgroupSizeStages 0xf0 -> 0x30), and the program
+    // cache's stamp (vk_shader.cpp translator_stamp, which holds these stages) took the 1.4 GB of translated programs for another
+    // version's. Here and not in vk_shader.cpp: that file is in the shader stamp itself (nx2/translator_files.py), and a change
+    // there needs a new toolchain for the PC's preparation
+    if (!dev.mesh_shader && dev.sg32_stages) {
+        const VkShaderStageFlags task_mesh = VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT;
+        if ((dev.sg32_stages & task_mesh) != task_mesh)
+            logf("vk: subgroups: task and mesh stages counted as pinned to 32 lanes (%#x -> %#x): no mesh shaders, they run as compute",
+                 (unsigned)dev.sg32_stages, (unsigned)(dev.sg32_stages | task_mesh));
+        dev.sg32_stages |= task_mesh;
+    }
+#endif
     bool task_mesh_fallback = false;
 #ifdef _WIN32
     // (https://github.com/NotRexed/Hookshot/issues/996) AMD's RDNA 2 cards, Navi 21 to 23, can time out on task + mesh draws
