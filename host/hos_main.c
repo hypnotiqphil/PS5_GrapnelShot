@@ -2068,6 +2068,10 @@ static int game_main(int argc, char **argv) {
        it, and after longshot_env.txt, which may set HOS_OPTIONS_FILE; Linux's main chose it already: host/options_path.c) */
     hos_options_choose(argc, argv);
     {
+        void hos_oot_heap_test_init(void);   /* (grapnel, Longshot #2452 via Longshot Oberon: the heap test switches, before game threads start) */
+        hos_oot_heap_test_init();
+    }
+    {
         const char *protect_hearts = getenv("HOS_OOT_PROTECT_HEARTS");
         hos_oot_protect_hearts = protect_hearts && !strcmp(protect_hearts, "1");
     }
@@ -2625,6 +2629,7 @@ int main(int argc, char **argv) {
     hos_game_layout();   /* (the game folder's cache/ and logs/, before anything writes there, --prepare-shaders too: host/game_layout.c) */
     load_longshot_env();
     hos_options_choose(argc, argv);   /* (before the Discord status reads it, below: host/options_path.c) */
+    { void hos_oot_heap_test_init(void); hos_oot_heap_test_init(); }   /* (grapnel, Longshot #2452; idempotent) */
     driver_cache_room();
     driver_cache_folder();
     driver_env_choose();   /* (Linux's Steam Deck Game Mode variable; not on the console) */

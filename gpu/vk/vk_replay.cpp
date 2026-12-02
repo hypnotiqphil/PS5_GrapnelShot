@@ -225,10 +225,29 @@ void recording_wait(Recording& r) {
     r.submitted = false;
 }
 
+// (grapnel, Longshot #1994 through Longshot Oberon) RX_VK_REPLAYED_CACHE (on unless 0): read once, by replay_start before the
+// timeline is made and the renderer is given to the host (replayed_cache_on), so no thread reads it before it is set
+std::atomic<bool> replayed_cache{false};
+// (the timeline as any thread last read it here: it only goes up. Kept only while RX_VK_REPLAYED_CACHE is on, for the host's
+// question how far the replay is, get_replayed)
+std::atomic<uint64_t> completed_seen{0};
+/// RX_VK_REPLAYED_CACHE read and logged (replay_start: once, at the renderer's start, before the host can ask)
+bool replayed_cache_on() {
+    const char* e = getenv("RX_VK_REPLAYED_CACHE");
+    const bool on = !e || atoi(e) != 0;   // (Oberon ships it on, its tested PS5 value; upstream's default too)
+    replayed_cache.store(on, std::memory_order_relaxed);
+    logf("vk: the host's question how far the replay is answered from the timeline as last read: %s (RX_VK_REPLAYED_CACHE=0: "
+         "the driver asked at every call)", on ? "on" : "off");
+    return on;
+}
 uint64_t completed() {
     uint64_t v = 0;
     vkGetSemaphoreCounterValue(dev.device, timeline, &v);
     gt_seen_value(v);
+    if (replayed_cache.load(std::memory_order_relaxed)) {
+        uint64_t was = completed_seen.load(std::memory_order_relaxed);
+        while (v > was && !completed_seen.compare_exchange_weak(was, v, std::memory_order_relaxed)) {}
+    }
     return v;
 }
 // ---- (test) RX_VK_BATCH=1: the replay's submits held and sent as one vkQueueSubmit2 ----
@@ -3215,6 +3234,16 @@ void submit_job(std::vector<uint64_t>& handles, uint64_t value, uint64_t queue) 
 uint64_t get_replayed() {
     queue_flush_poll();
     const uint64_t hold = replayed_hold.load();
+    // (grapnel, Longshot #1994) The host asks this under its recordings' lock, held exclusively (host/nvn_native.c
+    // free_dead_copies, at every nvnCommandBufferAddControlMemory: 117 a frame in a CPU profile of Hyrule Field), to let go of
+    // the copies the GPU is past, and each answer was a call into the driver. It is answered from the timeline as it was last
+    // read (completed(): at every recording begun, every submit's memory work, every wait), and read here at the first call and
+    // every 64th after, so that it moves when nothing replays. A lower answer only keeps a copy the GPU is past a little longer.
+    // RX_VK_REPLAYED_CACHE=0: the driver asked at every call, as before
+    if (!hold && replayed_cache.load(std::memory_order_relaxed)) {
+        static std::atomic<uint32_t> asked{0};
+        if (asked.fetch_add(1, std::memory_order_relaxed) & 63) return completed_seen.load(std::memory_order_relaxed);
+    }
     return hold ? std::min(hold, completed()) : completed();
 }
 /// (longshot) Waits for the recording submission value f (or the recording of value f) was finished in, on the recordings'
@@ -7143,6 +7172,7 @@ uint32_t early_check_collect_begin() { return early_check_on() ? ++ec_full_begun
 bool replay_start() {
     menu_init();
     if (!memory_init() || !vma_init(instance_proc())) return false;
+    replayed_cache_on();   // (grapnel, #1994: once, before the timeline and the host's first question: see get_replayed)
     VkSemaphoreTypeCreateInfo ti{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
     ti.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
     VkSemaphoreCreateInfo tsi{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};

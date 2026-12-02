@@ -95,8 +95,12 @@ static void game_gpu_alloc(Ctx *c) {
     c->x[9] = 0xdead;
 }
 void hos_oot_gpu_alloc(Ctx *c, void (*game)(Ctx *));
-int hos_oot_heap_refuse(void);
-void hos_oot_heap_retry(Ctx *c, uint64_t heap, uint64_t size, uint64_t align, uint64_t lr);
+int hos_oot_heap_refuse(Ctx *c, uint64_t heap, uint64_t holder, uint64_t lr);
+void hos_oot_heap_retry(Ctx *c, uint64_t heap, uint64_t size, uint64_t align, uint64_t lr, uint64_t holder);
+void hos_oot_heap_rest_own(Ctx *c, uint64_t holder);
+void hos_oot_heap_rest_end(Ctx *c, uint64_t holder);
+void hos_oot_heap_test_init(void);
+#define REFUSE() hos_oot_heap_refuse(&c, H(0), 0, 0x80456910ull)   /* (a model buffer's place, no holder) */
 
 #define REQ 0x80030000ull
 static void request(Ctx *c, uint64_t heap, uint64_t count) {
@@ -116,6 +120,7 @@ static void reset(void) {
 }
 int main(int argc, char **argv) {
     Ctx c;
+    hos_oot_heap_test_init();
     recomp_store64(NULL, VT + 0x30, FN_TRY);
     recomp_store64(NULL, VT + 0x80, FN_FREE);
     strcpy((char *)mem + (NAME(7) - GUEST), "gsys::ModelResource(MatBlock)");
@@ -127,9 +132,9 @@ int main(int argc, char **argv) {
         hos_oot_gpu_alloc(&c, game_gpu_alloc);
         CHECK(!(c.x[0] & 1) && game_calls == 1 && !logs);
         c.x[0] = 0;
-        hos_oot_heap_retry(&c, H(0), 0x4198, 8, 0x80456910ull);
+        hos_oot_heap_retry(&c, H(0), 0x4198, 8, 0x80456910ull, 0);
         CHECK(c.x[0] == 0 && room[1] == 1 << 20);
-        CHECK(!hos_oot_heap_refuse());
+        CHECK(!REFUSE());
         puts("PASS: HOS_GPU_ALLOC_RETRY=0: the game's own call alone");
         return 0;
     }
@@ -138,9 +143,9 @@ int main(int argc, char **argv) {
         request(&c, H(0), 4);
         hos_oot_gpu_alloc(&c, game_gpu_alloc);
         CHECK(!(c.x[0] & 1) && game_calls == 0 && room[0] == 1 << 20 && room[1] == 1 << 20);
-        CHECK(hos_oot_heap_refuse() && !hos_oot_heap_refuse());
+        CHECK(REFUSE() && !REFUSE());
         c.x[0] = 0;
-        hos_oot_heap_retry(&c, H(0), 0x4198, 8, 0x80456910ull);
+        hos_oot_heap_retry(&c, H(0), 0x4198, 8, 0x80456910ull, 0);
         CHECK(c.x[0] == 0 && room[1] == 1 << 20);
         puts("PASS: HOS_GPU_ALLOC_RETRY=0 with HOS_GPU_ALLOC_TEST_FAIL=1: the failure the game crashes on, not tried again");
         return 0;
@@ -155,7 +160,7 @@ int main(int argc, char **argv) {
             if (k < 2) CHECK(room[0] == named && room[1] == parent - 0x400 && !sleeps);   /* (refused: made in the parent) */
             else CHECK(room[0] == named - 0x400 && game_calls == 1);                 /* (then the game's own again) */
         }
-        CHECK(hos_oot_heap_refuse() && hos_oot_heap_refuse() && !hos_oot_heap_refuse());
+        CHECK(REFUSE() && REFUSE() && !REFUSE());
         puts("PASS: HOS_GPU_ALLOC_TEST_FAIL=2: two refused by their heap without a call, made by the retry, then as shipped");
         return 0;
     }
@@ -164,7 +169,7 @@ int main(int argc, char **argv) {
         request(&c, H(0), 4);
         hos_oot_gpu_alloc(&c, game_gpu_alloc);
         CHECK((c.x[0] & 1) && game_calls == 1 && !logs);
-        CHECK(hos_oot_heap_refuse() && !hos_oot_heap_refuse());
+        CHECK(REFUSE() && !REFUSE());
         puts("PASS: HOS_GPU_ALLOC_TEST_FAIL=0,1: the GPU memory as shipped, one model buffer refused");
         return 0;
     }
@@ -208,24 +213,52 @@ int main(int argc, char **argv) {
     for (int r = 1; r < 31; r++) c.x[r] = 0x1000 + r;
     c.n = 1, c.z = 0, c.c = 1, c.v = 0;
     Ctx before = c;
-    hos_oot_heap_retry(&c, H(0), 0x4198, 8, 0x80456910ull);
+    hos_oot_heap_retry(&c, H(0), 0x4198, 8, 0x80456910ull, 0);
     CHECK(c.x[0] >= 0x80080000ull && room[2] == (1 << 20) - 0x4198);
     for (int r = 1; r < 31; r++) CHECK(c.x[r] == before.x[r]);
     CHECK(c.n == 1 && c.z == 0 && c.c == 1 && c.v == 0);
     reset(), room[1] = 0x4198 + 0x1000;   /* (a parent without the margin is passed over) */
     c = before;
-    hos_oot_heap_retry(&c, H(0), 0x4198, 8, 0x80456910ull);
+    hos_oot_heap_retry(&c, H(0), 0x4198, 8, 0x80456910ull, 0);
     CHECK(c.x[0] == 0 && room[1] == 0x4198 + 0x1000);
     reset(), room[1] = 1 << 20;
     c = before;
-    hos_oot_heap_retry(&c, H(0), 0x4198, 8, 0x80456910ull);
+    hos_oot_heap_retry(&c, H(0), 0x4198, 8, 0x80456910ull, 0);
     CHECK(c.x[0] && room[1] == (1 << 20) - 0x4198);
     reset(), room[1] = 1 << 20;   /* (the second site, the +168 buffer, the same way) */
     c = before;
-    hos_oot_heap_retry(&c, H(0), 0x800, 8, 0x80456da4ull);
+    hos_oot_heap_retry(&c, H(0), 0x800, 8, 0x80456da4ull, 0);
     CHECK(c.x[0] && room[1] == (1 << 20) - 0x800);
-    CHECK(!hos_oot_heap_refuse());
+    CHECK(!REFUSE());
     puts("PASS: the model buffer from a full heap: made in its nearest parent with room, x0 alone changed");
+
+    /* (Longshot #2452) with the heaps' holder: the rest of the build is handed to the parent that had room, f_804566e0's two
+       reads of its heap get its own, and the last one puts it back in the holder (the GPU heap too, when it was the same) */
+#define HOLDER 0x80050000ull
+    reset(), room[1] = 1 << 22;   /* (room for the model's own heap, 1 MB, besides: the hand-over's rule) */
+    recomp_store64(NULL, HOLDER + 8, H(0)), recomp_store64(NULL, HOLDER + 16, H(0));
+    c = before;
+    hos_oot_heap_retry(&c, H(0), 0x4198, 8, 0x80456910ull, HOLDER);
+    CHECK(c.x[0] && recomp_load64(NULL, HOLDER + 8) == H(1) && recomp_load64(NULL, HOLDER + 16) == H(1));
+    hos_oot_heap_rest_own(&c, HOLDER);
+    CHECK(c.x[0] == H(0) && c.x[8] == FN_FREE);
+    hos_oot_heap_rest_end(&c, HOLDER);
+    CHECK(c.x[0] == H(0) && recomp_load64(NULL, HOLDER + 8) == H(0) && recomp_load64(NULL, HOLDER + 16) == H(0));
+    hos_oot_heap_rest_end(&c, HOLDER);   /* (once only) */
+    CHECK(recomp_load64(NULL, HOLDER + 8) == H(0));
+    /* (a parent without room for the model's whole heap besides: not used, nothing handed over) */
+    reset(), room[1] = 0x4198 + 0x3000;
+    recomp_store64(NULL, HOLDER + 8, H(0)), recomp_store64(NULL, HOLDER + 16, 0);
+    c = before;
+    hos_oot_heap_retry(&c, H(0), 0x4198, 8, 0x80456910ull, HOLDER);
+    CHECK(c.x[0] == 0 && recomp_load64(NULL, HOLDER + 8) == H(0));
+    /* (the other places (#2452): the 0x238-byte model object the same way) */
+    reset(), room[1] = 1 << 20;
+    c = before;
+    hos_oot_heap_retry(&c, H(0), 0x238, 8, 0x8044f670ull, 0);
+    CHECK(c.x[0] && room[1] == (1 << 20) - 0x238);
+    puts("PASS: (#2452) the rest of a build handed to the parent that had room, its own heap read and put back; the model "
+         "object tried again too");
     return 0;
 }
 '''
@@ -258,17 +291,32 @@ def main():
     a = p.parse_args()
 
     out, found = oot_patches.patch_heap_retry(LIFTED)
-    assert found == [2, 2], found
+    assert found == [2, 2, 0, 0], found
     assert out.count("hos_oot_gpu_alloc(c, f_80522050)") == 2
     assert "c->x[30] = 0x80dfe6a4ULL; f_80522050(c);" in out, "another caller of f_80522050 was changed"
     assert "void f_80522050(Ctx *__restrict A64_NOESC c) {" in out, "f_80522050 itself was changed"
     for lr in ("0x80456910ULL", "0x80456da4ULL"):
-        assert out.count("hos_oot_heap_retry(c, _hh, _hn, _ha, %s)" % lr) == 1, lr
+        assert out.count("hos_oot_heap_retry(c, _hh, _hn, _ha, %s, _ho)" % lr) == 1, lr
     assert out.count(oot_patches.GPU_ALLOC_DECL) == 1 and out.count(oot_patches.HEAP_ALLOC_DECL) == 1
-    assert oot_patches.patch_heap_retry(out) == (out, [2, 2]), "a second run changed the text"
+    assert oot_patches.patch_heap_retry(out) == (out, [2, 2, 0, 0]), "a second run changed the text"
     other = LIFTED.replace("0x80456910ULL", "0x80456914ULL").replace("0x80456da4ULL", "0x80456da8ULL") \
                   .replace("0x80456f1cULL", "0x80456f20ULL").replace("0x80457098ULL", "0x8045709cULL")
-    assert oot_patches.patch_heap_retry(other) == (other, [0, 0]), "another version's text was edited"
+    assert oot_patches.patch_heap_retry(other) == (other, [0, 0, 0, 0]), "another version's text was edited"
+    # (Longshot #2452) the other allocations and the two reads of the heap, each where the lift writes its call
+    more = "".join(oot_patches.HEAP_ALLOC_OLD % lr for lr, _ in oot_patches.OBJECT_ALLOC_SITES) + \
+        "".join(oot_patches.HEAP_ALLOC_OLD % lr for lr in oot_patches.REST_OWN_SITES + oot_patches.REST_END_SITES)
+    full = LIFTED.replace("void f_80dfe000(", more + "}\nvoid f_80dfe000(", 1).replace("    c->x[0] = 0x1ULL;", "    c->x[0] = 0x1ULL;", 1)
+    out2, found2 = oot_patches.patch_heap_retry(full)
+    assert found2 == [2, 2, 5, 2], found2
+    assert out2.count("hos_oot_heap_rest_own(c, ") == 1 and out2.count("hos_oot_heap_rest_end(c, ") == 1
+    assert oot_patches.patch_heap_retry(out2) == (out2, [2, 2, 5, 2]), "a second run changed the text"
+    # (a lift patched before #2452 is brought up to today's text in place)
+    v1 = LIFTED
+    for lr in oot_patches.HEAP_ALLOC_SITES:
+        v1 = v1.replace(oot_patches.HEAP_ALLOC_OLD % lr[0], oot_patches.HEAP_ALLOC_V1 % (lr[0], lr[0]), 1)
+    v1 = v1.replace('#include "a64.h"\n', '#include "a64.h"\n' + oot_patches.HEAP_ALLOC_V1_DECL, 1)
+    up, found3 = oot_patches.patch_heap_retry(v1)
+    assert found3 == [2, 2, 0, 0] and oot_patches.HEAP_ALLOC_V1_DECL not in up and "hos_oot_heap_refuse()" not in up, found3
     import inspect
     assert "patch_heap_retry(out) if protect_hearts else" in inspect.getsource(oot_patches.patch_file), \
         "the edits are made on builds other than the supported one"
