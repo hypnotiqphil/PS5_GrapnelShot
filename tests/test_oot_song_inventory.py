@@ -36,7 +36,7 @@ FIXTURE = r'''
 struct Ctx {};
 static std::map<std::string, int> pouch;
 static std::map<uint32_t, int> flags;
-static int pouch_reads, pouch_writes, flag_writes;
+static int pouch_reads, pouch_writes, flag_writes, direct_song_writes;
 static bool reject_flag_write;
 static void hos_log(const char *, ...) {}
 static int oot_pouch_count(Ctx *, const char *name) { ++pouch_reads; return pouch[name]; }
@@ -47,12 +47,23 @@ static int oot_gamedata_bool(Ctx *, uint32_t hash, int *value) {
     *value = i->second;
     return 1;
 }
-static int oot_gamedata_set_bool(Ctx *, uint32_t hash, int value) {
+static int oot_gamedata_set_bool(Ctx *, uint32_t, int) { ++direct_song_writes; return 0; }   // (songs never write in play alone)
+// (grapnel, Longshot #2326/#3089) the game's Bool setter: the change waits for the game's next update (update()), and is made
+// in play and in the save's copy, unless the value in play is that already (the game drops it whole)
+static std::map<uint32_t, int> saved_flags;
+static std::map<uint32_t, int> pending;
+static int queued_calls;
+static int oot_gamedata_set_bool_queued(Ctx *, uint32_t hash, int value) {
     const auto i = flags.find(hash);
     if (i == flags.end() || reject_flag_write) return 0;
-    i->second = value;
-    ++flag_writes;
+    pending[hash] = value;
+    ++queued_calls;
     return 1;
+}
+static void update() {
+    for (const auto& [hash, v] : pending)
+        if (flags[hash] != v) flags[hash] = v, saved_flags[hash] = v, ++flag_writes;
+    pending.clear();
 }
 static uint32_t rotate(uint32_t x, int n) { return x << n | x >> (32 - n); }
 static uint32_t flag_hash(const std::string& name) {
@@ -93,13 +104,19 @@ int main() {
         CHECK(oot_item_count(&c, name) == 0);
         CHECK(pouch_reads == 0);
         const int toggle = OOT_CHEAT_ITEM_ACTION + int(i) * 256 + 200;
+        saved_flags.clear(); pending.clear(); queued_calls = direct_song_writes = 0;
         oot_inventory_edit(&c, toggle);
-        CHECK(flags[own] == 1 && flags[other] == 1 && flag_writes == 1);
+        CHECK(flags[own] == 0 && queued_calls == 1);   // (nothing in play until the game's update: it would drop the change)
+        update();
+        CHECK(flags[own] == 1 && saved_flags[own] == 1 && flags[other] == 1 && flag_writes == 1);   // (the save keeps it)
         CHECK(oot_item_count(&c, name) == 1 && pouch_writes == 0);
         oot_inventory_edit(&c, toggle);
-        CHECK(flags[own] == 0 && flags[other] == 1 && flag_writes == 2);
+        update();
+        CHECK(flags[own] == 0 && saved_flags[own] == 0 && flags[other] == 1 && flag_writes == 2);
+        CHECK(direct_song_writes == 0);
         reject_flag_write = true;
         oot_inventory_edit(&c, toggle);
+        update();
         CHECK(flags[own] == 0 && flags[other] == 1 && flag_writes == 2 && pouch_writes == 0);
         reject_flag_write = false;
         oot_inventory_edit(&c, OOT_CHEAT_ITEM_ACTION + int(i) * 256 + 65);
@@ -117,7 +134,7 @@ int main() {
     CHECK(oot_item_count(&c, "Weapon_Sword_Kokiri") == 1);
     oot_inventory_edit(&c, OOT_CHEAT_ITEM_ACTION + int(sword) * 256 + 200);
     CHECK(pouch["Weapon_Sword_Kokiri"] == 0 && pouch_writes == 1);
-    std::puts("PASS: all 12 songs read and toggle their saved flags; ordinary inventory still uses the pouch");
+    std::puts("PASS: all 12 songs read and toggle their flags through the game's setter, so a save keeps them; ordinary inventory still uses the pouch");
 }
 '''
 

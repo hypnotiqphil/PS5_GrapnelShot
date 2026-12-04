@@ -886,6 +886,8 @@ static const unsigned char oot_item_kinds[] = {OOT_CHEAT_ITEMS(OOT_NO_SECTION, O
 static int oot_item_count(Ctx *c, const char *name);
 static int oot_gamedata_bool(Ctx *c, uint32_t hash, int *value);
 static int oot_gamedata_set_bool(Ctx *c, uint32_t hash, int value);
+static int oot_gamedata_set_bool_queued(Ctx *c, uint32_t hash, int value);
+static int oot_gamedata_set_bool_copies(Ctx *c, uint32_t hash, int value, int saved);
 static int oot_gamedata_string(Ctx *c, uint32_t hash, char *buf, size_t size);
 static int oot_event_playing(Ctx *c);
 
@@ -998,11 +1000,14 @@ static void oot_inventory_edit(Ctx *c, int action) {
     const uint32_t song = oot_song_flag(name);
     if (song) {
         if (op != 200 || have < 0) return;   /* songs have no editable quantity */
-        if (!oot_gamedata_set_bool(c, song, !have)) {
+        /* (grapnel, Longshot #2326/#3089) through the game's setter alone, so the save keeps it: the value in play written
+           here first would make the game drop the queued change and the save's copy with it */
+        if (!oot_gamedata_set_bool_queued(c, song, !have)) {
             hos_log("cheats: song %s: learned flag unavailable", name);
             return;
         }
-        hos_log("cheats: song %s %s (had %d, now %d)", name, have ? "relocked" : "unlocked", have, oot_item_count(c, name));
+        hos_log("cheats: song %s %s (had %d, from the game's next update; the save keeps it)", name,
+                have ? "relocked" : "unlocked", have);
         return;
     }
     char alias[64];
@@ -1330,8 +1335,28 @@ static int oot_teleport(Ctx *c, uint64_t actor, unsigned index) {
 }
 
 /* Writes a GameData bool directly: GameDataMgr+32 is the (hash, index) table (+44 its size), the bools are 24-byte
-   entries at GameDataMgr+24 (+16 their count) with the value at +22, as f_8022d9c0 reads them. 1 when found. */
-static int oot_gamedata_set_bool(Ctx *c, uint32_t hash, int value) {
+   entries at GameDataMgr+24 (+16 their count) with the value at +22, as f_8022d9c0 reads them. 1 when found.
+   (grapnel, Longshot #3107/#1411) saved: the save's copy at +23 written too, so a save made after it keeps the value: the
+   value in play alone was changed before, and every save then held the old one (Switch age: an adult saved as a child) */
+static int oot_gamedata_set_bool_copies(Ctx *c, uint32_t hash, int value, int saved);
+static int oot_gamedata_set_bool(Ctx *c, uint32_t hash, int value) { return oot_gamedata_set_bool_copies(c, hash, value, 0); }
+/* (grapnel, Longshot #2326/#3089) The game's own Bool setter (f_806a2b20: mgr, value, hash), as the teleport's minimap flag
+   uses it: it queues the value in play and the save's copy for the game's next update. Alone: the game drops a queued
+   change the value in play already equals, and the save's copy with it, so nothing is written here first. 1 when the
+   flag is there and the setter was called; 0: neither the setter nor the flag (another game build), nothing changed */
+static int oot_gamedata_set_bool_queued(Ctx *c, uint32_t hash, int value) {
+    int now = 0;
+    if (!oot_gamedata_bool(c, hash, &now)) return 0;
+    A64Fn set_bool = a64_lookup(0x806a2b20ULL);
+    const uint64_t mgr = oot_singleton(c, OOT_GAMEDATA_SLOT);
+    if (!set_bool || !mgr) return 0;
+    const Ctx saved = *c;
+    c->x[0] = mgr, c->x[1] = value ? 1 : 0, c->x[2] = hash;
+    set_bool(c);
+    *c = saved;
+    return 1;
+}
+static int oot_gamedata_set_bool_copies(Ctx *c, uint32_t hash, int value, int saved) {
     const uint64_t mgr = oot_singleton(c, OOT_GAMEDATA_SLOT);
     if (!mgr) return 0;
     const uint64_t table = recomp_load64(c, mgr + 32);
@@ -1344,6 +1369,7 @@ static int oot_gamedata_set_bool(Ctx *c, uint32_t hash, int value) {
         const uint32_t index = recomp_load32(c, table + slot * 8ULL + 4), count = recomp_load32(c, mgr + 16);
         if (index >= count) return 0;
         recomp_store8(c, recomp_load64(c, mgr + 24) + index * 24ULL + 22, value ? 1 : 0);
+        if (saved) recomp_store8(c, recomp_load64(c, mgr + 24) + index * 24ULL + 23, value ? 1 : 0);   /* (the save's copy) */
         return 1;
     }
     return 0;
@@ -1370,7 +1396,10 @@ static int oot_toggle_age(Ctx *c, uint64_t actor) {
             break;
         }
     }
-    if (!oot_gamedata_set_bool(c, 0xcea220d3u, !child)) {
+    /* (grapnel, Longshot #3107) the value in play and the save's copy: the teleport below reads the one in play to load the
+       other age's map, and a save made after it keeps the new age (before, Ganon's Castle loaded an adult saved there as a
+       child, in the adult's sword and shield) */
+    if (!oot_gamedata_set_bool_copies(c, 0xcea220d3u, !child, 1)) {
         hos_log("cheats: age toggle: could not write Sequence_IsChildhood");
         teleport.why = "Link's age could not be written (Sequence_IsChildhood)", teleport.banc = NULL;
         return 0;
@@ -1378,7 +1407,7 @@ static int oot_toggle_age(Ctx *c, uint64_t actor) {
     hos_log("cheats: age toggle: %s -> %s, reloading via destination %u (current map \"%s\")",
             child ? "child" : "adult", child ? "adult" : "child", target, current);
     if (!oot_teleport(c, actor, target)) {
-        oot_gamedata_set_bool(c, 0xcea220d3u, child);
+        oot_gamedata_set_bool_copies(c, 0xcea220d3u, child, 1);
         hos_log("cheats: age toggle undone, the map change was not requested");
         return 0;
     }

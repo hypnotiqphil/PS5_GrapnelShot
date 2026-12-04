@@ -294,11 +294,81 @@ int hos_fs_save_root(char *out, size_t cap) {
     return have;
 }
 
+/* (grapnel) Save backups: the first time a profile's save folder is mounted in a run, before the game writes to it, a copy of
+   it goes to <user>\save_backup\<uid>\1, the one before to 2, and so on: HOOKSHOT_SAVE_BACKUPS of them (3; 0: none). The
+   game writes its saves in place (its Commit is nothing here), so a run closed in the middle of a save (the PS button)
+   can leave one cut short; the copy from the start of that run, and the two runs before it, are then there to put back by
+   hand (the file manager: copy 1's files over the save folder). A save over 256 MB is not copied. The PC as the console */
+static int backup_tree(const char *from, const char *to, int copy, uint64_t *bytes) {   /* copy: from to to; else delete from */
+    char pat[HOS_FS_PATH], a[HOS_FS_PATH], b[HOS_FS_PATH] = "";
+    snprintf(pat, sizeof pat, "%s\\*", from);
+    WIN32_FIND_DATAA fd;
+    HANDLE f = FindFirstFileA(pat, &fd);
+    if (copy) CreateDirectoryA(to, NULL);
+    int ok = 1;
+    if (f != INVALID_HANDLE_VALUE) {
+        do {
+            if (!strcmp(fd.cFileName, ".") || !strcmp(fd.cFileName, "..")) continue;
+            snprintf(a, sizeof a, "%s\\%s", from, fd.cFileName);
+            if (copy) snprintf(b, sizeof b, "%s\\%s", to, fd.cFileName);
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ok &= backup_tree(a, b, copy, bytes);
+            else if (copy) {
+                *bytes += ((uint64_t)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
+                if (*bytes > (256ull << 20) || !CopyFileA(a, b, FALSE)) ok = 0;
+            } else DeleteFileA(a);
+        } while (ok && FindNextFileA(f, &fd));
+        FindClose(f);
+    }
+    if (!copy) RemoveDirectoryA(from);
+    return ok;
+}
+static void save_backup(const char *root, const char *sub) {
+    static char done[8][64];
+    static int ndone;
+    for (int i = 0; i < ndone; i++)
+        if (!strcmp(done[i], sub)) return;   /* (once a run for each profile: the first mount, before any write) */
+    if (ndone < 8) snprintf(done[ndone++], sizeof done[0], "%s", sub);
+    const char *e = getenv("HOOKSHOT_SAVE_BACKUPS");
+    const int keep = e && *e ? atoi(e) : 3;
+    if (keep <= 0 || keep > 9) return;
+    char pat[HOS_FS_PATH];
+    WIN32_FIND_DATAA fd;
+    snprintf(pat, sizeof pat, "%s\\*", root);
+    HANDLE f = FindFirstFileA(pat, &fd);
+    int files = 0;
+    if (f != INVALID_HANDLE_VALUE) {
+        do files += strcmp(fd.cFileName, ".") && strcmp(fd.cFileName, "..");
+        while (!files && FindNextFileA(f, &fd));
+        FindClose(f);
+    }
+    if (!files) return;   /* (a new profile: nothing to keep) */
+    const char *uid = strrchr(sub, '\\') ? strrchr(sub, '\\') + 1 : sub;
+    char base[HOS_FS_PATH], a[HOS_FS_PATH], b[HOS_FS_PATH];
+    snprintf(base, sizeof base, "%s\\save_backup\\%s", hos_user_dir, uid);
+    make_dirs(base);
+    CreateDirectoryA(base, NULL);
+    uint64_t none = 0;
+    snprintf(a, sizeof a, "%s\\%d", base, keep);
+    if (GetFileAttributesA(a) != INVALID_FILE_ATTRIBUTES) backup_tree(a, NULL, 0, &none);   /* (the oldest goes) */
+    for (int n = keep - 1; n >= 1; n--) {
+        snprintf(a, sizeof a, "%s\\%d", base, n);
+        snprintf(b, sizeof b, "%s\\%d", base, n + 1);
+        if (GetFileAttributesA(a) != INVALID_FILE_ATTRIBUTES) MoveFileExA(a, b, 0);
+    }
+    snprintf(a, sizeof a, "%s\\1", base);
+    uint64_t bytes = 0;
+    const int64_t t0 = hos_now_ns();
+    const int ok = backup_tree(root, a, 1, &bytes);
+    hos_log("fs: the save %s backed up to %s (%.1f KB, %.0f ms)%s; %d kept (HOOKSHOT_SAVE_BACKUPS)", uid, a, bytes / 1024.0,
+            (hos_now_ns() - t0) / 1e6, ok ? "" : ": NOT WHOLE (a file could not be copied, or over 256 MB)", keep);
+}
+
 static int user_mount(const char *name, const char *sub) {
     char root[HOS_FS_PATH];
     snprintf(root, sizeof root, "%s\\%s", hos_user_dir, sub);
     make_dirs(root);
     CreateDirectoryA(root, NULL);
+    if (!strncmp(sub, "save\\", 5)) save_backup(root, sub);   /* (grapnel: before the game can write to it) */
     const int ok = mount(name, root, 1);
     if (ok && !strncmp(sub, "save\\", 5)) {
         AcquireSRWLockExclusive(&mount_lock);

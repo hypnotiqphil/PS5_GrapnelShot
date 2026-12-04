@@ -106,6 +106,9 @@ HOOKSHOT_PS5_PROMPTS=1
 HOOKSHOT_PS5_BACK_TO_LAUNCHER=1
 # the in-game menu shows the console's settings only
 HOOKSHOT_PS5_MENU_CONSOLE=1
+# (grapnel) the in-game menu shows the Debug tab's tools too: no-clip flight, free camera, mark and teleport, the clock,
+# Link's age, the inventory, damage taken, movement speed. Remove the line to hide them
+HOS_OOT_CHEATS=1
 
 # ---- the microphone ----
 # the ocarina can be played into player 1's DualSense microphone (lot 86): the game's own microphone option must be on too, and
