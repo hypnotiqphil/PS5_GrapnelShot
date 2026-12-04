@@ -32,7 +32,7 @@ def compiler(arg):   # (grapnel: Longshot's tests/compiler_command.py is newer t
         return shlex.split(os.environ["CC"])
     return [shutil.which("gcc") or shutil.which("clang") or "cc"]
 
-RUN_ALL_ARGS = ["--cc", "{cc}"]
+RUN_ALL_ARGS = []   # (grapnel: run_all has no {cc}; compiler() falls back to $CC, gcc or clang)
 ROOT = Path(__file__).resolve().parents[1]
 
 FIXTURE = r'''
