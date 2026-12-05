@@ -2728,8 +2728,13 @@ static DWORD WINAPI memory_watch_main(void *p) {
             "the heap's blocks of pieces of %llu KiB and more (HOOKSHOT_PS5_HEAP_PIECES_KB, 0: none); the heap trimmed every %u s "
             "(HOOKSHOT_PS5_HEAP_TRIM_S, 0: never)",
             (unsigned long long)floor_mb, (unsigned long long)(hos_heap_pieces_min() >> 10), trim_every);
+    int64_t clock_tuned_at = hos_now_ns();
     for (;;) {
         Sleep(50);
+        if (hos_now_ns() - clock_tuned_at >= 5000000000LL) {   /* (grapnel, HOS_PS5_FAST_CLOCK: host/posix/fast_clock.h) */
+            clock_tuned_at = hos_now_ns();
+            hos_ps5_fast_clock_tune();
+        }
         if (trim_every && hos_now_ns() - trimmed_at >= (int64_t)trim_every * 1000000000LL) {
             unsigned arenas = 0;
             uint64_t after = 0;

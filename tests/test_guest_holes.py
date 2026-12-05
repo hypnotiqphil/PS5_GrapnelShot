@@ -150,7 +150,9 @@ int main(int argc, char** argv) {
     Texture tex;
     tex.gpu = at;
     const uint64_t before = backed(fd);
-    const bool zero = upload_all_zero(tex, total, nullptr, false);
+    bool checked = false;   /* (grapnel v12: whether it looked at the storage at all, for RX_VK_DEPTH_ZERO: always here, a live 32 MB) */
+    const bool zero = upload_all_zero(tex, total, nullptr, false, checked);
+    CHECK(checked);
     const uint64_t after = backed(fd);
     std::printf("%s: %s, the memfd %llu KB backed before the check and %llu KB after\n", mode.c_str(),
                 zero ? "all zero" : "not all zero", (unsigned long long)(before >> 10), (unsigned long long)(after >> 10));
@@ -171,7 +173,7 @@ MODES = (("allholes", {}), ("holes", {}), ("data", {}), ("tail", {}), ("outside"
 
 def cut_upload_all_zero():
     src = (ROOT / "gpu/vk/vk_texture.cpp").read_text(encoding="utf-8")
-    start = src.index("bool upload_all_zero(Texture& tex, uint64_t total, const Ranges* dirty, bool widened_format) {")
+    start = src.index("bool upload_all_zero(Texture& tex, uint64_t total, const Ranges* dirty, bool widened_format, bool& checked) {")
     end = src.index("\nbool upload_inner(Texture& tex, const Ranges* dirty) {", start)
     return src[start:end] + "\n"
 

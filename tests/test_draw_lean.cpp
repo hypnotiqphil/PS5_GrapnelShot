@@ -137,6 +137,9 @@ FlatMap<uint64_t, HandleHit>& handle_hits() { return g_hits; }
 
 uint32_t texture_slot_version(int id) { return id >= 0 && id < (int)W.version.size() ? W.version[id] : 0; }
 uint64_t texture_destroy_generation() { return W.dgen; }
+// (grapnel v12, RX_VK_EXACT_STALE: whether a handle's texture is still there since its generation. No: every hit after a
+// texture went looks again, as before the switch, so the lean and the full loop are compared as they were)
+bool texture_still_resolved(uint32_t, uint64_t, uint64_t) { return false; }
 uint32_t texture_epoch() { return W.epoch; }
 bool texture_touch_quick(Texture* t, bool sampling) {
     ev("quick", t->id, sampling);

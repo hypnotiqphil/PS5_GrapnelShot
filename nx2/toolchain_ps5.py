@@ -564,8 +564,11 @@ def link_title(d, kind, app, log_path=None):
             # (2026-11-15, host/posix/ps5_compile_heap.c: the driver's compiles in arenas of their own. The heap's allocations
             # (ps5_heap_*, not dlmalloc's mspace_malloc, which its own memalign and realloc call), its segments' map and unmap,
             # RADV's two entry points that compile, and the three calls that make what a compile keeps)
+            # (grapnel, HOS_PS5_FAST_CLOCK: --wrap=clock_gettime, every call the linked code makes, the renderer's, RADV's and
+            # libc++'s, to host/posix/ps5_platform.c __wrap_clock_gettime, its monotonic clocks on the time stamp counter; the
+            # system's is __real_clock_gettime, the same import as before: host/posix/fast_clock.h)
             cmd = command(lld, ["--threads=%d" % link_threads()] + script +
-                   ["--eh-frame-hdr"] + flags + ["--wrap=fopen", "--wrap=fwrite", "--wrap=ps5p_heap_map",
+                   ["--eh-frame-hdr"] + flags + ["--wrap=fopen", "--wrap=fwrite", "--wrap=clock_gettime", "--wrap=ps5p_heap_map",
                                                  "--wrap=sceKernelAllocateDirectMemory", "--wrap=sceKernelReleaseDirectMemory",
                                                  "--wrap=sceKernelMapDirectMemory", "--wrap=create_mspace"] +
                    ["--wrap=" + n for n in COMPILE_HEAP_WRAPS] + ["--wrap=pthread_" + n for n in (

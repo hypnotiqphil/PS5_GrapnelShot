@@ -123,7 +123,7 @@ def check_renderer(tex):
     # (merged v2.2.0: upstream's all-zero upload, #2175, answers to the same name, read at its first call too)
     need(tex.count('getenv("RX_VK_ZERO_UPLOAD")') == 3 and 'getenv("RX_VK_ZERO_UPLOAD")' in on and
          tex.count('getenv("RX_VK_ZERO_UPLOAD")') - on.count('getenv("RX_VK_ZERO_UPLOAD")') ==
-         block(tex, "bool upload_all_zero(Texture& tex, uint64_t total, const Ranges* dirty, bool widened_format) {").count('getenv("RX_VK_ZERO_UPLOAD")'),
+         block(tex, "bool upload_all_zero(Texture& tex, uint64_t total, const Ranges* dirty, bool widened_format, bool& checked) {").count('getenv("RX_VK_ZERO_UPLOAD")'),
          "RX_VK_ZERO_UPLOAD is not read inside zero_upload_on alone (a static initializer runs before the console's settings are read)")
     need("return !(e && e[0] == '0');" in on, "RX_VK_ZERO_UPLOAD is not on unless it is 0")
     need(re.search(r"#ifdef __PROSPERO__.*static const bool on = \[\].*#else\s+return false;\s+#endif", on, re.S),

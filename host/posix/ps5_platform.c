@@ -10,6 +10,7 @@
 #include "ps5.h"
 #define HOS_TSC_CLOCK_START   /* (hos_ps5_tsc_clock_start, below) */
 #include "tsc_clock.h"
+#include "fast_clock.h"   /* (HOS_PS5_FAST_CLOCK: clock_gettime on the counter, below) */
 #include "ps5_data_folder.h"   /* (lot 80: /data/grapnel, and /data/hookshot taken over) */
 #ifndef LONGSHOT_ENV_H   /* (env_on: the switches' one rule) */
 #include "../../gpu/vk/compat/longshot_env.h"
@@ -804,6 +805,71 @@ void hos_ps5_tsc_clock_start(char *line, size_t size) {
         hos_tsc_clk = clk;
         __atomic_store_n(&hos_tsc_qpc, 1, __ATOMIC_RELEASE);
     }
+}
+
+/* ---- (grapnel, heydemoura's #101 by way of PS5 Longshot Plus) HOS_PS5_FAST_CLOCK: clock_gettime's monotonic clocks on the
+   time stamp counter for every caller the eboot links (host/posix/fast_clock.h: the link's --wrap=clock_gettime, the start
+   from lot 62's clock, the tune every 5 s). HOS_PS5_FAST_CLOCK=0: the system's for all ---- */
+static FastClock fast_clock;
+int __real_clock_gettime(clockid_t id, struct timespec *ts);
+int __wrap_clock_gettime(clockid_t id, struct timespec *ts) {
+    if (ts && (id == CLOCK_MONOTONIC
+#ifdef CLOCK_MONOTONIC_PRECISE
+               || id == CLOCK_MONOTONIC_PRECISE
+#endif
+#ifdef CLOCK_MONOTONIC_FAST
+               || id == CLOCK_MONOTONIC_FAST
+#endif
+               )) {
+        const int64_t ns = fast_clock_read(&fast_clock, __builtin_ia32_rdtsc());
+        if (ns >= 0) {
+            ts->tv_sec = (time_t)(ns / 1000000000LL);
+            ts->tv_nsec = (long)(ns % 1000000000LL);
+            return 0;
+        }
+    }
+    return __real_clock_gettime(id, ts);
+}
+/* (the system's clock between two reads of the counter, the narrowest of tries: the tune's pair) */
+static void fast_clock_pair(uint64_t *tsc, int64_t *ns) {
+    uint64_t best = ~0ull;
+    for (int i = 0; i < 8; i++) {
+        struct timespec t;
+        const uint64_t a = __builtin_ia32_rdtsc();
+        if (__real_clock_gettime(CLOCK_MONOTONIC, &t)) continue;
+        const uint64_t b = __builtin_ia32_rdtsc();
+        if (b - a < best) best = b - a, *tsc = a + (b - a) / 2, *ns = (int64_t)t.tv_sec * 1000000000LL + t.tv_nsec;
+    }
+}
+void hos_ps5_fast_clock_start(char *line, size_t size) {
+    const char *e = getenv("HOS_PS5_FAST_CLOCK");
+    if (e && e[0] == '0') {
+        snprintf(line, size, "clock: clock_gettime's monotonic clocks from the system, a system call each (HOS_PS5_FAST_CLOCK=0)");
+        return;
+    }
+    if (!__atomic_load_n(&hos_tsc_qpc, __ATOMIC_ACQUIRE)) {
+        snprintf(line, size, "clock: clock_gettime's monotonic clocks from the system: the time stamp counter's clock is off "
+                             "(HOS_TSC_CLOCK), and HOS_PS5_FAST_CLOCK starts from it");
+        return;
+    }
+    fast_clock_start(&fast_clock, hos_tsc_clk.tsc0, hos_tsc_clk.ns0, hos_tsc_clk.mult);
+    snprintf(line, size, "clock: clock_gettime's monotonic clocks from the time stamp counter from here, for the renderer, the "
+                         "driver and libc++ too (HOS_PS5_FAST_CLOCK; kept to the system's clock every 5 s)");
+}
+void hos_log(const char *fmt, ...);
+void hos_ps5_fast_clock_tune(void) {
+    if (!__atomic_load_n(&fast_clock.on, __ATOMIC_RELAXED)) return;
+    uint64_t t = 0;
+    int64_t ns = 0;
+    fast_clock_pair(&t, &ns);
+    if (!t) return;
+    double ppm = 0;
+    const int64_t ahead = fast_clock_tune(&fast_clock, t, ns, &ppm);
+    const uint64_t n = fast_clock.tunes;
+    if (n <= 3 || n % 120 == 0 || ahead > 2000000 || ahead < -2000000)
+        hos_log("clock: clock_gettime on the time stamp counter was %+.3f ms from the system's clock (tune %llu; the measured rate "
+                "%+.3f ppm from the last; HOS_PS5_FAST_CLOCK)",
+                ahead / 1e6, (unsigned long long)n, ppm);
 }
 
 /* ---- modules: what Linux loads at run time, linked in. Weak, so that host/ links without the renderer (a test); the

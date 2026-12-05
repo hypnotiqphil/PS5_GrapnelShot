@@ -88,6 +88,8 @@ HOS_VCORES=0
 RX_VK_CHEAP_CLOCK=1
 RX_VK_REPORT_TSC=1
 HOS_TSC_CLOCK=1
+# clock_gettime from the time stamp counter too, for the renderer, the driver and libc++ (grapnel v12, 0: the system's)
+HOS_PS5_FAST_CLOCK=1
 # a texture converted from ASTC to BC3 in one GPU pass for all its levels
 RX_VK_BC_ONE_PASS=1
 # the render thread's helper threads off its CPU

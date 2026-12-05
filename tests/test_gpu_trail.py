@@ -234,8 +234,10 @@ def check_commands(replay, draw, texture, memory, xfer):
     for name, text in (("vk_replay.cpp", replay), ("vk_draw.cpp", draw), ("vk_texture.cpp", texture), ("vk_memory.cpp", memory), ("vk_xfer.cpp", xfer)):
         for call in ("vkCmdClearColorImage(", "vkCmdClearDepthStencilImage(", "vkCmdClearAttachments("):
             clears += before(text, call, r"(gt_note|gt_note_tex|trail_note)\(gt::(CLEAR_\w+|UP_ZERO_\w+)", 1)
-    # (15 since the Longshot merge: the dummy images' clear, vk_draw.cpp, where there is no nullDescriptor)
-    need(clears == 15, "the clears changed (%d found): each needs its record call on the line before it" % clears)
+    # (15 since the Longshot merge: the dummy images' clear, vk_draw.cpp, where there is no nullDescriptor; 16 since grapnel v12:
+    # RX_VK_DEPTH_ZERO's clear of a depth buffer whose storage is all zero, vk_texture.cpp upload_inner, an UP_ZERO_DS as
+    # upload_all_zero's)
+    need(clears == 16, "the clears changed (%d found): each needs its record call on the line before it" % clears)
     zeros = block(texture, "bool upload_zeros(Texture& tex, uint64_t total)")
     need(zeros.index("gt_note_tex(gt::UP_ZERO_DS, tex);") < zeros.index("vkCmdClearDepthStencilImage") < zeros.index("gt_note_tex(gt::UP_ZERO_COLOR, tex);") <
          zeros.index("vkCmdClearColorImage"), "the zero upload's clears are not recorded as the zero upload's")

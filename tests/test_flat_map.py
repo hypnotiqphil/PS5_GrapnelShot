@@ -36,7 +36,7 @@ enum VkImageViewType { VK_IMAGE_VIEW_TYPE_1D, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_VI
 enum VkFormat { VK_FORMAT_UNDEFINED = 0, VK_FORMAT_R8G8B8A8_UNORM = 37, VK_FORMAT_R32_UINT = 98 };
 #define VK_NULL_HANDLE nullptr
 enum class ViewUse { Sample, Attachment, Storage };
-struct Texture { int id; };
+struct Texture { uint32_t id; };   // (its creation number, as vk_texture.h's)
 struct nvn_tex {
     struct { int target, format; uint32_t width, height, depth, levels; } d;
     uint64_t gpu;
@@ -57,6 +57,13 @@ uint32_t texture_slot_version(int id) { return versions[id & 4095]; }
 uint64_t texture_destroy_generation() { return destroy_gen; }
 uint32_t texture_epoch() { return epoch; }
 bool env_on(const char*) { return false; }
+bool env_value_off(const char*) { return false; }   // (RX_VK_EXACT_STALE: unset here, on)
+// (grapnel v12, RX_VK_EXACT_STALE: whether the texture a handle resolved to is still there since that generation; either
+// answer, in the trace, so both maps must ask it alike)
+bool texture_still_resolved(uint32_t id, uint64_t since, uint64_t now) {
+    note("still_resolved", id, since << 32 | now);
+    return (id + since + now) % 3 != 0;
+}
 void logf(const char*, ...) {}
 struct ParLock {};
 bool texture_touch_quick(Texture* t, bool sampling) {

@@ -131,6 +131,10 @@ bool texture_copy_into_bc(VkCommandBuffer cmd, Texture* src, uint32_t src_level,
 Texture* texture_touch(Texture* tex, bool for_sampling);
 /// texture_touch without the lock where it has nothing more to do (its contents up to date for this submission):
 /// false when the full texture_touch is needed
+/// (RX_VK_EXACT_STALE) Whether what was resolved to the texture of creation number `id` at generation `since`
+/// still stands at generation `now` (texture_destroy_generation()): no generation between the two is that texture's going
+/// or one that makes every resolved view stale. False for id 0 (nothing was resolved) and past what the log holds.
+bool texture_still_resolved(uint32_t id, uint64_t since, uint64_t now);
 bool texture_touch_quick(Texture* tex, bool for_sampling);
 /// Whether texture_written and texture_rendered would change nothing this frame (a parallel replay: no lock then)
 bool texture_marked(const Texture* tex);

@@ -2614,6 +2614,10 @@ int main(int argc, char **argv) {
             char clock_line[400];
             hos_ps5_tsc_clock_start(clock_line, sizeof clock_line);
             hos_ps5_trail("ps5: %s", clock_line);
+            /* (grapnel, HOS_PS5_FAST_CLOCK: host/posix/fast_clock.h) clock_gettime's monotonic clocks on the counter too, from
+               the clock just started: the renderer's steady_clock, RADV's query waits, libc++ */
+            hos_ps5_fast_clock_start(clock_line, sizeof clock_line);
+            hos_ps5_trail("ps5: %s", clock_line);
         }
         hos_ps5_trail("ps5: the guest window backs %llu KiB at each first touch (HOOKSHOT_PS5_FAULT_KB, read after the settings)",
                       (unsigned long long)(hos_ps5_guest_settings() >> 10));

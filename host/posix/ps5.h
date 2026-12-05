@@ -305,6 +305,10 @@ void hos_ps5_futex_force_fallback(int on);   /* (the probe's: the condition vari
 /* ---- (lot 62) HOS_TSC_CLOCK=1: QueryPerformanceCounter on the time stamp counter from this call on (host/posix/tsc_clock.h),
    called once when the settings are loaded (host/hos_main.c, stage 4); line: what was done, for the trail ---- */
 void hos_ps5_tsc_clock_start(char *line, size_t size);
+/* (HOS_PS5_FAST_CLOCK, host/posix/fast_clock.h) clock_gettime on the counter from here, after hos_ps5_tsc_clock_start; and its tune,
+   every 5 s from the memory watch */
+void hos_ps5_fast_clock_start(char *line, size_t size);
+void hos_ps5_fast_clock_tune(void);
 
 /* ---- modules: no dlopen on the console (a title cannot load a module it brought). The libraries Linux loads at run time
    are linked into eboot.bin, and these name their entry points: "hookshot_vk" (mkwvk_init) and "vulkan-1" (RADV's
