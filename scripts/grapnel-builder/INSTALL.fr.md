@@ -131,6 +131,17 @@ listes ont changé).
 
 `eboot.bin` et `image.bin` vont ensemble : après chaque nouvelle construction, recopiez les deux.
 
+## Vos propres réglages, et les journaux de la console
+
+(constructeur 0.2.7) Le fichier de réglages de la console est celui du constructeur, envoyé de nouveau à chaque étape 6. Pour
+garder un réglage à vous, mettez-le dans `my_settings.txt`, dans votre dossier de sortie (le constructeur le crée, avec des
+notes, à sa première construction ; **Mes réglages** sur la page Console l'ouvre). Chaque ligne `NOM=valeur` règle ce réglage,
+`-NOM` le retire. Une construction ou une mise à jour du constructeur ne l'écrase jamais, et chaque envoi dit ce qu'il a changé.
+
+**Récupérer les journaux** sur la page Console rapporte les journaux de la console (ses fichiers `.txt` et `.json` à côté du jeu,
+jamais vos sauvegardes ni le jeu) et les met dans un zip, dans `console-logs\` de votre dossier de sortie : joignez ce zip à un
+signalement.
+
 ## Si votre dump garde des fichiers compressés
 
 Certains outils de dump gardent une partie des fichiers du jeu compressés dans le `.nup` (zstd, « codec 1 » : environ un

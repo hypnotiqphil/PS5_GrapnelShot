@@ -124,6 +124,17 @@ the preparation is made again only when the renderer or the lists changed).
 
 `eboot.bin` and `image.bin` go together: after every new build, copy both again.
 
+## Your own settings, and the console's logs
+
+(builder 0.2.7) The console's settings file is the builder's, sent again at each step 6. To keep a setting of your own, put it in
+`my_settings.txt` in your output folder (the builder makes it, with notes, the first time it builds; **My settings** on the
+console page opens it). Each line `NAME=value` sets that setting, `-NAME` leaves it out. A build or an update of the builder
+never writes over it, and each send says what it changed.
+
+**Get logs** on the console page brings the console's logs back (its `.txt` and `.json` files beside the game, never your saves
+or the game) and zips them in `console-logs\` in your output folder: attach that zip to a bug report. On the command line:
+`grapnel_send.py --host <console address> --out <output folder> --logs`.
+
 ## If your dump keeps game files compressed
 
 Some dumpers keep part of the game's files compressed in the `.nup` (zstd, "codec 1": about a fifth of the files, 40,588 of

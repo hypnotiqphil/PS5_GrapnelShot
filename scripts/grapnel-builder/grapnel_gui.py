@@ -45,6 +45,7 @@ import zlib
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))      # the repository (app\ in the builder's folder)
 TOP = os.path.dirname(ROOT)                        # the builder's folder (Windows package)
+NX2_DIR = os.path.join(ROOT, "nx2")                # (translator_files: the shader stamp, prepare_why)
 WINDOWS = os.name == "nt"
 sys.path.insert(0, HERE)
 
@@ -200,6 +201,8 @@ T = {
                            "Signalez-le avec le nom du processeur (issues de Grapnel) : ce PC aurait dû passer directement par la "
                            "console.",
         "shaders_no_tool": "Le dossier d'outils donné n'a pas la préparation des shaders pour ce système (son dossier prepare/).\n\n",
+        "shaders_stamp": "Cette construction change la traduction des shaders du jeu (son empreinte n'est pas celle des outils) : "
+                         "la préparation des outils ferait un cache que la console ne peut pas utiliser.\n\n",
         "shaders_console": "Le secours : la console les prépare elle-même, au premier lancement, environ une heure sur une PS5 "
                            "standard (« Plus tard » l'arrête et elle reprendra). Pour cela, le bouton ci-dessous met à côté du jeu la "
                            "liste de ses shaders (faite à l'étape 4 à partir de votre jeu) et le réglage qui la propose. Sans cela, "
@@ -272,6 +275,10 @@ T = {
                         "/data/grapnel/hookshot_env.txt.\n\n"
                         "Ces dossiers viennent de votre jeu : ne les partagez jamais. Tout est expliqué dans INSTALL.fr.txt.",
         "open_install": "Ouvrir la notice", "no_install": "La notice n'existe pas encore : construisez d'abord.",
+        "my_settings": "Mes réglages", "logs_btn": "Récupérer les journaux",
+        "logs_getting": "Récupération des journaux de la console…",
+        "logs_done": "Journaux récupérés ({n} fichiers) : {path}\nJoignez ce fichier .zip à un signalement.",
+        "logs_failed": "Les journaux n'ont pas pu être récupérés : {e}",
         "confirm_cancel": "Arrêter ? Ce qui est fait est gardé : relancer reprendra là.",
         "confirm_quit": "Une construction est en cours. Fermer la fenêtre l'arrête. Fermer quand même ?",
         "cancelled": "Arrêté. Relancer reprendra où c'était.",
@@ -447,6 +454,8 @@ T = {
                            "and the setting that offers it are in data\\grapnel.\n\nPlease report it with your processor's name "
                            "(Grapnel's issues): this PC should have gone to the console at once.",
         "shaders_no_tool": "The toolchain folder given has no shader preparation for this system (its prepare/ folder).\n\n",
+        "shaders_stamp": "This build changes how the game's shaders are translated (its shader stamp is not the toolchain's), so "
+                         "the toolchain's preparation would make a cache the console cannot use.\n\n",
         "shaders_console": "The fallback: the console prepares them itself at the first start, about an hour on a standard PS5 "
                            "(\"Later\" stops it, and it carries on). For that, the button below puts the list of the game's shaders "
                            "(made in step 4 from your game) beside the game, with the setting that offers it. Without it, the game "
@@ -518,6 +527,10 @@ T = {
                         "/data/grapnel/hookshot_env.txt.\n\n"
                         "These folders come from your game: never share them. All of it is in INSTALL.en.txt.",
         "open_install": "Open the notes", "no_install": "The notes are not there yet: build first.",
+        "my_settings": "My settings", "logs_btn": "Get logs",
+        "logs_getting": "Getting the console's logs…",
+        "logs_done": "The logs are here ({n} files): {path}\nAttach this .zip to a bug report.",
+        "logs_failed": "The logs could not be fetched: {e}",
         "confirm_cancel": "Stop? What is done is kept: starting again carries on from there.",
         "confirm_quit": "A build is running. Closing the window stops it. Close anyway?",
         "cancelled": "Stopped. Starting again carries on where it was.",
@@ -633,13 +646,31 @@ def bundled(args):
 
 
 def prepare_possible(toolchain):
-    """The toolchain has the shaders' preparation for this PC's system (prepare/prepare.json: linux-x64, or windows-x64 since 0.3)"""
+    """The toolchain has the shaders' preparation for this PC's system (prepare/prepare.json: linux-x64, or windows-x64 since 0.3),
+    made for this checkout's shader translator (builder 0.2.7: its shader_stamp is this checkout's; else prepare_why says "stamp")"""
+    return prepare_why(toolchain) is None
+
+
+def prepare_why(toolchain):
+    """None when the PC can prepare with this toolchain; "tool" (none for this system), or "stamp" (it was made for another shader
+    translator than this checkout's: the build then has the console prepare the shaders, grapnel_core.PREPARE_FALLBACK_CODES)"""
     try:
         with open(os.path.join(toolchain, "prepare", "prepare.json"), encoding="utf-8") as f:
-            system = json.load(f).get("system", "linux-x64")
-    except (OSError, ValueError, TypeError):
-        return False
-    return system == ("windows-x64" if WINDOWS else "linux-x64")
+            info = json.load(f)
+        system = info.get("system", "linux-x64")
+    except (OSError, ValueError, TypeError, AttributeError):
+        return "tool"
+    if system != ("windows-x64" if WINDOWS else "linux-x64"):
+        return "tool"
+    try:
+        if NX2_DIR not in sys.path:
+            sys.path.insert(0, NX2_DIR)
+        import translator_files
+        if info.get("shader_stamp") != translator_files.stamp(os.path.join(ROOT, "gpu", "vk")):
+            return "stamp"
+    except (OSError, ImportError):
+        pass   # (the build's own check says it)
+    return None
 
 
 def this_cpu():
@@ -797,7 +828,8 @@ class Assistant:
         self.parts = bundled(args)
         # (the PC prepares the shaders when the toolchain has the tool for this system and the processor runs it: x86-64-v3)
         self.cpu = this_cpu()
-        self.tool_ok = prepare_possible(self.parts["toolchain"])
+        self.tool_why = prepare_why(self.parts["toolchain"])   # (builder 0.2.7: "stamp" too, the page says so)
+        self.tool_ok = self.tool_why is None
         self.can_prepare = self.tool_ok and self.cpu["v3"]
         self.events = queue.Queue()
         self.job = None
@@ -1541,8 +1573,10 @@ class Assistant:
         fallback button sets it up: grapnel_core.setup_console_prepare, the build's own)"""
         t = self.t
         why = (b.get("console") or {}).get("why") or ("cpu" if not self.cpu["v3"] else "tool")
+        if why == "tool" and getattr(self, "tool_why", None) == "stamp":
+            why = "stamp"
         text = {"cpu": t["shaders_cpu"], "illegal-instruction": t["shaders_stopped"]}.get(why) or \
-            t["shaders_no_tool"] + t["shaders_console"]
+            (t["shaders_stamp"] if why == "stamp" else t["shaders_no_tool"]) + t["shaders_console"]
         self.heading(t["p_shaders"])
         ttk.Label(self.body, text=text, wraplength=760, justify="left").pack(anchor="w", pady=(4, 10))
         building = bool(self.running and self.running[0] in ("build", "shaders"))
@@ -1610,6 +1644,10 @@ class Assistant:
         row.pack(anchor="w")
         ttk.Button(row, text=t["open_out"], command=self.open_out).pack(side="left")
         ttk.Button(row, text=t["open_install"], command=self.open_install).pack(side="left", padx=6)
+        # (builder 0.2.7) the player's own settings, laid over the build's at each send; and the console's logs brought back
+        ttk.Button(row, text=t["my_settings"], command=self.open_my_settings).pack(side="left")
+        self.logs_btn = ttk.Button(row, text=t["logs_btn"], command=self.console_logs)
+        self.logs_btn.pack(side="left", padx=6)
         if self.console_found and self.console_found[0] == self.ip_var.get().strip():
             self.on_console_probe(*self.console_found)
         elif self.ip_var.get().strip() and not self.running:   # (the address of last time: tested on arrival)
@@ -1896,6 +1934,8 @@ class Assistant:
             if self.running[0] == "console":   # (the send stops at its next block; sending again goes on from there)
                 self.console_stop.set()
                 return
+            if self.running[0] == "logs":   # (builder 0.2.7: a few small files, done in moments: let it finish)
+                return
             self.cancelled = True
             self.job.stop()
 
@@ -1905,7 +1945,7 @@ class Assistant:
                 return
             if self.running[0] == "console":
                 self.console_stop.set()
-            else:
+            elif self.running[0] != "logs" and self.job:
                 self.job.stop()
         keep_awake(False)
         self.save_settings()
@@ -2163,6 +2203,61 @@ class Assistant:
     def open_out(self):
         if self.out() and os.path.isdir(self.out()):
             self.open_path(self.out())
+
+    def open_my_settings(self):
+        """(builder 0.2.7) my_settings.txt in the output folder (grapnel_settings: made with its notes when it is not there),
+        opened in the system's editor"""
+        import grapnel_settings
+        if not self.out():
+            return
+        p, _ = grapnel_settings.ensure(self.out())
+        self.open_path(p)
+
+    def console_logs(self):
+        """(builder 0.2.7) The console's logs brought back over FTP and zipped (grapnel_send.fetch_logs), its FTP server sent
+        first when only the ELF loader answers, as for a send"""
+        if self.running:
+            return
+        ip, out = self.ip_var.get().strip(), self.out()
+        if not ip or not out:
+            return
+        self.running = ("logs", time.time())
+        self.logs_btn.config(state="disabled")
+        self.add_log("console: " + self.t["logs_getting"])
+        if hasattr(self, "result_text") and self.result_text.winfo_exists():
+            self.result_text.config(text=self.t["logs_getting"], foreground="#555")
+        threading.Thread(target=self.logs_worker, args=(ip, out, self.ftpsrv_elf()), daemon=True).start()
+
+    def logs_worker(self, ip, out, elf):
+        t, put = self.t, self.events.put
+        try:
+            found = grapnel_send.probe(ip)
+            if not found["ftp"]:
+                if not (found["elfldr"] and elf):
+                    raise grapnel_send.SendError(t["console_none"])
+                grapnel_send.send_elf(ip, elf)
+                if not grapnel_send.wait_ftp(ip):
+                    raise grapnel_send.SendError(t["console_ftp_late"])
+            c = grapnel_send.Console(ip, root=os.environ.get("GRAPNEL_TEST_CONSOLE_ROOT", ""))
+            try:
+                zpath, names = grapnel_send.fetch_logs(c, out)
+            finally:
+                c.close()
+            put(("logs_done", zpath, len(names), None))
+        except (grapnel_send.SendError, OSError, EOFError, grapnel_send.ftplib.Error) as e:
+            put(("logs_done", None, 0, str(e) or e.__class__.__name__))
+
+    def on_logs_done(self, zpath, n, err):
+        t = self.t
+        self.running = None
+        if hasattr(self, "logs_btn") and self.logs_btn.winfo_exists():
+            self.logs_btn.config(state="normal")
+        text, colour = (t["logs_failed"].format(e=err), "#b42318") if err else (t["logs_done"].format(n=n, path=zpath), "#1a7f37")
+        self.add_log("console: " + text.replace("\n", " "))
+        if hasattr(self, "result_text") and self.result_text.winfo_exists():
+            self.result_text.config(text=text, foreground=colour)
+        if zpath:
+            self.open_path(os.path.dirname(zpath))
 
     def open_install(self):
         p = os.path.join(self.out(), "INSTALL.%s.txt" % self.lang)

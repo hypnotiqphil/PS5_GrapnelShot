@@ -373,16 +373,32 @@ def env_text(local_env, nup_at):
 ENV_NOTE = "# (the builder's step 6) the game file is on an extension disk"
 
 
+def console_env(out, nup_at):
+    """(builder 0.2.7) The settings file the console is given: the build's (env_text: with the game file's place) with the
+    player's <out>/my_settings.txt laid over it (grapnel_settings.merge): (text, changes, lines not understood)"""
+    import grapnel_settings
+    local = os.path.join(out, "data", "grapnel", "hookshot_env.txt")
+    text = env_text(local, nup_at) if os.path.isfile(local) or (nup_at and nup_at != REMOTE_NUP) else None
+    try:
+        with open(grapnel_settings.path(out), encoding="utf-8") as f:
+            mine = f.read()
+    except OSError:
+        mine = ""
+    if text is None:
+        return None, [], []
+    return grapnel_settings.merge(text, mine)
+
+
 def data_files(out, nup_at):
     """{relative path: local file} of the data folder as sent: the build's files, hookshot_env.txt made for where the game
-    file is (<out>/console-send/hookshot_env.txt)"""
+    file is and with the player's my_settings.txt laid over it (<out>/console-send/hookshot_env.txt)"""
     data_local = os.path.join(out, "data", "grapnel")
     files = {rel: os.path.join(data_local, *rel.split("/")) for rel in local_tree(data_local)}
     env = os.path.join(out, "console-send", "hookshot_env.txt")
-    if "hookshot_env.txt" not in files and not (nup_at and nup_at != REMOTE_NUP):
+    text = console_env(out, nup_at)[0]
+    if text is None:
         return files
     os.makedirs(os.path.dirname(env), exist_ok=True)
-    text = env_text(files.get("hookshot_env.txt", ""), nup_at)
     old = None
     try:
         with open(env, encoding="utf-8") as f:
@@ -475,6 +491,11 @@ def send(console, out, nup=None, report=None, cancel=None, log=print, host=None,
         if not os.path.isdir(local_top):
             raise SendError("%s is not there: build the game first" % local_top)
     data = data_files(out, nup_at)
+    _, changes, bad = console_env(out, nup_at)
+    for c in changes:   # (builder 0.2.7: what the player's my_settings.txt changed in the settings sent)
+        log("send: my_settings.txt: " + c)
+    for b in bad:
+        log("send: my_settings.txt: a line not understood, left out: " + b.strip())
     title_files = local_tree(title_local)
     there = {REMOTE_DATA: console.tree(REMOTE_DATA), remote_title: console.tree(remote_title)}
     for rel in sorted(data):
@@ -568,6 +589,37 @@ def verify(console, out, nup=None, place=INTERNAL, nup_at=None):
     return bad, mine
 
 
+# (builder 0.2.7) What "Get logs" brings back from the data folder: its own files (not the saves' folder), of these kinds, up to
+# LOG_MAX_BYTES each: the logs and their older copies, the stages, the driver's faults, the shaders' progress, the settings
+# file and build_info.json. Never the game file, the image, the caches or the menu's picture
+LOG_KINDS = (".txt", ".json", ".log")
+LOG_MAX_BYTES = 64 << 20
+
+
+def fetch_logs(console, out, progress=None, stamp=None):
+    """The console's logs (LOG_KINDS at the data folder's top) downloaded into <out>/console-logs/<date>/ and zipped beside it:
+    (the zip's path, the files' names). Each file read back to its size, or SendError"""
+    import zipfile
+    stamp = stamp or datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    dest = os.path.join(out, "console-logs", stamp)
+    names = []
+    for rel, size in sorted(console.tree(REMOTE_DATA).items()):
+        if "/" in rel or not rel.lower().endswith(LOG_KINDS) or size > LOG_MAX_BYTES:
+            continue
+        local = os.path.join(dest, rel)
+        console.download(REMOTE_DATA + "/" + rel, local, progress)
+        if os.path.getsize(local) != size:
+            raise SendError("%s: %d bytes read, %d there" % (rel, os.path.getsize(local), size))
+        names.append(rel)
+    if not names:
+        raise SendError("no logs in %s on the console: start the game once first" % REMOTE_DATA)
+    zpath = dest + ".zip"
+    with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED) as z:
+        for n in names:
+            z.write(os.path.join(dest, n), n)
+    return zpath, names
+
+
 def remove_title(console, remote_title, out=None, host=None):
     """A title folder left at the other place (asked first), its files, then its folders the deepest first, then itself;
     only the title's own folder at a place, never another (WRITABLE, and the place's own path checked here)"""
@@ -603,9 +655,19 @@ def main():
                     "put it)")
     ap.add_argument("--root", default="", help="(tests) a local folder standing for the console's /")
     ap.add_argument("--probe", action="store_true")
+    ap.add_argument("--logs", action="store_true", help="(builder 0.2.7) only bring the console's logs back, zipped in "
+                    "<out>/console-logs/")
     a = ap.parse_args()
     if a.probe:
         print(probe(a.host))
+        return 0
+    if a.logs:
+        c = Console(a.host, a.port, a.root)
+        try:
+            zpath, names = fetch_logs(c, a.out)
+        finally:
+            c.close()
+        print("logs: %d files in %s" % (len(names), zpath))
         return 0
     if a.nup:   # (a .nup whose game files are compressed: its flat copy, which the console reads)
         a.nup, note = console_game_file(a.nup, a.out, a.flat_dir)

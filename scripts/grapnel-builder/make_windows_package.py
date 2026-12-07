@@ -98,7 +98,7 @@ BSD-3-Clause (zstd-LICENSE); libxml2-2.dll - MIT (libxml2-Copyright); libiconv-2
 LGPL-3.0 or GPL-2.0 (LGPL-3.0.txt, ../../LICENSES/GPL-2.0.txt); libz3.dll - MIT (z3-LICENSE.txt). The LGPL libraries are
 separate DLLs, replaceable by the player; their sources: gnu.org/software/libiconv, gmplib.org, and WinLibs' build scripts.
 """
-LEFT_OUT = ("website/", ".forgejo/", ".circleci/", ".claude/", "tests/")   # (the web site, CI and checks: not the builder's)
+LEFT_OUT = ("website/", ".forgejo/", ".circleci/", ".claude/", ".github/", "tests/")   # (the web site, CI and checks: not the builder's)
 GAME_NAMES = re.compile(r"(^|/)(eboot\.bin|image\.bin|main|main\.npdm|rtld|sdk|subsdk\d+|.*\.nup|.*\.nso|.*\.nca|.*\.xci|.*\.nsp|"
                         r"code_(?:hot_)?\d[\d_]*\.c|code_hot\.c\.whole|a64_table\.c|hookshot_shaders\.bin|longshot_shaders\.bin)$",
                         re.I)

@@ -58,7 +58,7 @@ if NX2 not in sys.path:
     sys.path.insert(0, NX2)
 import toolchain_ps5  # noqa: E402  (only os and subprocess: where the SDK and PS5_Vulkan are, the title's id and name)
 
-VERSION = "0.2.6"
+VERSION = "0.2.7"
 # (the shader preparation for the PC this builder takes at the least: 0.3's gate never stops for memory on a PC, and its workers follow
 # the memory; with 0.2's, a PC with ~3.5 GB available stopped at item 0 until the builder gave up, exit 13, 25/11/2026)
 # (0.4: its driver flushes with CLFLUSH on a PC: with 0.3's, a CPU without CLFLUSHOPT (Intel before Skylake, AMD before Zen) stopped
@@ -625,6 +625,12 @@ def checkout_tree(rel):
 
 # (the host and the renderer, copied into the run's folder beside the files they read; Windows' driver stays in the tool's folder)
 PREP_PROGRAMS = ("longshot.exe", "longshot_vk.dll") if os.name == "nt" else ("longshot", "longshot_vk.so")
+
+
+# (builder 0.2.7) The preparation's refusals the build goes on from with the console's own preparation (Builder.check), and the
+# reason manifest.json's console_prepare.why then gives: "stamp", the shader translator changed since the toolchain was made (or
+# its driver or version is not this build's); "tool", the toolchain has none for this system, or its files are not whole
+PREPARE_FALLBACK_CODES = {"prepare-stale": "stamp", "prepare-tool": "tool", "prepare-platform": "tool"}
 
 
 def prepare_tool(t):
@@ -1292,14 +1298,15 @@ class Builder:
         self.prep_tool = None
         self._check_cpu()
         if not (self.o.no_shaders or self.o.no_prepare or self.console_why):
-            self.prep_tool, info = prepare_tool(t)
-            self.tool_notes["prepare"] = "%s %s (%s), shader stamp %s, driver %s" % (info["name"], info["version"], info["made"],
-                                                                                    info["shader_stamp"], info["driver_build_id"][:12])
-            self.ev.info("ok: the shader preparation for the PC, %s" % self.tool_notes["prepare"])
-            tree = checkout_tree("gpu/vk")
-            if info.get("gpu_vk_tree") and tree and tree != info["gpu_vk_tree"]:
-                self.ev.info("note: the preparation's renderer is of another revision than this checkout's (the same translator): "
-                             "a pipeline this checkout builds otherwise is compiled on the console when first drawn")
+            info = self._prepare_tool_or_console(t)
+            if info is not None:
+                self.tool_notes["prepare"] = "%s %s (%s), shader stamp %s, driver %s" % (info["name"], info["version"], info["made"],
+                                                                                        info["shader_stamp"], info["driver_build_id"][:12])
+                self.ev.info("ok: the shader preparation for the PC, %s" % self.tool_notes["prepare"])
+                tree = checkout_tree("gpu/vk")
+                if info.get("gpu_vk_tree") and tree and tree != info["gpu_vk_tree"]:
+                    self.ev.info("note: the preparation's renderer is of another revision than this checkout's (the same translator): "
+                                 "a pipeline this checkout builds otherwise is compiled on the console when first drawn")
         self._native_tool()
         ok, err = python_ok(self.o.python, LIFT_MODULES)
         if not ok:
@@ -1337,6 +1344,26 @@ class Builder:
         self.ev.info("ok: %s compiles for x86_64-sie-ps5 with clang %s" % ("clang, the recipe's arguments" if t.get("recipe") else
                                                                           "prospero-clang", LLVM_VERSION))
         return self.tool_notes
+
+    def _prepare_tool_or_console(self, t):
+        """(builder 0.2.7) The toolchain's preparation for this PC (prepare_tool): its prepare.json, with self.prep_tool set; or,
+        where it cannot serve this checkout (another shader stamp: a change to the shader translator; another driver; none for
+        this system, or not whole: PREPARE_FALLBACK_CODES), None with console_why set, and the build goes on with the console
+        preparing the shaders itself at its first start, as on a PC without x86-64-v3 (step 7, _console_prepare): the translator's
+        fixes then reach the console without a new toolchain. GRAPNEL_STRICT_PREPARE=1: the refusal stops the build, as before"""
+        try:
+            self.prep_tool, info = prepare_tool(t)
+            return info
+        except BuildError as e:
+            if e.code not in PREPARE_FALLBACK_CODES or os.environ.get("GRAPNEL_STRICT_PREPARE") == "1":
+                raise
+            self.prep_tool = None
+            self.console_why = PREPARE_FALLBACK_CODES[e.code]
+            self.tool_notes["prepare"] = "none usable (%s): the console prepares the shaders" % e.code
+            self.ev.info("note: %s. So the console prepares the shaders itself at its first start instead (about an hour on a "
+                         "standard PS5; \"Later\" stops it, the next start goes on). GRAPNEL_STRICT_PREPARE=1: stop here instead"
+                         % e.message.rstrip("."))
+            return None
 
     def _check_cpu(self):
         """This PC's processor (cpu_facts): without x86-64-v3 the PC's preparation is not run, its tool not even looked at, and
@@ -1658,6 +1685,25 @@ class Builder:
         shutil.copyfile(os.path.join(self.o.work, "sa", "image", "image.bin"), os.path.join(data, "image.bin"))
         shutil.copyfile(os.path.join(DATA, "hookshot_env.txt"), os.path.join(data, name_prefix() + "_env.txt"))
         shutil.copyfile(os.path.join(DATA, "skip.txt"), os.path.join(data, "skip.txt"))
+        with open(os.path.join(DATA, "skip.txt"), encoding="utf-8") as f:   # (builder 0.2.7: a skip list is said, never silent)
+            skipped = [l.strip() for l in f if l.strip() and not l.lstrip().startswith("#")]
+        if skipped:
+            self.ev.info("note: the skip list leaves out %d of the game's shaders: %s (a shader left out is something not drawn: "
+                         "the Lost Woods enemy's body was one)" % (len(skipped), ", ".join(skipped[:8])))
+        # (builder 0.2.7) build_info.json beside the game: what was built (the builder, the checkout, the eboot's SHA-256), sent
+        # with the rest and read back by step 6's check; a log fetched from the console carries it ("Get logs")
+        import datetime
+        info = {"builder": VERSION, "checkout": describe(), "title_id": title_id,
+                "eboot_sha256": sha256(os.path.join(title, "eboot.bin")),
+                "built": datetime.datetime.now().astimezone().isoformat(timespec="seconds")}
+        with open(os.path.join(data, "build_info.json"), "w", encoding="utf-8", newline="\n") as f:
+            json.dump(info, f, indent=1)
+            f.write("\n")
+        self.ev.info("build: %s, eboot.bin SHA-256 %s... (build_info.json beside the game)" % (info["checkout"], info["eboot_sha256"][:16]))
+        import grapnel_settings   # (the player's own settings, laid over the build's at each send: made once, never written over)
+        mine, made = grapnel_settings.ensure(out)
+        if made:
+            self.ev.info("your own settings for the console go in %s: the builder lays them over its own at each send" % mine)
         self.title, self.data = title, data
         return title, data
 
