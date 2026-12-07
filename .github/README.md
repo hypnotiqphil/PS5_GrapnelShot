@@ -72,7 +72,7 @@ Grapnel is published before it is finished, so that others can help.
   which prepares them itself at its first start (about an hour on a standard PS5; on such a PC the preparation would take
   about as long). The build sets it up by itself.
   - **Windows:** `GrapnelShot-Builder-0.2.7-windows-x64.zip` from this repository's
-    [Releases](https://github.com/hypnotiqphil/PS5_Grapnel/releases) page: a folder with everything in it (its LLVM, Python,
+    [Releases](https://github.com/hypnotiqphil/PS5_GrapnelShot/releases) page: a folder with everything in it (its LLVM, Python,
     the console toolchain), nothing to install.
   - **Linux:** **LLVM 19.1.7**, git and Python 3.12 or newer, and **the console toolchain**,
     `grapnel-toolchain-0.3.3-linux-x64.tar.xz`, from the same page (the console's SDK, linker parts, driver, the shaders'
@@ -239,7 +239,7 @@ recorded, nothing is heard while the game does not listen, and the controller's 
 - The title closed itself: the end of `/data/grapnel/hookshot_log.txt` says why (low memory, most often when entering
   Castle Town or Kakariko after 20 minutes or more of play; see the known limits).
 
-Report Grapnel Shot's problems in **[its issues](https://github.com/hypnotiqphil/PS5_Grapnel/issues)** (a zip from the builder's
+Report Grapnel Shot's problems in **[its issues](https://github.com/hypnotiqphil/PS5_GrapnelShot/issues)** (a zip from the builder's
 Get logs helps), not to Grapnel's author, Longshot or Magic
 Bean: they do not support the PS5. Say which console and firmware, which ShadowMountPlus, what you did in the game, and
 paste the end of `hookshot_log.txt` and the builder's `manifest.json`. **Never attach** the game, `eboot.bin`,
@@ -338,7 +338,7 @@ Grapnel est publié avant d'être fini, pour que d'autres puissent aider.
   laisse les shaders à la console, qui les prépare elle-même à son premier lancement (environ une heure sur une PS5
   standard ; sur un tel PC, la préparation durerait à peu près autant). La construction le met en place d'elle-même.
   - **Windows :** `GrapnelShot-Builder-0.2.7-windows-x64.zip`, sur la page
-    [Releases](https://github.com/hypnotiqphil/PS5_Grapnel/releases) de ce dépôt : un dossier qui contient tout (son LLVM,
+    [Releases](https://github.com/hypnotiqphil/PS5_GrapnelShot/releases) de ce dépôt : un dossier qui contient tout (son LLVM,
     Python, la chaîne d'outils console), rien à installer.
   - **Linux :** **LLVM 19.1.7**, git et Python 3.12 ou plus récent, et **la chaîne d'outils console**,
     `grapnel-toolchain-0.3.3-linux-x64.tar.xz`, sur la même page (le SDK, les pièces de lien et le pilote de la console, la
@@ -518,7 +518,7 @@ enregistré, rien n'est capté tant que le jeu n'écoute pas, et le bouton muet 
 - Le titre s'est fermé de lui-même : la fin de `/data/grapnel/hookshot_log.txt` dit pourquoi (mémoire basse, le plus
   souvent en entrant dans la citadelle ou à Cocorico après 20 minutes de jeu ou plus ; voir les limites connues).
 
-Signalez les problèmes de Grapnel Shot dans **[ses issues](https://github.com/hypnotiqphil/PS5_Grapnel/issues)** (le zip de
+Signalez les problèmes de Grapnel Shot dans **[ses issues](https://github.com/hypnotiqphil/PS5_GrapnelShot/issues)** (le zip de
 « Récupérer les journaux » du constructeur aide), pas à l'auteur de Grapnel ni chez
 Longshot ni chez Magic Bean : ils ne s'occupent pas de la PS5. Dites quelle console et quel firmware, quel ShadowMountPlus,
 ce que vous faisiez dans le jeu, et collez la fin de `hookshot_log.txt` et le `manifest.json` du constructeur. **Ne joignez

@@ -1,6 +1,6 @@
 > **Grapnel Shot:** this is Longshot's own README, kept as the reference for its menus, its options and the PC build (the
 > repository's tests read its tables); Longshot's logo is not part of this repository. Grapnel Shot, the PS5 port (Grapnel
-> continued), is described in [.github/README.md](.github/README.md). Report its problems in hypnotiqphil/PS5_Grapnel's
+> continued), is described in [.github/README.md](.github/README.md). Report its problems in hypnotiqphil/PS5_GrapnelShot's
 > issues, not to Grapnel's author, Longshot or Magic Bean.
 
 <h1 align="center">
