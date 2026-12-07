@@ -464,6 +464,10 @@ def this_pc():
     the port's notes name: any address of the PC's networks is refused)"""
     import socket
     words = {os.path.expanduser("~").encode(), os.path.basename(os.path.expanduser("~")).encode(), socket.gethostname().encode()}
+    if os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted":
+        # (builder 0.2.7's release workflow: on GitHub's own machine the user is "runner" and the home /home/runner, which
+        # name nobody, and "runner" is a word the sources use everywhere; its network addresses are still checked)
+        words = set()
     words |= {w.capitalize() for w in words}
     nets = set()
     r = subprocess.run(["hostname", "-I"], capture_output=True, text=True)
