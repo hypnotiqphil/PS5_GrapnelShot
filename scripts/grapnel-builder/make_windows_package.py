@@ -37,6 +37,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import time
 import urllib.request
 import zipfile
 import zlib
@@ -78,9 +79,12 @@ LICENSE_TEXTS = {   # (the DLLs' licences: WinLibs' archive has none) name: (url
                      "7055266497633c9025b777c78eb7235af13922117480ed5c674677adc381c9d8"),
     "libxml2-Copyright": ("https://raw.githubusercontent.com/GNOME/libxml2/v2.13.5/Copyright",
                           "c99aae1afe013e50b8b3701e089222b351258043c3025b64053a233fd25b4be7"),
-    "LGPL-2.1.txt": ("https://www.gnu.org/licenses/old-licenses/lgpl-2.1.txt",
+    # (the two LGPL texts from gnulib, GNU's own copies, at a pinned commit: the same bytes as gnu.org's, which GitHub's runners
+    # could not always reach)
+    "LGPL-2.1.txt": ("https://raw.githubusercontent.com/coreutils/gnulib/55aa9c169cf168201d21678779727549d24fc22e/doc/COPYING.LESSERv2",
                      "20e50fe7aae3e56378ebf0417d9de904f55a0e61e4df315333e632a4d3555d95"),
-    "LGPL-3.0.txt": ("https://www.gnu.org/licenses/lgpl-3.0.txt", "e3a994d82e644b03a792a930f574002658412f62407f5fee083f2555c5f23118"),
+    "LGPL-3.0.txt": ("https://raw.githubusercontent.com/coreutils/gnulib/55aa9c169cf168201d21678779727549d24fc22e/doc/COPYING.LESSERv3",
+                     "e3a994d82e644b03a792a930f574002658412f62407f5fee083f2555c5f23118"),
     "z3-LICENSE.txt": ("https://raw.githubusercontent.com/Z3Prover/z3/z3-4.13.4/LICENSE.txt",
                        "e617cad2ab9347e3129c2b171e87909332174e17961c5c3412d0799469111337"),
 }
@@ -136,7 +140,15 @@ def fetch(name, cache, path=None):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     if not os.path.exists(path):
         say("downloading " + url)
-        urllib.request.urlretrieve(url, path + ".part")
+        for attempt in range(5):   # (a network that drops a request now and then: tried again, 5 s, 10 s, 20 s, 40 s later)
+            try:
+                urllib.request.urlretrieve(url, path + ".part")
+                break
+            except OSError as e:
+                if attempt == 4:
+                    raise
+                say("download failed (%s): trying again in %d s" % (e, 5 << attempt))
+                time.sleep(5 << attempt)
         os.replace(path + ".part", path)
     got = sha256(path)
     if got != want:
