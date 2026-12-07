@@ -405,7 +405,7 @@ def check_sources():
     need("{HB_ROOT HB_TOKEN_NAME, HB_ROOT_OLD HB_TOKEN_NAME, \"/app0/\" HB_TOKEN_NAME}" in client,
          "the title does not read the token from either folder")
     # (the title: its id, its name under the tile)
-    need('TITLE_ID = "GRPN00001"' in tool and 'TITLE_NAME = "Grapnel"' in tool and 'CONTENT_LABEL = "GRAPNELPS5000000"' in tool,
+    need('TITLE_ID = "GRPN00001"' in tool and 'TITLE_NAME = "Grapnel Shot"' in tool and 'CONTENT_LABEL = "GRAPNELPS5000000"' in tool,
          "the title is not GRPN00001 Grapnel")
     need(len("GRAPNELPS5000000") == 16, "the content label is not 16 characters")
     print("ok: the sources choose the folder by ps5_data_folder.h, the trail, the broker and the settings follow it")

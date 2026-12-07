@@ -85,7 +85,7 @@ PAGES = ("game", "options", "check", "build", "shaders", "console")
 
 T = {
     "fr": {
-        "title": "Grapnel : constructeur",
+        "title": "Grapnel Shot : constructeur",
         "subtitle": "Fabrique le titre PS5 Grapnel (GRPN00001) à partir de votre propre fichier du jeu.",
         "steps": ("Jeu", "Options", "Vérifier", "Jeu", "Shaders", "Console"),
         "back": "« Précédent", "next": "Suivant »", "cancel": "Annuler", "build_btn": "Construire »", "finish": "Terminer",
@@ -290,7 +290,7 @@ T = {
         "err_chars": "Le chemin « {path} » a des caractères que certains outils ne lisent pas sur ce PC ({chars}). Choisissez un "
                      "dossier au nom simple, par exemple C:\\Grapnel.",
         "err_not_dir": "Le dossier de sortie ne peut pas être créé : {e}",
-        "err_title": "Grapnel", "err_details": "Détails (le journal complet : {log}) :",
+        "err_title": "Grapnel Shot", "err_details": "Détails (le journal complet : {log}) :",
         "crc_pick": "Choisissez un fichier (eboot.bin par exemple)",
         "crc_result": "{name}\n{bytes} octets\nCRC32 : {crc} (0x{crc:08X})\n\n(copié dans le presse-papiers)",
         "report_copied": "Le rapport est copié : collez-le dans votre message.",
@@ -351,7 +351,7 @@ T = {
         },
     },
     "en": {
-        "title": "Grapnel builder",
+        "title": "Grapnel Shot builder",
         "subtitle": "Makes the PS5 title Grapnel (GRPN00001) from your own copy of the game.",
         "steps": ("Game", "Options", "Check", "Game", "Shaders", "Console"),
         "back": "« Back", "next": "Next »", "cancel": "Cancel", "build_btn": "Build »", "finish": "Finish",
@@ -542,7 +542,7 @@ T = {
         "err_chars": "The path \"{path}\" has characters some tools cannot read on this PC ({chars}). Choose a folder with a plain "
                      "name, C:\\Grapnel for instance.",
         "err_not_dir": "The output folder cannot be made: {e}",
-        "err_title": "Grapnel", "err_details": "Details (the whole log: {log}):",
+        "err_title": "Grapnel Shot", "err_details": "Details (the whole log: {log}):",
         "crc_pick": "Choose a file (eboot.bin for instance)",
         "crc_result": "{name}\n{bytes} bytes\nCRC32: {crc} (0x{crc:08X})\n\n(copied to the clipboard)",
         "report_copied": "The report is copied: paste it into your message.",
@@ -905,7 +905,7 @@ class Assistant:
             ttk.Label(head, image=self.logo).pack(side="left", padx=(0, 10))
         except tk.TclError:
             pass
-        ttk.Label(head, text="Grapnel", font=big).pack(side="left", padx=(0, 16))
+        ttk.Label(head, text="Grapnel Shot", font=big).pack(side="left", padx=(0, 16))
         self.step_labels = []
         steps = ttk.Frame(head)
         steps.pack(side="left", fill="x", expand=True)
@@ -2313,7 +2313,7 @@ def main():
         import traceback
         text = "".join(traceback.format_exception(*exc))
         print(text, file=sys.stderr, flush=True)
-        messagebox.showerror("Grapnel", text[-1500:])
+        messagebox.showerror("Grapnel Shot", text[-1500:])
     root.report_callback_exception = callback_error
     try:
         ttk.Style(root).theme_use("vista" if WINDOWS else "clam")

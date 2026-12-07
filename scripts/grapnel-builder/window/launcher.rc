@@ -13,13 +13,13 @@ BEGIN
   BEGIN
     BLOCK "040904B0"
     BEGIN
-      VALUE "CompanyName", "Grapnel (GPL-3.0)"
-      VALUE "FileDescription", "Grapnel builder: the PS5 title from your own game file"
+      VALUE "CompanyName", "Grapnel Shot (GPL-3.0)"
+      VALUE "FileDescription", "Grapnel Shot builder: the PS5 title from your own game file"
       VALUE "FileVersion", "0.2"
       VALUE "InternalName", "Grapnel"
       VALUE "LegalCopyright", "GPL-3.0-or-later"
       VALUE "OriginalFilename", "Grapnel.exe"
-      VALUE "ProductName", "Grapnel builder"
+      VALUE "ProductName", "Grapnel Shot builder"
       VALUE "ProductVersion", "0.2"
     END
   END

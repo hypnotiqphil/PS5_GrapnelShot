@@ -1,7 +1,7 @@
 """(ps5, lot 80) What the player sees on the console says Grapnel, the port's public name, not Hookshot, and the console's
 in-game menu has its last English values in French. No game, GPU or console:
 
-- the launch screen's title (gpu/vk/vk_launcher.cpp draw_title) is GRAPNEL; none of the launch screen's texts
+- the launch screen's title (gpu/vk/vk_launcher.cpp draw_title) is GRAPNEL SHOT (builder 0.2.7); none of the launch screen's texts
   (gpu/vk/launcher_logic.h kTexts, English and French) names Hookshot, and the home page's shortcut line names the Grapnel
   menu; the in-game menu's rows and their help (gpu/vk/vk_menu.cpp rows[]) name no Hookshot, the console's row is
   "Back to the Grapnel screen" and launcher_logic.h lists it by that name; no French text of the menu names Hookshot
@@ -11,7 +11,7 @@ in-game menu has its last English values in French. No game, GPU or console:
   gpu/vk/menu_i18n.h, the launch screen's words for the same levels (Images/s, Temps d'image, Graphique, Detail);
 - by reading the source: the counter on screen measures its "FPS" as it draws it (AddText, no lookup), so the French table's
   "Images/s" for the row's value does not move the number;
-- the title under the tile: nx2/toolchain_ps5.py param_json, GRPN00001 "Grapnel", its content id's 16 characters.
+- the title under the tile: nx2/toolchain_ps5.py param_json, GRPN00001 "Grapnel Shot" (builder 0.2.7), its content id's 16 characters.
 
     python -I -B tests/test_ps5_grapnel_texts.py [--cxx g++]
 """
@@ -83,7 +83,7 @@ def check_sources():
     i18n = (ROOT / "gpu/vk/menu_i18n.h").read_text(encoding="utf-8")
     # ---- the launch screen ----
     title = block(launcher, "float draw_title(ui::Ctx& c, const Layout& l, const char* page) {")
-    need('"GRAPNEL"' in title and "HOOKSHOT" not in title.upper().replace("GRAPNEL", ""), "the launch screen's title is not GRAPNEL")
+    need('"GRAPNEL SHOT"' in title and "HOOKSHOT" not in title.upper().replace("GRAPNEL", ""), "the launch screen's title is not GRAPNEL SHOT")
     texts = between(logic, "inline constexpr TextEntry kTexts[] = {", "\n};")
     for s in c_strings(texts):
         need("hookshot" not in s.lower() or "hookshot_env.txt" in s, "a launch screen text names Hookshot: %r" % s)
@@ -125,7 +125,7 @@ def check_title():
             os.environ.pop("HOOKSHOT_PS5_FLEXIBLE_MB", None)
         else:
             os.environ["HOOKSHOT_PS5_FLEXIBLE_MB"] = old
-    need(param["titleId"] == "GRPN00001" and param["localizedParameters"]["en-US"]["titleName"] == "Grapnel",
+    need(param["titleId"] == "GRPN00001" and param["localizedParameters"]["en-US"]["titleName"] == "Grapnel Shot",
          "the title is not GRPN00001 Grapnel")
     need(re.fullmatch(r"[A-Z]{4}\d{5}", param["titleId"]), "the title id is not four letters and five digits")
     need(param["contentId"] == "UP9000-GRPN00001_00-GRAPNELPS5000000" and len(param["contentId"].split("-")[-1]) == 16,

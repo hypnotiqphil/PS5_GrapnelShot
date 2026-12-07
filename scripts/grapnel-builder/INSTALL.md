@@ -2,7 +2,7 @@
 
 *Version française : [INSTALL.fr.md](INSTALL.fr.md).*
 
-*On Windows, take `Grapnel-Builder-0.2.6-windows-x64.zip` from the Releases page instead: a folder with everything in it and a
+*On Windows, take `GrapnelShot-Builder-0.2.7-windows-x64.zip` from the Releases page instead: a folder with everything in it and a
 step-by-step window (its README, and "Build it on Windows" in the repository's README). This guide is the Linux one.*
 
 Grapnel is a port to the PS5 of Longshot, the static recompilation of *The Legend of Zelda: Ocarina of Time* (Nintendo Switch 2

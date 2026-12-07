@@ -6,6 +6,10 @@ Grapnel is a modified version of **Longshot** ([git.magicbean.dev/MagicBeanDev/L
 from its commit `ac7787515f7c4ca9dc48d70cad74dc009f0172d1` of 2026-11-16, with some later Longshot changes carried over.
 Longshot is itself a modified version of **Hookshot**, by NotRexed. Grapnel ports it to the PS5.
 
+**Grapnel Shot** (hypnotiqphil, from 2026-12-07) is a modified version of Grapnel 0.2.6 (morpheus302/PS5_Grapnel), with changes
+of its own and changes carried over from Longshot, Longshot Oberon and PS5 Longshot Plus, each listed in the table below and in
+docs/development.md. It keeps Grapnel's title ID (GRPN00001) and folders on the console.
+
 This repository is a snapshot without its development history. What was changed, and when, is listed file by file in
 [docs/grapnel-changes.md](docs/grapnel-changes.md) (section 5a of the GPL-3.0); inside the files, comments marked `(ps5)`,
 `(hookshot-ps5)` or `(grapnel)` say what the port changed and why.
@@ -13,6 +17,7 @@ This repository is a snapshot without its development history. What was changed,
     Hookshot: Copyright (C) 2026 NotRexed and the Hookshot contributors
     Longshot: Copyright (C) 2026 the Longshot contributors
     Grapnel:  Copyright (C) 2026 morpheus302 and the Grapnel contributors
+    Grapnel Shot: Copyright (C) 2026 hypnotiqphil and the Grapnel Shot contributors
 
 Grapnel is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License as
 published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version

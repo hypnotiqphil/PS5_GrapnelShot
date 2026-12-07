@@ -238,7 +238,7 @@ def archive(lib, objs, rsp=None):
 # the probe, PPSA99144 the GPU smoke title, PPSA99147 the platform probe), the name under its tile on the home screen. The
 # game's data folder follows: /data/grapnel (host/posix/ps5_data_folder.h, which takes /data/hookshot over)
 TITLE_ID = "GRPN00001"
-TITLE_NAME = "Grapnel"
+TITLE_NAME = "Grapnel Shot"   # (the tile's name since builder 0.2.7; TITLE_ID, the folders and file names stay Grapnel's)
 CONTENT_LABEL = "GRAPNELPS5000000"   # (contentId's 16 characters after the title id)
 
 

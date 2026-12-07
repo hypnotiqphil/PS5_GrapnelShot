@@ -1,6 +1,6 @@
-# Releasing the Grapnel builder
+# Releasing the Grapnel Shot builder
 
-The builder players download is a zip: `Grapnel-Builder-<version>-windows-x64.zip`. It holds this repository at a release's tag,
+The builder players download is a zip: `GrapnelShot-Builder-<version>-windows-x64.zip` (the folder in it is still `Grapnel\`, with `Grapnel.exe`). It holds this repository at a release's tag,
 Python, LLVM 19.1.7 for Windows and the console toolchain. Since builder 0.2.7 a GitHub Actions workflow
 (`.github/workflows/builder-release.yml`) makes it whenever a release is published here, checks it on Windows, and attaches it
 to the release with its `MANIFEST.txt` and `SHA256SUMS.txt`. None of it holds game content: players add their own game on

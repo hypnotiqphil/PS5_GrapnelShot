@@ -4,7 +4,8 @@
 
     python3 -I scripts/grapnel-builder/make_windows_package.py [--version 0.2-test1] [--out D] [--toolchain D]
 
-    <out>/Grapnel-Builder-<version>-windows-x64.zip, its one folder Grapnel\\:
+    <out>/GrapnelShot-Builder-<version>-windows-x64.zip, its one folder Grapnel\\ (builder 0.2.7: Grapnel Shot; the folder and
+    Grapnel.exe keep their names):
       Grapnel.exe            the start: the window (window/launcher.c, with the brass icon)
       Grapnel-console.cmd    the same build without the window, in a console (grapnel_build.py's options)
       LISEZMOI.txt, README.txt, NOTICE.txt, LICENSES\\
@@ -322,10 +323,10 @@ rem   Grapnel-console.cmd --nup "D:\game.nup" --out "C:\Grapnel"
 "%~dp0python\python.exe" -I -u "%~dp0app\scripts\grapnel-builder\grapnel_build.py" --toolchain "%~dp0toolchain" --llvm "%~dp0llvm" --python "%~dp0python\python.exe" %*
 """
 
-LISEZMOI = """Grapnel %(version)s : le constructeur pour Windows
+LISEZMOI = """Grapnel Shot %(version)s : le constructeur pour Windows
 ===================================================
 
-Grapnel fabrique, sur votre PC, le titre PS5 « Grapnel » (GRPN00001) à partir de VOTRE propre fichier du jeu (le .nup
+Grapnel Shot fabrique, sur votre PC, le titre PS5 « Grapnel Shot » (GRPN00001) à partir de VOTRE propre fichier du jeu (le .nup
 de Zelda Ocarina of Time, Nintendo Switch 2 Edition, avec sa mise à jour v131072). Ce dossier ne contient aucun fichier
 du jeu.
 
@@ -370,10 +371,10 @@ Sans la fenêtre : Grapnel-console.cmd --check, ou Grapnel-console.cmd --nup <fi
 Licences de chaque partie : NOTICE.txt et LICENSES\\.
 """
 
-README = """Grapnel %(version)s: the builder for Windows
+README = """Grapnel Shot %(version)s: the builder for Windows
 =========================================
 
-Grapnel makes, on your PC, the PS5 title "Grapnel" (GRPN00001) from YOUR OWN copy of the game (the .nup of Zelda Ocarina
+Grapnel Shot makes, on your PC, the PS5 title "Grapnel Shot" (GRPN00001) from YOUR OWN copy of the game (the .nup of Zelda Ocarina
 of Time, Nintendo Switch 2 Edition, with its update v131072). This folder holds no game file.
 
 1. Unpack the whole zip (right click, "Extract All...") into a folder of yours with a short path, C:\\Grapnel-Builder for
@@ -405,7 +406,7 @@ delete it when you no longer need it (about 6 GB). Without the window: Grapnel-c
 Grapnel-console.cmd --nup <file.nup> --out <folder>. Every part's licence: NOTICE.txt and LICENSES\\.
 """
 
-NOTICE = """Grapnel builder %(version)s for Windows: what is in this folder, and the licence of each part
+NOTICE = """Grapnel Shot builder %(version)s for Windows: what is in this folder, and the licence of each part
 =========================================================================================
 
 No game file and nothing made from one is in this folder. Each part keeps its own licence:
@@ -557,11 +558,11 @@ def main():
     if a.no_zip:
         return 0
     os.makedirs(out, exist_ok=True)
-    zpath = os.path.join(out, "Grapnel-Builder-%s-windows-x64.zip" % a.version)
+    zpath = os.path.join(out, "GrapnelShot-Builder-%s-windows-x64.zip" % a.version)
     names = make_zip(top, zpath)
     say("%s: %.0f MB, %d files" % (zpath, os.path.getsize(zpath) / 1e6, len(names)))
     with open(os.path.join(out, "MANIFEST.txt"), "w", encoding="utf-8", newline="\n") as f:
-        f.write("Grapnel builder %s for Windows (checkout %s)\n\n" % (a.version, version))
+        f.write("Grapnel Shot builder %s for Windows (checkout %s)\n\n" % (a.version, version))
         f.write("%-56s %12s  %10s  %s\n" % ("file", "bytes", "CRC32", "SHA-256"))
         f.write("%-56s %12d  %10d  %s\n\n" % (os.path.basename(zpath), os.path.getsize(zpath), crc32(zpath), sha256(zpath)))
         f.write("What the zip holds (%d files, %d bytes unpacked; path, bytes, CRC32):\n" % (len(names), total))
