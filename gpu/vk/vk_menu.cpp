@@ -1720,6 +1720,10 @@ Row rows[] = {
      "How much health Link loses from a hit. Normal is unchanged. Half rounds up to the next quarter heart. "
      "Changes apply at once; healing is unchanged. Heart protection takes priority. Debug tools Off makes it Normal "
      "until they are on again.", nullptr, false, true},
+    // (grapnel v13, Longshot #3255) the game's own invincibility: no hit lands, no knockback; for the run, never saved
+    {TAB_DEBUG, "Invincible", &opts.invincible, 0, 1, 1, tx_onoff,
+     "Hits pass Link by: no damage and no knockback, through the game's own invincibility. A hit the game makes land anyway "
+     "still does. For this run only. Debug tools Off turns it off.", nullptr, false, true},
     {TAB_DEBUG, "No-clip flight", nullptr, 0, 0, 0, nullptr,
      "Enable double-tap Jump for takeoff and landing. Hold Jump to climb or L to descend.", nullptr, false, true, 1},
     {TAB_DEBUG, "Mark position", nullptr, 0, 0, 0, nullptr,
@@ -1974,6 +1978,9 @@ int ultrawide_read = 1;   // (ultrawide= as read: saved again while HOS_OUTPUT_R
 std::string output_res_read;
 // (ps5, lot 69) The launch screen's mode, launcher= (vk_launcher.cpp: 0 always, 1 only when needed); -1: no line, none written
 int launcher_mode = -1;
+// (grapnel) The save profile the launch screen chose, save_profile= (launcher_logic.h kProfiles; host/nn_applet.c reads it at the
+// game's first account call); -1: no line, none written (profile 1)
+int save_profile = -1;
 /// (longshot) The Aspect ratio and Output resolution rows' ends from the screen's sizes and the player's own (known once the
 /// options and HOS_OUTPUT_RES are read), and the Aspect ratio of the size chosen: a size of a shape of its own is that shape,
 /// a 16:9 one is the monitor's shape or 16:9, as ultrawide= says (menu_init, before restart_init: what the run starts with)
@@ -2146,7 +2153,7 @@ int console_next(const Row& r, int v, int dir) {
 #endif
 bool row_shown(int i) {
     const int* v = rows[i].value;
-    return ((rows[i].cheat < 0 && v != &opts.damage_taken) || cheats_on()) && (v != &opts.reflex || reflex_available()) &&
+    return ((rows[i].cheat < 0 && v != &opts.damage_taken && v != &opts.invincible) || cheats_on()) && (v != &opts.reflex || reflex_available()) &&
            (v != &opts.antilag || antilag_available()) && (v != &opts.intel_compiles || intel_compiler_row()) &&
            (v != &opts.intel_quick || intel_compiler_row()) &&
            (!is_laptop_row(rows[i]) || laptop_row()) && (!is_back_row(rows[i]) || back_row()) &&
@@ -2165,7 +2172,7 @@ bool row_shown(int i) {
 bool console_shown(int i) {
     if (!console_menu()) return true;
     const Row& r = rows[i];
-    if (r.cheat >= 0 || r.value == &opts.debug_tools || r.value == &opts.damage_taken) return cheats_env;
+    if (r.cheat >= 0 || r.value == &opts.debug_tools || r.value == &opts.damage_taken || r.value == &opts.invincible) return cheats_env;
     if (!r.heading) return console_rows().listed[i];
     for (int j = i + 1; j < kRows; j++) {   // (the rows it heads: its tab's, up to its next title)
         if (rows[j].tab != r.tab) continue;
@@ -2448,6 +2455,7 @@ void save() {
             mine |= key == "vram_budget";
             mine |= key == "gpu_device_id";   // (the GPU device row's card: written below)
             mine |= key == "launcher";   // (lot 69: the launch screen's mode, written below)
+            mine |= key == "save_profile";   // (grapnel: the save profile, launcher_logic.h kProfileKey, written below)
             for (const Row& r : rows)
                 if (!mine && r.value && key == ini_key(r)) mine = true;
             if (!mine) others += line, others += others.back() == '\n' ? "" : "\n";
@@ -2476,7 +2484,8 @@ void save() {
                 const bool as_read = env_holds(&opts.output_res) && v == aspect_started;
 #endif
                 fprintf(f, "%s=%d\n", ini_key(r), as_read ? ultrawide_read : aspect_follows_host(v) ? 1 : 0);
-            } else if (r.value && r.value != &opts.game_lang && r.value != &output_pick) { // The device is saved by ID below.
+            } else if (r.value && r.value != &opts.game_lang && r.value != &output_pick &&
+                       r.value != &opts.invincible) { // The device is saved by ID below. (Invincible: for the run, not saved)
                 fprintf(f, "%s=%d\n", ini_key(r), saved_value(r.value));
             }
         }
@@ -2502,6 +2511,7 @@ void save() {
         // screen narrower than 16:9, see menu_init and host/hos_wide_size.h)
         fprintf(f, "options_version=6\n");
         if (launcher_mode >= 0) fprintf(f, "launcher=%d\n", launcher_mode);   // (lot 69: the launch screen's mode, once chosen)
+        if (save_profile >= 1) fprintf(f, "save_profile=%d\n", save_profile);   // (grapnel: the save profile, once chosen)
         fputs(others.c_str(), f);
         if (!can_bind()) fputs(kept.c_str(), f);
         for (int i = 0; i < HOS_KEY_N && can_bind(); i++) {   // (the stick's and camera's rows, HOS_KEY_MOVE_*/CAM_*, have no pad_ line; the ocarina note rows do)
@@ -3689,9 +3699,9 @@ std::string restart_line(ui::Ctx& c, float px, float width) {
 /// (longshot) The Debug tab's order: the tools' rows by their group (Row::cheat), Up and Down walking them so; Inventory item
 /// and Change quantity are not shown (the Inventory page edits every amount)
 struct DebugGroup { const char* title; int from, to; };   // (debug_tools_order[from, to))
-// (-1 is the saved Damage taken option, not a cheat action: beside Heart protection in Player)
-constexpr int debug_tools_order[] = {0, -1, 1, 11, 9, 10, 8, 2, 3, 7, 4};
-constexpr DebugGroup debug_groups[] = {{"Player", 0, 6}, {"Travel", 6, 9}, {"Camera & world", 9, 11}};
+// (-1 is the saved Damage taken option, not a cheat action: beside Heart protection in Player; -2 Invincible, grapnel v13)
+constexpr int debug_tools_order[] = {0, -1, -2, 1, 11, 9, 10, 8, 2, 3, 7, 4};
+constexpr DebugGroup debug_groups[] = {{"Player", 0, 7}, {"Travel", 7, 10}, {"Camera & world", 10, 12}};
 constexpr int kDebugGroups = sizeof debug_groups / sizeof debug_groups[0];
 constexpr int kDebugGeneralRows = 2;
 constexpr int kDebugTools = sizeof debug_tools_order / sizeof debug_tools_order[0];
@@ -3708,7 +3718,10 @@ int debug_rows(int* out, int* dev, int* dev_head) {
     for (int t = 0; t < kDebugTools; ++t)
         for (int k = 0; k < count; ++k) {
             const Row& r = rows[tab_row_to_global(TAB_DEBUG, k)];
-            if (debug_tools_order[t] == -1 ? r.value == &opts.damage_taken : r.cheat == debug_tools_order[t]) out[n++] = k;
+            if (debug_tools_order[t] == -1   ? r.value == &opts.damage_taken
+                : debug_tools_order[t] == -2 ? r.value == &opts.invincible
+                                             : r.cheat == debug_tools_order[t])
+                out[n++] = k;
         }
     *dev = n;
     if (quick_debug) return n;
@@ -5339,6 +5352,8 @@ void menu_init() {
             }
             if (!strcmp(line, "output_res")) output_res_read.assign(eq + 1, strcspn(eq + 1, "\r\n"));   // (lot 69)
             if (!strcmp(line, "launcher")) launcher_mode = std::clamp(atoi(eq + 1), 0, 1);   // (lot 69: the launch screen)
+            // (grapnel: the save profile as the file has it; menu_save_profile and the host take one off 1..4 as profile 1)
+            if (!strcmp(line, "save_profile")) save_profile = atoi(eq + 1);
             if (!strncmp(line, "toggle_", 7))
                 for (int i = 0; i < HOS_SW_N; i++)
                     if (i != HOS_SW_PLUS && i != HOS_SW_MINUS && !strcmp(line + 7, bind_names[i])) {
@@ -5632,7 +5647,8 @@ int menu_shadow_res() {
     return tier == 1 || tier == 2 ? 0 : tier >= 4 ? 2 : 1;   // (an unknown tier: 2200, the middle)
 }
 int menu_transition_autosave() { return transition_autosave_enabled.load(std::memory_order_relaxed); }
-int menu_damage_taken() { return cheats_on() ? opts.damage_taken : 1; }   // (Normal while the tools are off; the choice is kept)
+int menu_damage_taken() { return cheats_on() ? opts.damage_taken : 1; }
+int menu_invincible() { return cheats_on() ? opts.invincible : 0; }   // (grapnel v13: off while the tools are off; the row keeps its value)   // (Normal while the tools are off; the choice is kept)
 int menu_take_cheat_action() { return cheat_action.exchange(0, std::memory_order_relaxed); }
 
 void menu_note_present_sizes(uint32_t picture_w, uint32_t picture_h, uint32_t window_w, uint32_t window_h) {
@@ -5960,6 +5976,14 @@ int menu_launcher_mode() { return launcher_mode < 0 ? 0 : launcher_mode; }
 void menu_launcher_mode_set(int mode) {
     std::lock_guard lk(menu_mu);
     launcher_mode = std::clamp(mode, 0, 1);
+    save();
+}
+/// (grapnel) The save profile (save_profile=) as the file has it, -1 with no line; set and saved. The launch screen keeps it to
+/// 1..kProfiles (launcher_logic.h profile_valid: this file includes that header on the console only)
+int menu_save_profile() { return save_profile; }
+void menu_save_profile_set(int profile) {
+    std::lock_guard lk(menu_mu);
+    save_profile = profile;
     save();
 }
 /// (lot 69) The version as the start-up screen says it ("v3.0.0-rc.5 ...")

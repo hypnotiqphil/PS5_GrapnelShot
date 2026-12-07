@@ -200,10 +200,15 @@ static void obj_cache_flush(void);
 static int obj_cache_due;   /* (HOS_OBJ_CACHE: a thread's counts are due in the log line: obj_cache_flush) */
 static int mx_ix_on(void);
 static Obj *obj_mutex_ix(uint64_t key);
+/* (grapnel v13, Longshot Oberon 3.0's MX_IX_GUARD, rimidalv333, GPL-3.0) The index reads the game's MutexType + 8 (GP(key + 8)),
+   where obj_nockpt only hashes the key: a bogus key the game hands a lock (0x10, a field of a null object: Oberon's
+   declogs/21.log, NuCachedSource2 right after nn::movie's start, a SIGSEGV at the guest base + 0x18; seen here at a start
+   too) is looked up as before instead of read through. A key below the first megabyte or past the guest space is no mutex */
+static inline int mx_ix_valid(uint64_t key) { return key >= 0x100000ULL && key < HOS_GUEST_SPACE - 0x100; }
 static Obj *obj(uint64_t key, int kind) {
     hos_vcore_checkpoint();   /* (virtual cores: every nn::os call, where a better waiter takes the core) */
     if (__atomic_load_n(&obj_cache_due, __ATOMIC_RELAXED)) obj_cache_flush();   /* (HOS_OBJ_CACHE only: below) */
-    if (kind == K_MUTEX && key && mx_ix_on()) return obj_mutex_ix(key);
+    if (kind == K_MUTEX && mx_ix_valid(key) && mx_ix_on()) return obj_mutex_ix(key);
     return obj_nockpt(key, kind);
 }
 /* (grapnel, through rimidalv333's Longshot Oberon: PS5_Longshot_Plus #75, after ProsperoHookshot 3ed454af, iaminto, GPL-3.0; ported 2026-11-24. HOS_MUTEX_IX: on by default on
@@ -715,6 +720,9 @@ HLE(_ZN2nn2os15InitializeMutexEPNS0_9MutexTypeEbi) {
 }
 HLE(_ZN2nn2os13FinalizeMutexEPNS0_9MutexTypeE) {
     if (watched(ARG(0))) watch_log("finalize", ARG(0), 0, c, NULL);
+    /* (grapnel v13, as Oberon 3.0: HOS_MUTEX_IX's number taken out of the game's word, which the SDK leaves zero: a mutex made
+       again there is numbered again, not found by a number another object may hold) */
+    if (mx_ix_valid(ARG(0)) && mx_ix_on()) __atomic_store_n((uint32_t *)GP(ARG(0) + MX_IX_OFFSET), 0u, __ATOMIC_RELAXED);
     drop(ARG(0));
 }
 HLE(_ZN2nn2os9LockMutexEPNS0_9MutexTypeE) {

@@ -56,6 +56,7 @@ struct Program {
     std::atomic<bool> ready{false};
     bool failed = false, fallback = false, fallback_task = false;
     int layout = 1, fallback_topology = 0;
+    unsigned long long key = 0;   // (grapnel v13: named in FS_WAIT2's log line)
     Stages stages{&ready, {}};
 };
 struct PipeEntry {
@@ -71,10 +72,11 @@ int pr_keep() { return 0; }
 // (the census's first-use report, gpu/vk/vk_programs.h: off here)
 struct { bool on = false; void skipped() {} void pipeline(bool, bool) {} void pipeline_made(unsigned char) {} } use;
 struct { long long pipes_new = 0; } use_counters;
-struct Targets { bool persistent = true; };
+struct Targets { bool persistent = true; int n = 0; unsigned width = 0, height = 0; void* depth = nullptr; };   // (grapnel v13: FS_WAIT2's size, not screen-sized here)
 struct NvnState {};
 struct ParLock {};
-struct DrawArgs { bool indirect = true; int groups[3]{1, 1, 1}; int first_task = 0; void* occ_pool = nullptr; };
+struct DrawArgs { bool indirect = true; int groups[3]{1, 1, 1}; int first_task = 0; void* occ_pool = nullptr; bool mesh = false; int count = 0; };
+bool env_on(const char* n) { const char* e = getenv(n); return e && *e && *e != '0'; }   // (grapnel v13: RX_VK_FS_PIPE_SKIP)
 #define VK_NULL_HANDLE nullptr
 enum OccNotBegun { kOccTaskBatches };   // (vk_draw.cpp's occlusion query guard: the task batches leave it unbegun)
 struct OccGuard { OccGuard(int, const DrawArgs&) {} void drop(OccNotBegun) {} };

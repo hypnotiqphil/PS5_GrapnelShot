@@ -1596,6 +1596,87 @@ static void oot_player_speed(Ctx *c, uint64_t components) {
     logged = percent;
 }
 
+/* (grapnel v13, Longshot #3255's Invincible, MagicBeanDev, GPL-3.0; build e0f3ccfa's addresses, game_core::invincible and
+   layout::invincible there) The Debug tab's Invincible row (HOS_OPT_CHEAT_INVINCIBLE): Link takes no hit at all, through the
+   game's own invincibility, not by putting hearts back (Heart protection: the hit still lands, knockback and all). Link's life
+   component (his components + 0x2b8, its class 0x84b6c460) keeps a ring of name hashes that hold him invincible with no
+   reaction to a hit: storage +0x1c60, its size +0x1c68, its first +0x1c6c, how many +0x1c70; the game turns a hit away while it
+   holds any name. While the row is on, our name ("LSIV") is in it, put there by the game's own function (f_808f75e0, as the
+   behaviour node OneShotLifeSetInvincible calls it with IsNoReaction: the component, on, a pointer to the hash), and again
+   after a map load (a new Link, a new list). Off: taken out by that function when it is the last name (asked to take one out,
+   it empties the list), else by hand, the game's own names kept in their order (its own moment of invincibility, after a
+   fairy, say). Each update reads one switch while off; on, the list (a few words) too, and calls the game only to change it */
+#define OOT_INV_LIFE 0x2b8u
+#define OOT_INV_LIFE_CLASS 0x84b6c460ULL
+#define OOT_INV_SET 0x808f75e0ULL
+#define OOT_INV_NAMES 0x1c60u
+#define OOT_INV_SIZE 0x1c68u
+#define OOT_INV_START 0x1c6cu
+#define OOT_INV_COUNT 0x1c70u
+#define OOT_INV_NAME 0x5649534cu   /* ("LSIV" as bytes: no name the game hashes) */
+#define OOT_INV_MOST 64
+static uint64_t oot_inv_held;   /* (the life component our name was last put in, 0 none) */
+
+/* The ring at life: its names (from the first) into held, *n of them; 0 when it is no list (a size or count the game never makes) */
+static int oot_inv_list(Ctx *c, uint64_t life, uint64_t *names, int *size, int *start, uint32_t *held, int *n) {
+    *names = recomp_load64(c, life + OOT_INV_NAMES);
+    *size = (int)recomp_load32(c, life + OOT_INV_SIZE);
+    *start = (int)recomp_load32(c, life + OOT_INV_START);
+    *n = (int)recomp_load32(c, life + OOT_INV_COUNT);
+    if (*n == 0) return 1;
+    if (*size < 1 || *size > OOT_INV_MOST || *n < 0 || *n > *size || *start < 0 || *start >= *size || !*names) return 0;
+    for (int i = 0; i < *n; i++) held[i] = recomp_load32(c, *names + (uint64_t)((*start + i) % *size) * 4);
+    return 1;
+}
+
+/* The game's add (on) or removal of our name in life's list: f_808f75e0(life, on, &hash), the hash put below the stack */
+static int oot_inv_set(Ctx *c, uint64_t life, int on) {
+    A64Fn set = a64_lookup(OOT_INV_SET);
+    if (!set) return 0;
+    const Ctx saved = *c;
+    const uint64_t frame = (c->x[31] - 0x80) & ~0xfULL;
+    recomp_store32_sp(c, frame, OOT_INV_NAME);
+    c->x[31] = frame - 0x10;
+    c->x[0] = life, c->x[1] = on ? 1 : 0, c->x[2] = frame;
+    set(c);
+    *c = saved;
+    return 1;
+}
+
+static void oot_invincible(Ctx *c, uint64_t components) {
+    int rx_option(int id, int otherwise);
+    static int said;
+    const int on = rx_option(HOS_OPT_CHEAT_INVINCIBLE, 0) > 0;
+    if (!on && !oot_inv_held) return;
+    const uint64_t life = components ? recomp_load64(c, components + OOT_INV_LIFE) : 0;
+    if (!life || recomp_load64(c, life) != OOT_INV_LIFE_CLASS) return;
+    uint64_t names;
+    int size, start, n;
+    uint32_t held[OOT_INV_MOST];
+    if (!oot_inv_list(c, life, &names, &size, &start, held, &n)) return;
+    int has = 0;
+    for (int i = 0; i < n; i++) has |= held[i] == OOT_INV_NAME;
+    if (on && !has) {
+        if (oot_inv_set(c, life, 1)) {
+            oot_inv_held = life;
+            hos_log("cheats: Invincible on (Link's no-reaction list, the game's own invincibility)");
+        } else if (!said++) {
+            hos_log("cheats: Invincible could not be turned on: the game's function (0x808f75e0) is not in this build");
+        }
+    } else if (!on && has && n > 1) {   /* (the game's own names too: ours alone taken out, theirs kept in order) */
+        int k = 0;
+        for (int i = 0; i < n; i++)
+            if (held[i] != OOT_INV_NAME) recomp_store32(c, names + (uint64_t)((start + k++) % size) * 4, held[i]);
+        recomp_store32(c, life + OOT_INV_COUNT, (uint32_t)k);
+        oot_inv_held = 0;
+        hos_log("cheats: Invincible off (our name taken out; %d of the game's kept)", k);
+    } else if (!on && has) {
+        if (oot_inv_set(c, life, 0)) oot_inv_held = 0, hos_log("cheats: Invincible off");
+    } else if (!on) {
+        oot_inv_held = 0;
+    }
+}
+
 /* Whether the game moved Link since the flight last placed him: he is more than 2 units (the flight moves him 4 a second)
    from where it holds him. A respawn after a fall or a warp keeps his actor, so the flight took him straight back to
    where it had him, over the same drop: he fell, respawned and fell again until the flight was switched off. It starts
@@ -1637,6 +1718,7 @@ static void oot_update_player_cheats(Ctx *c, uint64_t actor, uint64_t components
     oot_teleport_followup(c);
     oot_inventory_refresh(c, now);
     oot_player_speed(c, components);
+    oot_invincible(c, components);   /* (grapnel v13, Longshot #3255) */
     oot_map_refresh(c, now);
     if (action >= OOT_CHEAT_ITEM_ACTION && action < OOT_CHEAT_ITEM_ACTION + 256 * (int)OOT_ITEM_COUNT) {
         oot_inventory_edit(c, action);

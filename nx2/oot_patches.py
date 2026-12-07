@@ -1365,18 +1365,50 @@ PG_SITES = [
          "    if (!c->x[23]) { hos_oot_proc_guard(1); goto L_800fa10c; }   %s\n"),
         ("L_800fa16c:;\n", "    if (!c->x[23]) { hos_oot_proc_guard(2); goto L_800fa10c; }   %s\n"),
         ("L_800fa198:;\n", "    if (!c->x[23]) { hos_oot_proc_guard(3); goto L_800fa10c; }   %s\n"),
+        # (2026-12-02, PG1b: declogs/34.log BaseProcExecutor SIGSEGV reading null+0x108 at L_800fa270; skips to existing null branch L_800fa3d8)
+        ("    c->x[8] = recomp_load64(c,(c->x[8] + c->x[9]));\n",
+         "    if (!c->x[8]) { hos_oot_proc_guard(6); goto L_800fa3d8; }   %s\n"),
     ]),
     ("void f_800fb340(Ctx *__restrict A64_NOESC c) {\n", [
         ("L_800fc0ac:;\n    c->x[22]=recomp_load64(c,c->x[24] + 0);\n",
          "    if (!c->x[22]) { hos_oot_proc_guard(4); goto L_800fc0a0; }   %s\n"),
         ("    if (!c->x[22]) { hos_oot_proc_guard(4); goto L_800fc0a0; }   " + "/* (nx2/oot_patches.py PG1) */" + "\n    c->x[19]=recomp_load64(c,c->x[22] + 208);\n",
          "    if (!c->x[19]) { hos_oot_proc_guard(5); goto L_800fc0a0; }   %s\n"),
+        # (2026-12-03, PG1c: sibling ObjArray freelist pop null deref guard, matching f_83226b50 / declogs/101.log)
+        ("L_800fc4f0:;\n",
+         "    if (!c->x[24]) { hos_oot_proc_guard(12); goto L_800fc5c8; }   %s\n"),
+    ]),
+    # (grapnel v13: PG1b and PG1c from Longshot Oberon 3.0, rimidalv333, GPL-3.0; the logs named are Oberon's)
+    # (2026-12-02, PG1b: declogs/50.log + 52/56.log Resource Control SIGSEGV reading null vtable + 0x10 during save/area load)
+    ("void f_836e4b00(Ctx *__restrict A64_NOESC c) {\n", [
+        ("    c->x[8]=recomp_load64(c,c->x[2] + 0);\n    c->x[11]=g_module_base + 0x836e4000ULL + (int64_t)23027712;\n",
+         "    if (!c->x[8]) { hos_oot_proc_guard(7); goto L_836e4c18; }   %s\n"),
+        ("    c->x[10]=recomp_load64(c,c->x[2] + 0);\n    c->x[11]=g_module_base + 0x836e4000ULL + (int64_t)23027712;\n",
+         "    if (!c->x[10]) { hos_oot_proc_guard(8); goto L_836e4b2c; }   %s\n"),
+    ]),
+    # (2026-12-03, PG1c: declogs/101.log BaseProcExecutor SIGSEGV writing null+0x10 in f_83226b50 under f_800f9cb0,
+    #  plus its sibling ObjArray freelist pops in f_83228c90 and f_800fad00: the inlined pop checked node == 0 only to
+    #  skip advancing free_list_head, then fell through and wrote through the null node under HOS_VCORES=0 concurrency)
+    ("void f_83226b50(Ctx *__restrict A64_NOESC c) {\n", [
+        ("L_83226ba4:;\n",
+         "    if (!c->x[22]) { hos_oot_proc_guard(9); c->x[20] = c->x[21]; goto L_83226c90; }   %s\n"),
+    ]),
+    ("void f_83228c90(Ctx *__restrict A64_NOESC c) {\n", [
+        ("L_83228e68:;\n",
+         "    if (!c->x[27]) { hos_oot_proc_guard(10); c->x[20] = 0; goto L_83228f80; }   %s\n"),
+    ]),
+    ("void f_800fad00(Ctx *__restrict A64_NOESC c) {\n", [
+        ("L_800fad9c:;\n",
+         "    if (!c->x[27]) { hos_oot_proc_guard(11); goto L_800fae68; }   %s\n"),
     ]),
 ]
 
+PG_PLACES = sum(len(places) for _, places in PG_SITES)   # (12)
+
 
 def patch_proc_guard(s):
-    """PG1's guards: (s, how many of the 5 places are in s with one, made now or before). A place whose text differs is left out"""
+    """PG1's guards (PG1b and PG1c's too, grapnel v13): (s, how many of the 12 places are in s with one, made now or before). A place
+    whose text differs, or whose label is not in its function, is left out"""
     found = 0
     for head, places in PG_SITES:
         at = _function(s, head)
@@ -1390,6 +1422,11 @@ def patch_proc_guard(s):
                 found += 1
                 continue
             if body.count(old) != 1:
+                continue
+            # (grapnel v13) only where the label it goes to is in the same function: the sites from Oberon 3.0 were read from its
+            # own lift; a label this lift did not make there would not compile, so that site is left out (and counted out)
+            target = re.search(r"goto (L_[0-9a-f]+);", guard)
+            if target and (target.group(1) + ":;") not in body:
                 continue
             body = body.replace(old, old + line, 1)
             found += 1
@@ -1441,8 +1478,8 @@ def report(paths, counts, protect_hearts=False):
         print("oot_patches: WARNING: the texture heap's compaction request was found %d times, not once" % total["texture compaction"])
     if protect_hearts and total["preload choice"] != 1:   # (without it HOS_OCB_HOLD_MS does nothing: the neighbours reload)
         print("oot_patches: WARNING: the preload manager's choice was found %d times, not once" % total["preload choice"])
-    if total["proc guards"] != 5:   # (grapnel, Oberon's PG1: without them a null entry in those loops crashes)
-        print("oot_patches: WARNING: the actor jobs' null guards were found at %d of 5 places" % total["proc guards"])
+    if total["proc guards"] != PG_PLACES:   # (grapnel, Oberon's PG1, PG1b and PG1c: without them a null entry there crashes)
+        print("oot_patches: WARNING: the null guards (PG1, PG1b, PG1c) were found at %d of %d places" % (total["proc guards"], PG_PLACES))
     if total["job barrier waits"] != len(BARRIER_SITES):   # (without them the job barriers sleep 20 us there, as before)
         print("oot_patches: WARNING: the job barriers were found in %d of %d functions"
               % (total["job barrier waits"], len(BARRIER_SITES)))

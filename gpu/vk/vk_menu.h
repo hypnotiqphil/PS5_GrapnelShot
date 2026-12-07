@@ -83,6 +83,7 @@ struct Options {
     int text_speed = 0;   // how fast dialogue prints: 0 the game's, 1 2x, 2 4x, 3 instant (host/nn_vi.c, nx2/oot_patches.py; HOS_TEXT_SPEED)
     int transition_autosave = 1;
     int damage_taken = 1; // 0 Half, 1 Normal, 2 Double, 3 Quadruple (host/oot_damage.c)
+    int invincible = 0;   // (grapnel v13, Longshot #3255) the Debug tab's Invincible, for the run: never saved (host/hos_main.c oot_invincible)
     int fov = 100;        // vertical gameplay field of view, 50..150% of the game's current angle (host/oot_fov.c)
     int text_size = 0;    // dialogue and signs' text size: 0 the game's, 1 110%, 2 125%, 3 150%, 4 175% (host/oot_text_size.c,
                           // nx2/oot_patches.py; HOS_TEXT_SIZE)
@@ -161,6 +162,10 @@ int menu_setting_get(const char* key, MkwVkSetting* out);
 bool menu_run_override(const char* key, int value);
 int menu_launcher_mode();
 void menu_launcher_mode_set(int mode);
+// (grapnel) The save profile the launch screen's PLAY button chooses (save_profile= in the options file), as the file has it
+// (-1: no line); set and saved. vk_launcher.cpp keeps it to 1..launcher::kProfiles (profile_valid)
+int menu_save_profile();
+void menu_save_profile_set(int profile);
 std::string menu_version();
 void menu_ui_forgotten();
 int menu_heart_protection();
@@ -169,7 +174,8 @@ int menu_free_camera();
 int menu_link_speed();   // (Movement speed in percent, 100 while the tools are off)
 int menu_transition_autosave();
 int menu_shadow_res();   // (Shadow resolution, HOS_OPT_SHADOW_RES: the size drawn, Auto resolved)
-int menu_damage_taken();   // (Damage taken, HOS_OPT_DAMAGE_TAKEN: 1, Normal, while the tools are off)
+int menu_damage_taken();
+int menu_invincible();   // (grapnel v13: Invincible, HOS_OPT_CHEAT_INVINCIBLE: 0 while the tools are off)   // (Damage taken, HOS_OPT_DAMAGE_TAKEN: 1, Normal, while the tools are off)
 int menu_take_cheat_action();
 void menu_note_frame(bool game_frame, int shown = 1);   // (the frame rates the FPS counter shows)
 /// The game's picture's size (the Output resolution, its crop) and the window's, at each present: the Window scaling filter

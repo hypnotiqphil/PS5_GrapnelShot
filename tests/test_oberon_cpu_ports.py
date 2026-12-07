@@ -38,7 +38,7 @@ def main():
     sync = (ROOT / "host/nn_os_sync.c").read_text(encoding="utf-8")
     assert "uint32_t ix;" in between(sync, "typedef struct Obj {", "SRWLOCK lk;"), "the index kept before owner (not cleared on reuse)"
     ob = between(sync, "static Obj *obj(uint64_t key, int kind) {", "\n}\n")
-    assert "if (kind == K_MUTEX && key && mx_ix_on()) return obj_mutex_ix(key);" in ob
+    assert "if (kind == K_MUTEX && mx_ix_valid(key) && mx_ix_on()) return obj_mutex_ix(key);" in ob   # (v13: MX_IX_GUARD)
     ix = between(sync, "static Obj *obj_mutex_ix(uint64_t key) {", "\n}\n")
     assert "__atomic_load_n(&o->key, __ATOMIC_RELAXED) == key && __atomic_load_n(&o->kind, __ATOMIC_ACQUIRE) == K_MUTEX" in ix
     nock = between(sync, "static Obj *obj_nockpt(uint64_t key, int kind) {", "\n}\n")

@@ -61,7 +61,7 @@ bool model_shown(bool available) { return available; }
 }
 '''
     for name in ("bool cheats_on(", "bool is_laptop_row(", "bool is_back_row(", "bool back_row(", "bool row_shown(",
-                 "int tab_row_count(", "int tab_row_to_global(", "int menu_damage_taken("):
+                 "int tab_row_count(", "int tab_row_to_global(", "int menu_damage_taken(", "int menu_invincible("):
         source += block(menu, name) + '\n'
     source += re.search(r"std::atomic<bool> transition_autosave_enabled\{[^}]+\};", menu).group() + '\n'
     for name in ("void sync_transition_autosave(", "int menu_transition_autosave("):
@@ -110,7 +110,7 @@ int main() {
     assert(!debug_warning && opts.debug_tools == 1 && opts.transition_autosave == 0);
     assert(menu_transition_autosave() == 0 && saves == 1);
     int order[64], dev, heading;
-    const char* expected[] = {"Debug tools", "Autosave:", "Heart protection", "Damage taken", "No-clip flight",
+    const char* expected[] = {"Debug tools", "Autosave:", "Heart protection", "Damage taken", "Invincible", "No-clip flight",
         "Movement speed", "Switch age", "Inventory", "Teleport", "Mark position", "Return to mark",
         "Free camera", "Set time"};
     for (int env = 0; env < 2; ++env) for (int enabled = 0; enabled < 2; ++enabled) {
@@ -143,12 +143,15 @@ int main() {
         assert(debug_step(order[0], -1) == order[n - 1]);
         assert(opts.damage_taken == 3); // Hiding the tools must not reset the saved option.
         assert(menu_damage_taken() == (env || enabled ? 3 : 1)); // Hidden means Normal for the host.
+        opts.invincible = 1;
+        assert(menu_invincible() == (env || enabled ? 1 : 0)); // (grapnel v13) Hidden means off for the host.
+        opts.invincible = 0;
     }
-    assert(kDebugGroups == 3 && kDebugTools == 11);
+    assert(kDebugGroups == 3 && kDebugTools == 12);   // (grapnel v13: Invincible in Player)
     assert(!std::strcmp(debug_groups[0].title, "Player"));
-    assert(debug_groups[0].from == 0 && debug_groups[0].to == 6);
-    assert(debug_groups[1].from == 6 && debug_groups[1].to == 9);
-    assert(debug_groups[2].from == 9 && debug_groups[2].to == 11);
+    assert(debug_groups[0].from == 0 && debug_groups[0].to == 7);
+    assert(debug_groups[1].from == 7 && debug_groups[1].to == 10);
+    assert(debug_groups[2].from == 10 && debug_groups[2].to == 12);
 }
 '''
     with tempfile.TemporaryDirectory(prefix="damage-debug-menu-") as tmp:

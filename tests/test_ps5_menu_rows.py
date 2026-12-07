@@ -198,8 +198,8 @@ layout 1|PlayStation"""
 # (lot 86: with HOOKSHOT_PS5_MIC=1 the microphone's rows under Volume as well: player 1's DualSense microphone is on)
 MIC_ROWS = "Audio|Volume\nAudio|Microphone\nAudio|Microphone gain\nAudio|Test microphone"
 
-# (with HOS_OOT_CHEATS=1, our trials: the Debug tab's switch, its tools and Damage taken, as on the PC with the tools on)
-DEBUG_TOOLS = ["Debug tools", "Heart protection", "Autosave:", "Damage taken", "No-clip flight", "Mark position", "Return to mark",
+# (with HOS_OOT_CHEATS=1, our trials: the Debug tab's switch, its tools, Damage taken and Invincible (grapnel v13), as on the PC with the tools on)
+DEBUG_TOOLS = ["Debug tools", "Heart protection", "Autosave:", "Damage taken", "Invincible", "No-clip flight", "Mark position", "Return to mark",
                "Set time", "Inventory item", "Change quantity", "Free camera", "Teleport", "Switch age", "Inventory",
                "Movement speed"]
 

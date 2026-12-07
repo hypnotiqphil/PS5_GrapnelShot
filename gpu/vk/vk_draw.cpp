@@ -3116,11 +3116,18 @@ double quick_budget_ms() {
     return ms;
 }
 /// (longshot) RX_VK_PIPE_WAIT_MS, read once and logged: quick_pipe.h
+/// (grapnel v13, Longshot Oberon 3.0's PIPE_BRIEF_WAIT) On the console, unset is 6 ms: a pipeline the driver's cache holds builds
+/// in ~0.5-3 ms and is drawn this frame instead of its draw being left out (one-frame pop-outs and black flashes at 0), while a
+/// cold build is still not waited out. RX_VK_PIPE_WAIT_MS=0: off, as before
 double pipe_wait_budget_ms() {
     static const double ms = [] {
         const char* e = getenv("RX_VK_PIPE_WAIT_MS");
         bool bad = false;
+#ifdef __PROSPERO__
+        const double v = e ? quick_pipe::wait_ms(e, &bad) : 6.0;
+#else
         const double v = quick_pipe::wait_ms(e, &bad);
+#endif
         if (bad) logf("vk: RX_VK_PIPE_WAIT_MS=%s is not a number of milliseconds: ignored", e);
         if (v > 0)
             logf("vk: a pipeline still being built, for a draw on earlier frames' targets, is moved to the queue's front and waited "
@@ -8287,9 +8294,17 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
             logf("vk: shaders still translating are waited out (RX_VK_TRANSLATE_WAIT_MS off)");
         return ms;
     }();
+    // (grapnel v13, Longshot Oberon 3.0's FS_WAIT + FS_WAIT2, rimidalv333, GPL-3.0) A screen-sized fullscreen or 2D pass (3 to 6
+    // vertices, no mesh, no indirect, at least 640x360: deferred lighting, fog, tonemap, post-process, the 3D's composite under
+    // the HUD), with or without depth, is never left out while its shader or pipeline is made: one left out was a frame with the
+    // whole 3D black, or King Zora lit cyan for a frame (Oberon's flash.log and 85.log; none in flash_test.log with it). A
+    // quick pipeline (quick_pipeline, must) or the wait stands in. RX_VK_FS_PIPE_SKIP=1: left out as before
+    static const bool fs_pipe_skip = env_on("RX_VK_FS_PIPE_SKIP");
+    const bool fullscreen_pass = !fs_pipe_skip && !d.mesh && !d.indirect && d.count > 0 && d.count <= 6 && at.n >= 1 &&
+                                 at.width >= 640 && at.height >= 360;
     if (!cp->ready.load(std::memory_order_acquire)) {
-        if (legacy_translation_skip && targets_persistent(at)) return use.skipped(), void(st_pending_skips++);
-        if (!always_wait && translate_wait_ms >= 0 && targets_persistent(at)) {
+        if (!fullscreen_pass && legacy_translation_skip && targets_persistent(at)) return use.skipped(), void(st_pending_skips++);
+        if (!always_wait && !fullscreen_pass && translate_wait_ms >= 0 && targets_persistent(at)) {
             static thread_local uint64_t budget_frame = ~0ull;
             static thread_local double budget_left = 0;
             const uint64_t frame = texture_frame_no();
@@ -8349,7 +8364,14 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
         if (use.on) use.pipeline(pe->ready.load(std::memory_order_acquire), use_counters.pipes_new != pipes_new);
     }
     if (!pe->ready.load(std::memory_order_acquire)) {
-        const bool may_skip = !always_wait && targets_persistent(at) && !writes_memory(p);
+        const bool may_skip = !always_wait && !fullscreen_pass && targets_persistent(at) && !writes_memory(p);   // (FS_WAIT2)
+        if (fullscreen_pass && targets_persistent(at) && !always_wait) {
+            static std::atomic<int> told_fs{0};
+            if (told_fs.fetch_add(1, std::memory_order_relaxed) < 8)
+                logf("vk: a screen-sized pass %016llx (%ux%u, %d vertices%s) drawn while its pipeline is made, not left out "
+                     "(FS_WAIT2; RX_VK_FS_PIPE_SKIP=1: as before)", (unsigned long long)p.key, at.width, at.height, d.count,
+                     at.depth ? ", with depth" : "");
+        }
         // (longshot, from Mako) one to draw with until the full build is done: from the caches, or quick (quick_pipeline). Else a
         // draw that may be left out first waits briefly for its build, moved to the queue's front (RX_VK_PIPE_WAIT_MS, off unless
         // set), and one that may not waits for it, running it here if no worker has (jobs_wait). RX_VK_PIPE_SKIP=0 waits for

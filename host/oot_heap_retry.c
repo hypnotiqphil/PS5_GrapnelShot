@@ -389,13 +389,15 @@ void hos_oot_heap_rest_end(Ctx *c, uint64_t holder) {
     c->x[8] = recomp_load64(c, recomp_load64(c, own) + VT_FREE_SIZE);
 }
 
-/* (PG1, 2026-11-27) nx2/oot_patches.py's null guards in the actor jobs' loops (f_800f9cb0: sites 1-3, f_800fb340: 4-5): an entry
-   another thread had not filled in yet, skipped for this frame where the game read through it and crashed (66.log, 69.log). Counted,
-   the first ones and every 100th logged */
+/* (PG1, 2026-11-27; PG1b, 2026-12-02; PG1c, 2026-12-03: grapnel v13 from Longshot Oberon 3.0) nx2/oot_patches.py's null guards
+   in the actor jobs' loops (f_800f9cb0: sites 1-3, 6; f_800fb340: 4-5, 12), awareness ObjArray freelist pops (f_83226b50: 9,
+   f_83228c90: 10, f_800fad00: 11), and Resource Control's pool release (f_836e4b00: sites 7-8, null vtable): an entry or
+   freelist node another thread had not filled in, already popped, or cleared, skipped where the game read through it and
+   crashed (Oberon's 66/69.log; declogs/34.log, 50.log, 101.log). Counted, the first ones and every 100th logged */
 void hos_oot_proc_guard(int site) {
-    static volatile long n[8];
-    if (site < 0 || site > 7) site = 0;
+    static volatile long n[16];
+    if (site < 0 || site > 15) site = 0;
     const long k = __atomic_add_fetch(&n[site], 1, __ATOMIC_RELAXED);
     if (k <= 5 || k % 100 == 0)
-        hos_log("oot: a null entry skipped in the actor jobs' loop (PG1 site %d, %ld so far there): the game would have crashed", site, k);
+        hos_log("oot: a null entry skipped (PG1 site %d, %ld so far there): the game would have crashed", site, k);
 }

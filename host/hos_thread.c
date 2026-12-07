@@ -779,6 +779,19 @@ HosThread *hos_thread_create(uint64_t guest_tt, uint64_t entry, uint64_t arg, ui
 void hos_thread_start(HosThread *t) {
     if (t->started) return;
     t->started = 1;
+#ifdef __PROSPERO__
+    /* (grapnel v13, Longshot Oberon 3.0's NP1, rimidalv333, GPL-3.0) The game's online library (nn::npln: Nintendo's network
+       services, built into the game) has no network on the console: every nifm and socket call is a stub. Its workers still
+       ran: in Oberon's logs one of them waited 10 s on a mutex another held at each launch, and about one start in four ended
+       in a SIGSEGV on nn.npln.Worker or nn.npln.Callback, in nn::os::LockMutex on a MutexType that was never set up (seen here
+       too: a start's crash on nn.npln.Worker). Its threads are not started: marked started, with no host thread, so WaitThread
+       and DestroyThread return at once (hos_thread_join: no handle). HOS_NPLN=1: started, as before */
+    if (!strncmp(t->name, "nn.npln", 7) && !env_on("HOS_NPLN")) {
+        static int told;
+        if (told++ < 8) hos_log("thread %s (the game's online library) not started: no network here (NP1; HOS_NPLN=1: started)", t->name);
+        return;
+    }
+#endif
     /* Host stack: lifted code nests a C call per guest call, so give it plenty. */
     t->handle = CreateThread(NULL, 64 << 20, thread_main, t, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
     if (!t->handle) hos_fatal(NULL, "CreateThread failed for %s", t->name);
