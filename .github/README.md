@@ -1,6 +1,6 @@
 <h1 align="center">
   <img src="../assets/grapnel.png" alt="" height="120"><br>
-  Grapnel
+  Grapnel Shot
 </h1>
 
 <p align="center">Longshot's recompilation of a classic console game, running natively on a jailbroken PS5.<br>
@@ -12,7 +12,16 @@ Built on your own PC, from your own copy of the game.</p>
 
 ## English
 
-### What Grapnel is
+### What Grapnel Shot is
+
+Grapnel Shot continues [Grapnel](https://github.com/morpheus302/PS5_Grapnel), morpheus302's port, and brings together fixes
+from the other builds of the game for the PC and the PS5: [Longshot](https://git.magicbean.dev/MagicBeanDev/Longshot)'s own,
+rimidalv333's [Longshot Oberon](https://github.com/rimidalv333/longshot-oberon) and groovy2312's
+[PS5 Longshot Plus](https://github.com/groovy2312/PS5_Longshot_Plus) (after heydemoura's PS5_Longshot). On top of Grapnel 0.2.6:
+save profiles, crash guards, less stutter, the Debug tab's cheats on the console (Invincible among them), save backups, and a
+builder that sends your own settings and brings the console's logs back. What changed, and where it came from: NOTICE.md and
+docs/development.md. On the console it is the same title as Grapnel (GRPN00001, `/data/grapnel`): it installs over it and
+keeps your saves.
 
 Grapnel is a port to the PS5 of [Longshot](https://git.magicbean.dev/MagicBeanDev/Longshot), the static recompilation of
 the Switch 2 release of *The Legend of Zelda: Ocarina of Time*. The game's code is translated to C and compiled for the
@@ -62,8 +71,8 @@ Grapnel is published before it is finished, so that others can help.
   many Intel Celeron, Pentium and Atom processors, older AMDs), the check says so and the builder leaves the shaders to the console,
   which prepares them itself at its first start (about an hour on a standard PS5; on such a PC the preparation would take
   about as long). The build sets it up by itself.
-  - **Windows:** `Grapnel-Builder-0.2.6-windows-x64.zip` from this repository's
-    [Releases](https://github.com/morpheus302/PS5_Grapnel/releases) page: a folder with everything in it (its LLVM, Python,
+  - **Windows:** `GrapnelShot-Builder-0.2.7-windows-x64.zip` from this repository's
+    [Releases](https://github.com/hypnotiqphil/PS5_Grapnel/releases) page: a folder with everything in it (its LLVM, Python,
     the console toolchain), nothing to install.
   - **Linux:** **LLVM 19.1.7**, git and Python 3.12 or newer, and **the console toolchain**,
     `grapnel-toolchain-0.3.3-linux-x64.tar.xz`, from the same page (the console's SDK, linker parts, driver, the shaders'
@@ -71,7 +80,7 @@ Grapnel is published before it is finished, so that others can help.
 
 ### Build it on Windows
 
-1. Unpack the whole `Grapnel-Builder-0.2.6-windows-x64.zip` (right click, "Extract All...") into a folder of yours with a
+1. Unpack the whole `GrapnelShot-Builder-0.2.7-windows-x64.zip` (right click, "Extract All...") into a folder of yours with a
    short path, `C:\Grapnel-Builder` for instance. Nothing to install, no administrator rights.
 2. Start `Grapnel.exe`. It is not signed: if Windows says "Windows protected your PC", click **More info**, then **Run
    anyway**. An antivirus may scan or block the builder's programs (`clang.exe`, `ld.lld.exe`, `zbic_unpack.exe`,
@@ -185,6 +194,16 @@ and **Quit**. The settings, saved at each change, are in five tabs:
 - **Launch:** show the screen **always**, or **when needed** (then hold **R1** while the title starts to see it; it also
   shows when the shader check finds a problem).
 
+**Save profiles.** **Play** shows a profile, 1 to 4: left and right change it before you start. Each profile has its
+own saves, with the game's own slots inside, so two people can keep their adventures apart on one console. **Square** on
+**Play** names the profile shown: a keyboard of letters, digits and `- . ' _`, up to 12 characters (square deletes, triangle
+adds a space, L1 or R1 changes the case, Options saves, back cancels). The names are in `/data/grapnel/hookshot_profiles.txt`,
+one `N=name` line a profile, which you can also edit in a file manager; a name changes nothing of the saves. The saves from
+before the profiles are profile 1's: nothing to move. The choice is kept for the next start; to switch in the middle of a
+session, use **Back to the Grapnel screen** in the in-game menu. With the launch screen set to **when needed**, the game
+starts with the last profile you chose (hold **R1** at the start to choose another). On the console, profile 1's saves are
+in `/data/grapnel/user/save/5a3c9e1f0b7d24680000000000000001/`, profile 2's in the folder ending `...0002`, and so on.
+
 **The shaders.** The builder prepared them on your PC: at the first start the **Shaders** page says **Ready** (the driver's
 cache in the title folder and the preparation's file beside the game, `hookshot_prepare_progress.txt`), and the console
 prepares nothing. On a PC whose processor has no AVX2, the builder did not: it put the census `hookshot_shaders.bin` (made
@@ -220,7 +239,8 @@ recorded, nothing is heard while the game does not listen, and the controller's 
 - The title closed itself: the end of `/data/grapnel/hookshot_log.txt` says why (low memory, most often when entering
   Castle Town or Kakariko after 20 minutes or more of play; see the known limits).
 
-Report problems in **[PS5_Grapnel's issues](https://github.com/morpheus302/PS5_Grapnel/issues)**, not to Longshot or Magic
+Report Grapnel Shot's problems in **[its issues](https://github.com/hypnotiqphil/PS5_Grapnel/issues)** (a zip from the builder's
+Get logs helps), not to Grapnel's author, Longshot or Magic
 Bean: they do not support the PS5. Say which console and firmware, which ShadowMountPlus, what you did in the game, and
 paste the end of `hookshot_log.txt` and the builder's `manifest.json`. **Never attach** the game, `eboot.bin`,
 `image.bin`, `prompts/` or a cache.
@@ -242,6 +262,7 @@ Hookshot are. It is a modified version of Longshot (commit `ac778751` of 2026-11
     Hookshot: Copyright (C) 2026 NotRexed and the Hookshot contributors
     Longshot: Copyright (C) 2026 the Longshot contributors
     Grapnel:  Copyright (C) 2026 morpheus302 and the Grapnel contributors
+    Grapnel Shot: Copyright (C) 2026 hypnotiqphil and the Grapnel Shot contributors
 
 The third-party parts and their licences are in [NOTICE.md](../NOTICE.md); what changed since Longshot, file by file and
 dated, is in [docs/grapnel-changes.md](../docs/grapnel-changes.md).
@@ -316,8 +337,8 @@ Grapnel est publié avant d'être fini, pour que d'autres puissent aider.
   ne l'a pas (x86-64-v3 : bien des Intel Celeron, Pentium et Atom, les AMD anciens), la vérification le dit et le constructeur
   laisse les shaders à la console, qui les prépare elle-même à son premier lancement (environ une heure sur une PS5
   standard ; sur un tel PC, la préparation durerait à peu près autant). La construction le met en place d'elle-même.
-  - **Windows :** `Grapnel-Builder-0.2.6-windows-x64.zip`, sur la page
-    [Releases](https://github.com/morpheus302/PS5_Grapnel/releases) de ce dépôt : un dossier qui contient tout (son LLVM,
+  - **Windows :** `GrapnelShot-Builder-0.2.7-windows-x64.zip`, sur la page
+    [Releases](https://github.com/hypnotiqphil/PS5_Grapnel/releases) de ce dépôt : un dossier qui contient tout (son LLVM,
     Python, la chaîne d'outils console), rien à installer.
   - **Linux :** **LLVM 19.1.7**, git et Python 3.12 ou plus récent, et **la chaîne d'outils console**,
     `grapnel-toolchain-0.3.3-linux-x64.tar.xz`, sur la même page (le SDK, les pièces de lien et le pilote de la console, la
@@ -325,7 +346,7 @@ Grapnel est publié avant d'être fini, pour que d'autres puissent aider.
 
 ### Construire sous Windows
 
-1. Décompressez tout `Grapnel-Builder-0.2.6-windows-x64.zip` (clic droit, « Extraire tout… ») dans un dossier à vous au
+1. Décompressez tout `GrapnelShot-Builder-0.2.7-windows-x64.zip` (clic droit, « Extraire tout… ») dans un dossier à vous au
    chemin court, par exemple `C:\Grapnel-Builder`. Rien à installer, pas de droits d'administrateur.
 2. Lancez `Grapnel.exe`. Il n'est pas signé : si Windows affiche « Windows a protégé votre ordinateur », cliquez sur
    **Informations complémentaires**, puis **Exécuter quand même**. Un antivirus peut examiner ou bloquer les programmes du
@@ -466,6 +487,18 @@ signalé comme tel sur l'écran de lancement. Deux options :
   /data/grapnel/hookshot_menu_fond.rgba [--panel X0,Y0,X1,Y1]` (faite sur le PC, puis copiée). Une image faite par
   quelqu'un d'autre est pour votre console seulement : ne la publiez pas.
 
+**Profils de sauvegarde.** **Jouer** affiche un profil, de 1 à 4 : gauche et droite le changent avant de lancer. Chaque
+profil a ses propres sauvegardes, avec les emplacements du jeu dedans : deux personnes gardent ainsi leurs aventures à part
+sur une même console. **Carré** sur **Jouer** nomme le profil affiché : un clavier de lettres, de chiffres et `- . ' _`,
+jusqu'à 12 caractères (carré efface, triangle ajoute une espace, L1 ou R1 change la casse, Options enregistre, retour annule).
+Les noms sont dans `/data/grapnel/hookshot_profiles.txt`, une ligne `N=nom` par profil, modifiable aussi dans un gestionnaire
+de fichiers ; un nom ne change rien aux sauvegardes. Les sauvegardes d'avant les profils sont celles du profil 1 : rien à déplacer. Le choix est gardé pour
+le démarrage suivant ; pour changer en cours de session, passez par **Revenir à l'écran Grapnel** dans le menu en jeu. Avec
+l'écran réglé sur **si nécessaire**, le jeu démarre avec le dernier profil choisi (tenez **R1** au démarrage pour en choisir
+un autre). Sur la console, les sauvegardes du profil 1 sont dans
+`/data/grapnel/user/save/5a3c9e1f0b7d24680000000000000001/`, celles du profil 2 dans le dossier finissant par `...0002`, et
+ainsi de suite.
+
 ### Le menu en jeu
 
 En jeu, **pavé tactile + R1** ouvre et ferme le menu Grapnel (Options reste la pause du jeu). Il montre les réglages qui
@@ -485,7 +518,8 @@ enregistré, rien n'est capté tant que le jeu n'écoute pas, et le bouton muet 
 - Le titre s'est fermé de lui-même : la fin de `/data/grapnel/hookshot_log.txt` dit pourquoi (mémoire basse, le plus
   souvent en entrant dans la citadelle ou à Cocorico après 20 minutes de jeu ou plus ; voir les limites connues).
 
-Signalez les problèmes dans les **[issues de PS5_Grapnel](https://github.com/morpheus302/PS5_Grapnel/issues)**, pas chez
+Signalez les problèmes de Grapnel Shot dans **[ses issues](https://github.com/hypnotiqphil/PS5_Grapnel/issues)** (le zip de
+« Récupérer les journaux » du constructeur aide), pas à l'auteur de Grapnel ni chez
 Longshot ni chez Magic Bean : ils ne s'occupent pas de la PS5. Dites quelle console et quel firmware, quel ShadowMountPlus,
 ce que vous faisiez dans le jeu, et collez la fin de `hookshot_log.txt` et le `manifest.json` du constructeur. **Ne joignez
 jamais** le jeu, `eboot.bin`, `image.bin`, `prompts/` ni un cache.
@@ -508,6 +542,7 @@ de Hookshot :
     Hookshot: Copyright (C) 2026 NotRexed and the Hookshot contributors
     Longshot: Copyright (C) 2026 the Longshot contributors
     Grapnel:  Copyright (C) 2026 morpheus302 and the Grapnel contributors
+    Grapnel Shot: Copyright (C) 2026 hypnotiqphil and the Grapnel Shot contributors
 
 Les composants tiers et leurs licences sont dans [NOTICE.md](../NOTICE.md) ; ce qui a changé depuis Longshot, fichier par
 fichier et daté, est dans [docs/grapnel-changes.md](../docs/grapnel-changes.md).

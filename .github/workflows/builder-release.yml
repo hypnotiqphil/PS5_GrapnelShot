@@ -1,0 +1,155 @@
+# The Grapnel Shot builder for Windows, made and attached to a GitHub release when one is published. Nothing here has or makes game
+# content: the package is the builder (this repository at the release's tag, Python, LLVM, the console toolchain); players add
+# their own game on their own PC.
+#
+#   checks     the builder's and the send's own tests (no game)
+#   package    scripts/grapnel-builder/make_windows_package.py on Linux: the portable folder zipped, its MANIFEST.txt
+#   check      the zip unpacked on Windows and its builder's tool check run (grapnel_build.py --check: LLVM, the toolchain, Python's
+#              packages, the ZBIC program, a compile for the console; no game)
+#   publish    the zip, its MANIFEST.txt and its SHA-256 attached to the release; only when the check passed
+#
+# The console toolchain is not built here (its sources are the payload SDK, PS5_Vulkan and the RADV branch it pins in
+# toolchain.json, built on a developer's PC: make_toolchain.py). It is taken from a release of this repository of its own, tagged
+# TOOLCHAIN_TAG, whose asset TOOLCHAIN_ASSET is that folder zipped; its SHA-256 is the repository variable TOOLCHAIN_SHA256
+# (Settings > Secrets and variables > Actions > Variables). docs/releasing-grapnel.md says how to make that release once.
+#
+# "Run workflow" (workflow_dispatch) does everything but publish, and keeps the package as the run's artifact.
+name: Builder release
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: The version the package is named with
+        default: test
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: builder-release-${{ github.event.release.tag_name || github.run_id }}
+  cancel-in-progress: false
+
+env:
+  # (the release's tag, its leading v dropped where the package is named: v0.2.7 -> 0.2.7)
+  BUILDER_VERSION: ${{ github.event.release.tag_name || inputs.version }}
+  TOOLCHAIN_TAG: toolchain-0.3.3
+  TOOLCHAIN_ASSET: grapnel-toolchain-0.3.3-windows-x64.zip
+  LLVM_MINGW: "20261117"   # (mstorsjo/llvm-mingw: Grapnel.exe and the two helper programs; make_windows_package.py --mingw)
+
+jobs:
+  checks:
+    name: The builder's tests (no game)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - name: Python's packages
+        run: python -m pip install -r requirements.txt
+      - name: The builder's tests
+        run: |
+          python -I -B tests/run_all.py --jobs 4 tests/test_grapnel_builder.py tests/test_grapnel_builder_027.py \
+            tests/test_grapnel_send.py tests/test_grapnel_cpu.py tests/test_grapnel_game_files.py
+
+  package:
+    name: The Windows package
+    needs: checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0   # (git describe names the package's VERSION)
+      - name: The tools the packaging runs
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y p7zip-full llvm-19
+      - name: llvm-mingw ${{ env.LLVM_MINGW }}
+        run: |
+          name=llvm-mingw-${LLVM_MINGW}-ucrt-ubuntu-22.04-x86_64
+          curl -fsSL --retry 5 --retry-delay 10 -o /tmp/mingw.tar.xz \
+            "https://github.com/mstorsjo/llvm-mingw/releases/download/${LLVM_MINGW}/${name}.tar.xz"
+          mkdir -p "$HOME/.local/opt"
+          tar -xJf /tmp/mingw.tar.xz -C "$HOME/.local/opt"
+          echo "MINGW=$HOME/.local/opt/${name}" >> "$GITHUB_ENV"
+      - name: The console toolchain (${{ env.TOOLCHAIN_TAG }})
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TOOLCHAIN_SHA256: ${{ vars.TOOLCHAIN_SHA256 }}
+        run: |
+          gh release download "$TOOLCHAIN_TAG" --repo "$GITHUB_REPOSITORY" --pattern "$TOOLCHAIN_ASSET" --dir /tmp/toolchain
+          if [ -z "$TOOLCHAIN_SHA256" ]; then
+            echo "::error::the repository variable TOOLCHAIN_SHA256 is not set (docs/releasing-grapnel.md)"; exit 1
+          fi
+          echo "$TOOLCHAIN_SHA256  /tmp/toolchain/$TOOLCHAIN_ASSET" | sha256sum -c -
+          mkdir -p build/toolchain
+          7z x -y -obuild/toolchain "/tmp/toolchain/$TOOLCHAIN_ASSET" > /dev/null
+          tc=$(dirname "$(find build/toolchain -name ps5_recipe.json | head -1)")
+          test -n "$tc" && test -f "$tc/toolchain.json" || { echo "::error::no toolchain folder (ps5_recipe.json) in the asset"; exit 1; }
+          echo "TOOLCHAIN_DIR=$PWD/$tc" >> "$GITHUB_ENV"
+      - name: What an earlier run downloaded (Python, LLVM for Windows, the wheels)
+        uses: actions/cache@v5
+        with:
+          path: build/downloads
+          key: grapnel-downloads-${{ hashFiles('scripts/grapnel-builder/make_windows_package.py') }}
+      - name: Package
+        run: |
+          python3 -I scripts/grapnel-builder/make_windows_package.py --version "${BUILDER_VERSION#v}" --out dist \
+            --stage build/stage --cache build/downloads --toolchain "$TOOLCHAIN_DIR" --mingw "$MINGW" \
+            --readobj /usr/lib/llvm-19/bin/llvm-readobj
+          cd dist && sha256sum GrapnelShot-Builder-*-windows-x64.zip > SHA256SUMS.txt && cat SHA256SUMS.txt
+      - uses: actions/upload-artifact@v5
+        with:
+          name: grapnel-builder-windows
+          path: dist/
+          retention-days: 14
+
+  check:
+    name: The package started on Windows
+    needs: package
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          name: grapnel-builder-windows
+          path: dist
+      - name: Unpack
+        shell: pwsh
+        run: |
+          $zip = Get-ChildItem dist\GrapnelShot-Builder-*-windows-x64.zip | Select-Object -First 1
+          Expand-Archive -Path $zip.FullName -DestinationPath unpacked
+      - name: The builder's tool check (no game)
+        shell: pwsh
+        run: |
+          $g = "unpacked\Grapnel"
+          & "$g\python\python.exe" -I "$g\app\scripts\grapnel-builder\grapnel_build.py" --check `
+            --toolchain "$g\toolchain" --llvm "$g\llvm" --python "$g\python\python.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  publish:
+    name: Attach to the release
+    needs: check
+    if: github.event_name == 'release'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          name: grapnel-builder-windows
+          path: dist
+      - name: Upload
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          sha256sum -c SHA256SUMS.txt
+          gh release upload "${{ github.event.release.tag_name }}" --repo "$GITHUB_REPOSITORY" --clobber \
+            GrapnelShot-Builder-*-windows-x64.zip MANIFEST.txt SHA256SUMS.txt
