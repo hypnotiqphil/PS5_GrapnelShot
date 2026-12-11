@@ -8,7 +8,7 @@
 //! loads no module of its own): its objects go into the one executable with the game's. The link is
 //! [`link_title`]: Grapnel's (`nx2/toolchain_ps5.py link_title`, PS5_VulkanTemplate's `link-title.sh`) — the CRT, the
 //! AGC link stubs, the recipe's lld command with RADV, then PS5_Vulkan's `ps5-native-tool` making the console's
-//! executable and its signed `eboot.bin`, and the title folder `GRPN00002` (`sce_sys/param.json`, `sce_module/libc.prx`,
+//! executable and its signed `eboot.bin`, and the title folder `GRPN00002` (`sce_sys/param.json` and its art, `sce_module/libc.prx`,
 //! the storage broker).
 //!
 //! The title is Grapnel Shot Next, apart from Grapnel Shot (GRPN00001): its own title id, its own data folder
@@ -556,6 +556,14 @@ fn link_steps(
     }
     let param = app.join("sce_sys/param.json");
     std::fs::write(&param, param_json(flexible)).map_err(|e| io(&param, e))?;
+    // (the home screen's art, which the console copies when the title is registered: the tile's icon0.png, and pic0.dds
+    // as both pic0.dds and pic1.dds, the console wanting both, as Grapnel Shot's builder puts them (grapnel_core.py
+    // TITLE_ART); assets/ps5/grapnel-next/: Grapnel's icon marked NEXT, Grapnel's background)
+    let art = t.root.join("assets/ps5/grapnel-next");
+    for (from, to) in [("icon0.png", "icon0.png"), ("pic0.dds", "pic0.dds"), ("pic0.dds", "pic1.dds")] {
+        let (src, dst) = (art.join(from), app.join("sce_sys").join(to));
+        std::fs::copy(&src, &dst).map_err(|e| io(&src, e))?;
+    }
     let prx = kit.vk.join("runtime/libc.prx");
     let bytes = std::fs::read(&prx).map_err(|e| io(&prx, e))?;
     let want = std::fs::read_to_string(prx.with_extension("prx.sha256")).unwrap_or_default();
