@@ -359,7 +359,9 @@ impl Toolchain {
             crate::ps5::TITLE_NAME,
             dir.display()
         ));
-        let nm = Some(find("llvm-nm", s)).filter(|p| p.is_file()).or_else(|| which("llvm-nm"));
+        // (binutils' nm where there is no llvm-nm, as for the PC: it reads the console's ELF objects alike. The PS5 link's
+        // weak references are listed with it: crate::ps5::link_title)
+        let nm = Some(find("llvm-nm", s)).filter(|p| p.is_file()).or_else(|| which("llvm-nm")).or_else(|| which("nm"));
         Ok(Toolchain {
             windows: false,
             mingw: None,

@@ -477,6 +477,11 @@ fn link_steps(
     others.extend(sos.iter().cloned());
     let mut ours = t.whole.clone();
     ours.push(host_a.clone());
+    // (an nm that does not run lists nothing: no weak reference would be set to 0, and the native tool would refuse the
+    // first as an import no module exports, _ZTH… of a thread_local)
+    if !t.nm.is_file() {
+        return Err(format!("no llvm-nm or nm for the link's weak references ({} is not there)", t.nm.display()));
+    }
     let defsyms = weak_undefined(&t.nm, &ours, &others);
     log.push_str(&format!("weak references set to 0: {}\n", defsyms.join(" ")));
     let elf = work.join("llvm-pie.elf");
