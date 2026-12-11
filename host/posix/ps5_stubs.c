@@ -73,8 +73,9 @@ void hos_prof_start(void) {
 #include "../hos_crash_record.h"
 int hos_crash_helper_main(int argc, char **argv) { (void)argc, (void)argv; return -1; }
 void hos_crash_watch_start(int argc, char **argv) { (void)argc, (void)argv; }
-void hos_crash_test_arm(void) {}
-void hos_crash_record_fatal(const uint64_t *guest_registers, int reason) { (void)guest_registers, (void)reason; }
+/* (Grapnel Shot Next) hos_crash_test_arm and hos_crash_record_fatal are Longshot 4.1's own on the console too:
+   host/hos_crash_test.c (nothing without HOS_CRASH_TEST) and host/mkw_glue.c (its record written by
+   hos_crash_record_write below, which records nothing) */
 void hos_crash_record_start(const char *version) { (void)version; }
 void hos_crash_clean_end(void) {}
 void hos_crash_quit_asked(void) {}
