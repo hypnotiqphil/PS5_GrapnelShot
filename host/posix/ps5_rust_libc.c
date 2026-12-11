@@ -12,6 +12,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/types.h>
+#include <unistd.h>
 
 int accept4(int s, struct sockaddr *a, socklen_t *l, int flags) {
     const int fd = accept(s, a, l);
@@ -40,6 +41,24 @@ int memfd_create(const char *name, unsigned flags) {
     (void)name, (void)flags;
     errno = ENOSYS;
     return -1;
+}
+int pipe2(int fds[2], int flags) {   /* (Rust's process spawning: its pipes, as accept4 above does its flags) */
+    if (pipe(fds) != 0) return -1;
+    for (int i = 0; i < 2; i++) {
+        if (flags & O_CLOEXEC) fcntl(fds[i], F_SETFD, FD_CLOEXEC);
+        if (flags & O_NONBLOCK) fcntl(fds[i], F_SETFL, fcntl(fds[i], F_GETFL) | O_NONBLOCK);
+    }
+    return 0;
+}
+int setgid(gid_t g) {   /* (Rust's process spawning, in the child: a title has no other group to take) */
+    (void)g;
+    errno = EPERM;
+    return -1;
+}
+int posix_fadvise(int fd, off_t offset, off_t len, int advice) {   /* (the renderer's program cache, vk_progcache.cpp: advice
+                                                                       only, so taken and ignored) */
+    (void)fd, (void)offset, (void)len, (void)advice;
+    return 0;
 }
 int posix_spawn_file_actions_addchdir(void *fa, const char *path) {   /* (a title starts no program) */
     (void)fa, (void)path;
