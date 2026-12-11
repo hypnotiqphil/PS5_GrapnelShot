@@ -73,7 +73,9 @@
 #endif
 #include "vk_draw.h"   // (extern_guarded_shader_module, extern_guarded_compute)
 #include "ubo_ssbo_fast.h"
+#include "shadow_store.h"   // (the texture shadow's copies in blocks of their own; before vk_work.h, the last)
 #include "vk_work.h"   // (after the others: counts the commands that do GPU work, for full_barrier)
+#include "vk_gputrail.h"   // (ps5: the GPU trail, RX_VK_GPU_TRAIL)
 #ifdef __PROSPERO__
 // (ps5) the guest window's side of an import (host/posix/ps5_window.c, ps5.h) and the stage trail (ps5_early.c): the
 // back end is linked into the eboot with them
@@ -2438,7 +2440,7 @@ void scratch_give(void* p, size_t bytes) {
     ::operator delete(p);
 }
 
-const uint8_t* memory_as_submitted(uint64_t guest, const uint8_t* live, uint64_t n, ScratchBytes& scratch) {
+const uint8_t* memory_as_submitted(uint64_t guest, const uint8_t* live, uint64_t n, std::vector<uint8_t>& scratch) {
     if (!n || !shadow_n.load(std::memory_order_relaxed) || overlay_off()) return live;
     std::lock_guard lk(shadow_mu);
     bool any = false;

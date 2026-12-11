@@ -111,6 +111,8 @@ mod os {
         // SAFETY: one system call between fork and exec: a browser or file manager keeps none of the game's files.
         unsafe {
             c.pre_exec(|| {
+                // (Linux's; elsewhere (FreeBSD, the PS5, which starts no program anyway) the child keeps what it inherits)
+                #[cfg(target_os = "linux")]
                 libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, libc::CLOSE_RANGE_CLOEXEC);
                 Ok(())
             });

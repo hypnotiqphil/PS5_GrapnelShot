@@ -2411,10 +2411,6 @@ bool framegen_record(VkCommandBuffer cmd, VkImageView src, uint32_t sw, uint32_t
         if (fsr3fi_frames(cmd, *set, cur_ring, uw, uh, sequence, native_pq, made_t, made_slot, fsr_n) == fsr_n && fsr_n > 0)
             set->made = fsr_n, maker = FgMaker::Fsr3;
     }
-#endif
-    if (!held && set->made == 0 && blend && m == 2 && fsr3fi::frames_wanted())
-        set->made = fsr3fi_frame(cmd, *set, cur, uw, uh, sequence, native_pq);
-    if (maker == FgMaker::None && set->made) maker = neural_made ? FgMaker::BuiltIn : FgMaker::Fsr3;
     if (!held && set->made == 0 && blend && m > 1) {
         pass(cmd, fg.flow, {{fg.lumas[luma_prev].view, fg.nearest}, {fg.lumas[luma_cur].view, fg.nearest},
                             {fg.flows[0].view, VK_NULL_HANDLE}}, cw, ch);

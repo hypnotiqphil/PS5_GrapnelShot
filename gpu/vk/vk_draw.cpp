@@ -136,6 +136,11 @@ extern std::atomic<uint32_t> g_table_check_unchecked;
 #include "xess_rules.h"      // (xess_rules::env_mode for temporal scene gating)
 #include "draw_overhead_lean.h"   // (RX_VK_DRAW_OVERHEAD_LEAN: inline draw/descriptor/pass lean guards)
 #include "vk_work.h"   // (after the others: counts the commands that do GPU work, for full_barrier)
+#include "cheap_clock.h"   // (ps5, lot 59: RX_VK_CHEAP_CLOCK, skip_live's look at the clock)
+#include "console_prepare.h"   // (ps5, lot 82: the console's own shader preparation's rules)
+#include "draw_lean.h"   // (ps5, lot 67: RX_VK_TEX_LEAN, RX_VK_SMALL_COSTS, RX_VK_INDEX_FIRST)
+#include "vk_gputrail.h"   // (ps5: the GPU trail, RX_VK_GPU_TRAIL)
+#include "vk_launcher.h"   // (ps5: ConsolePrepFacts, the console's preparation's view)
 
 namespace mkwvk {
 static bool route_scene_format(VkFormat f);   // (the FPS counter footer's, below upscale_stub)
@@ -741,7 +746,7 @@ bool skip_live(uint64_t key) {
 #endif
         if (!ec) {
             const int64_t size = (int64_t)fsize;
-            const int64_t time = (int64_t)ftime.time_since_epoch().count();
+            const int64_t time = ftime_count;
             if (size != last_size || time != last_time) {
                 last_size = size, last_time = time;
                 keys.clear();
@@ -2348,7 +2353,7 @@ void compute_compiled_log(const ComputeCompiling& c, int64_t ms) {
          : u.shared_memory ? "held to 32 lanes, for its shared memory in one warp" : "held to 32 lanes",
          c.of.workgroup[0], c.of.workgroup[1], c.of.workgroup[2], u.shared_memory);
     if (asked_ms >= 0) {   // (diagnosis: when it ended, by the boot clock /proc/uptime reads, to match memory samples to it)
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__PROSPERO__)
         timespec ts{};
         clock_gettime(CLOCK_BOOTTIME, &ts);
         logf("vk: compute pipeline of %016llx: ended at %.2f after %.2f s", (unsigned long long)c.of.key, ts.tv_sec + ts.tv_nsec / 1e9,
@@ -14217,7 +14222,7 @@ bool prepare_run(void (*progress)(size_t done, size_t total), bool background, b
         Sleep(100);
         if (next.load() >= total + threads.size()) break;
     }
-    for (std::thread& t : threads) t.join();
+    for (auto& t : threads) t.join();
     if (!prepare_stopped()) prepare_programs_done().done.store(steps.finished.load());   // (the last count the builder is told)
     if (!background) state_list_prepare(nullptr);   // (in play it is too late for the precompile: an update's is state_list_run, before)
     if (!env_on("RX_VK_SEED_CHECK")) seed_close();
@@ -16302,13 +16307,13 @@ void prep_work(bool force) {
     prep_view_set([](ConsolePrepView& v) { v.phase = 3; });
     {
         std::string where;
-        uint64_t last = driver_cache_bytes(&where);
+        uint64_t last = driver_cache_bytes(&where, nullptr);
         int same = 0;
         const auto s0 = clock::now();
         while (same < 3 && clock::now() - s0 < std::chrono::seconds(30)) {
             Sleep(500);
             where.clear();
-            const uint64_t now = driver_cache_bytes(&where);
+            const uint64_t now = driver_cache_bytes(&where, nullptr);
             same = now == last ? same + 1 : 0;
             last = now;
         }

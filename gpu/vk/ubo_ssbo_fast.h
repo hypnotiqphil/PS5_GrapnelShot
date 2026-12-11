@@ -71,7 +71,11 @@ struct ReadSpanPoolView {
 };
 
 // Trivial POD (no ctor/dtor) so a namespace-scope thread_local in vk_draw.cpp needs no TLS init guard.
+#ifdef __PROSPERO__   // (ps5: a thread-local's alignment is 32 at most there, emulated TLS; the table is one)
+struct alignas(32) ReadSpanTable {
+#else
 struct alignas(64) ReadSpanTable {
+#endif
     static constexpr size_t kBuckets = 64;
     static constexpr size_t kBucketMask = kBuckets - 1;
 

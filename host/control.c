@@ -59,6 +59,7 @@ int hos_control_input(uint64_t *buttons, int32_t stick[4]) { (void)buttons, (voi
 void hos_control_log(const char *line) { (void)line; }
 int hos_control_mem_level(const char *v) { return v && *v ? -1 : 0; }
 int hos_control_serve(const char *path, const HosControlGame *game) { (void)path, (void)game; return 0; }
+int hos_control_adopt(intptr_t h) { (void)h; return 0; }   /* (Longshot 4: a client the builder hands over; none on the console) */
 #else
 
 #define CTL_LINE_MAX 65536            /* a request longer than this is refused (too_long) */

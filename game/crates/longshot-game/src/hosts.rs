@@ -166,7 +166,10 @@ pub fn hosts() -> Hosts {
         icons: Some(Arc::new(crate::textures::ItemIcons)),
         drawn: drawn(),
         mods_tab: Some(Arc::new(crate::mods_host::Game)),
+        #[cfg(not(target_vendor = "sie"))]
         shaders: Some(Arc::new(effect_compiler::Cached::new(mod_effects_cache()))),
+        #[cfg(target_vendor = "sie")]
+        shaders: None,
         at_start: Some(Arc::new(crate::settings_now::AtStart)),
     }
 }
@@ -174,6 +177,7 @@ pub fn hosts() -> Hosts {
 /// Where the mods' compiled screen effects are kept (`effect_compiler::Cached`): `mod-effects/` in the shader cache
 /// folder (`LONGSHOT_SHADER_CACHE`, set by the builder's play: shared by every build on this PC), else in the game
 /// folder's `cache/`; none, compiled at every start.
+#[cfg(not(target_vendor = "sie"))]
 fn mod_effects_cache() -> Option<std::path::PathBuf> {
     use host_sys::paths::{self, Dir};
     let shared = paths::switch("LONGSHOT_SHADER_CACHE").filter(|s| !s.is_empty()).map(std::path::PathBuf::from);

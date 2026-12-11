@@ -17,8 +17,6 @@ game-sites.workspace = true
 api.workspace = true
 key-names.workspace = true
 binds.workspace = true
-# (a mod's screen effects compiled from its GLSL when it asks for them: shaderc, glslang inside)
-effect-compiler.workspace = true
 # (UI's thread and its C frame: game/DESIGN.md, "The mods' UI in Rust")
 game-ui.workspace = true
 profile-mods.workspace = true
@@ -68,3 +66,9 @@ build-driver.workspace = true
 
 [lints]
 workspace = true
+
+# (a mod's screen effects compiled from its GLSL when it asks for them: shaderc, glslang inside. Not on the PS5 (target_vendor
+# "sie", Grapnel Shot Next): shaderc's C++ is not built for the console; the system mods' effects come compiled, and a mod's
+# GLSL effect is refused there as on a build without the compiler)
+[target.'cfg(not(target_vendor = "sie"))'.dependencies]
+effect-compiler.workspace = true

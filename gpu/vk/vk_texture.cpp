@@ -98,6 +98,10 @@
 #include "settings/settings.h"   // (settings_start: the hidden settings read once)
 #include "setting_text.h"          // (a hidden setting as its old switch's text, for linux_pressure's rules)
 #include "vk_work.h"   // (after the others: counts the commands that do GPU work, for full_barrier)
+#include "load_peak.h"   // (ps5)
+#include "tex_peaks.h"   // (ps5)
+#include "tex_storage.h"   // (ps5)
+#include "vk_gputrail.h"   // (ps5: the GPU trail, RX_VK_GPU_TRAIL)
 #ifdef __PROSPERO__
 // (ps5) the guest window's answer for storage nothing wrote (host/posix/ps5_window.c, ps5.h): the back end is linked into
 // the eboot with it
@@ -285,6 +289,8 @@ template <class Set> void rendered_forget(const Set& gone) {   // (before the te
 }
 uint64_t frame_no = 1;
 uint64_t total_bytes = 0;
+// (ps5, Grapnel 2026-11-15) what each present made (tex_peaks.h: the bursts of texture_frame, RX_VK_EVICT_BURST_*, RX_VK_EVICT_KEEP_FREE_MB)
+tex_peaks::MadeRing made_ring;
 
 // (RX_VK_LOG_REMADE=1) Textures evicted and made again within 600 frames, and those of them that were then sampled
 // empty (storage the GPU rendered, not uploaded): what the eviction's minimum age below is measured by
@@ -5045,6 +5051,7 @@ Texture* create(const Key& key, const nvn_tex* t, VkFormat vf, bool astc, int bw
     // MB held, and a budget of 4035 MB took 4300)
     if (!x.sparse) x.pad = std::max(x.bytes, allocation_size(x.allocation)) - x.bytes;
     total_bytes += x.bytes + x.pad;
+    made_ring.add(frame_no, x.bytes + x.pad, as_target);   // (ps5, Grapnel: the bursts, texture_frame)
     // into GENERAL (or TRANSFER_DST_OPTIMAL -> DEPTH_STENCIL_ATTACHMENT_OPTIMAL for depth), and cleared
     // (a target the game renders into before writing it all reads zeros, not garbage)
     VkCommandBuffer cmd = upload_cmd();
@@ -7611,173 +7618,7 @@ Texture* texture_for_present(const nvn_tex* t) {
     return best ? best : tex;
 }
 
-// ---- (ps5, 2026-11-10) what the textures' storage holds of the game's memory: counted every 600 presents, nothing changed ----
-// On the Switch a texture exists once, in the game's pool memory, which the GPU samples. Here it exists twice: the game's
-// copy in the guest window (often ASTC at full size) and the image made of it (decoded, and on the console without its top
-// levels: RX_VK_TEX_MAX_DIM). The window is 7 GiB of the console's 12, about 3 of them where the game keeps its graphics
-// pools, and memory is what ends a session there. This says, with the textures' line: how much of the game's memory is
-// texture storage (every texture the game has, texture_storage_runs; then those with an image, by kind, shared storage
-// counted once), how much of that has memory behind it in the window now, and for how much of the backed part the image
-// already holds all of it and nothing has written since its upload (the write watch's generations, as texture_touch asks),
-// by how long ago the texture was last used; then what a decommit of those ranges would give back (whole 64 KiB units, not
-// pinned by an import: a unit two textures share goes only when both let it), the images' own size, and the storage of
-// the levels the images leave out, which no upload ever reads. The rules are tex_storage.h's. It reads the cache and the
-// window's bits, never the storage itself, uploads nothing and marks nothing: not texture_dirty (which renews a virtual
-// pool's page map) nor gpu_wrote_into (which notes what it saw).
-// RX_VK_STORAGE_REPORT=0: no line. Off the console nothing says what is backed (those figures are 0) and the line is off
-// unless RX_VK_STORAGE_REPORT=1.
 namespace {
-bool storage_report_on() {
-    // (read at the first report, not in a static initializer: the console's settings file is read in main)
-    static const bool on = [] {
-        const char* e = getenv("RX_VK_STORAGE_REPORT");
-#ifdef __PROSPERO__
-        return !(e && e[0] == '0');
-#else
-        return e && e[0] == '1';
-#endif
-    }();
-    return on;
-}
-/// The bytes of guest [lo, hi) with memory of their own in the window; of them those an import pinned; and what a decommit
-/// of the range would give back (tex_storage::count's question). 0 off the console
-uint64_t window_backed(uint64_t lo, uint64_t hi, uint64_t* pinned, uint64_t* free) {
-#ifdef __PROSPERO__
-    return hos_ps5_guest_backed_bytes(host->guest_base() + lo, (size_t)(hi - lo), pinned, free);
-#else
-    (void)lo, (void)hi;
-    if (pinned) *pinned = 0;
-    if (free) *free = 0;
-    return 0;
-#endif
-}
-void storage_report() {
-    if (!storage_report_on()) return;
-    namespace ts = tex_storage;
-    const auto t0 = std::chrono::steady_clock::now();
-    static std::vector<ts::Span> spans, pieces;   // (the replay's lock held: one report at a time)
-    spans.clear();
-    uint64_t sum[ts::KINDS]{}, image[ts::KINDS]{}, clean_image = 0, in_virtual = 0, unmapped = 0;
-    uint64_t left_out = 0, left_out_backed = 0, left_out_free = 0;   // (the storage of levels the images leave out)
-    size_t n = 0, n_clean = 0;
-    for (const auto& kv : textures) {
-        const Texture& x = *kv.second;
-        if (!x.guest_size) continue;
-        // (written since: from the generation texture_touch would ask from. An image the GPU wrote that the game still has
-        // is the content, and its storage is not looked at; unless all the GPU did was clear it (a font cache), whose
-        // storage counts as any uploaded texture's, from the clear on; one the game finalized, from then on)
-        const bool gpu_image = x.gpu_written && !x.only_cleared;
-        const bool looked_at = x.uploaded && !(gpu_image && !x.released);
-        const uint32_t since = !x.gpu_written ? x.upload_gen
-                                              : std::max(x.upload_gen, x.only_cleared && !x.released ? x.gpu_gen : x.release_gen);
-        const size_t first = spans.size();
-        bool written = false;
-        const auto run = [&](uint64_t guest, uint64_t bytes) {
-            if (spans.size() > first && spans.back().hi == guest) spans.back().hi += bytes;
-            else spans.push_back(ts::Span{guest, guest + bytes});
-            written = written || (looked_at && memory_written_since(guest, bytes, since));
-        };
-        if (x.gpu < (1ull << 40)) {
-            if (x.guest) run(x.guest, x.guest_size);
-        } else {   // (a virtual pool's: its 64 KB pages where they are mapped now)
-            for (uint64_t off = 0; off < x.guest_size;) {
-                const uint64_t k = std::min<uint64_t>(x.guest_size - off, 0x10000 - ((x.gpu + off) & 0xFFFF));
-                if (const uint64_t g = host->gpu_guest(x.gpu + off)) run(g, k), in_virtual += k;
-                else unmapped += k;
-                off += k;
-            }
-        }
-        const ts::Kind kind = ts::kind_of(x.astc, is_bc(x.format) || is_astc(x.format), gpu_image, x.mem_uploads != 0);
-        const ts::State state = ts::state_of(x.uploaded, gpu_image, x.mem_uploads != 0, written);
-        for (size_t i = first; i < spans.size(); i++)
-            spans[i].kind = kind, spans[i].state = state, spans[i].unused = frame_no - std::min(frame_no, x.last_frame);
-        n++, sum[kind] += x.guest_size, image[kind] += x.bytes + x.pad;
-        if (state == ts::CLEAN) n_clean++, clean_image += x.bytes + x.pad;
-        // (a texture whose image leaves out its top levels, RX_VK_TEX_MAX_DIM: the start of each layer's chain, up to the
-        // first level kept, is storage no upload reads, first or later: upload_astc_gpu stages each layer from there, and
-        // upload's own loop goes by the image's levels. Counted for each texture: storage two of them share, twice)
-        if (x.skip && x.guest && x.gpu < (1ull << 40)) {
-            const uint64_t layer_size = x.layers > 1 ? x.L.layer_size : std::max<uint64_t>(x.L.layer_size, x.guest_size);
-            const uint64_t kept_from = level_geo(x, 0).offset;
-            for (uint32_t layer = 0; layer < x.layers && layer_size && kept_from; layer++) {
-                const uint64_t lo = (uint64_t)layer * layer_size, hi = std::min(lo + std::min(kept_from, layer_size), x.guest_size);
-                if (lo >= hi) break;
-                uint64_t free = 0;
-                left_out += hi - lo, left_out_backed += window_backed(x.guest + lo, x.guest + hi, nullptr, &free), left_out_free += free;
-            }
-        }
-    }
-    ts::pieces_of(spans, pieces);
-    ts::Totals t;
-    ts::count(pieces, window_backed, t);
-    uint64_t state_once[ts::STATES]{};
-    for (const ts::Span& p : pieces) state_once[p.state] += p.hi - p.lo;
-    struct Game {
-        uint64_t bytes = 0, backed = 0, pinned = 0;
-    } game;   // (every texture the game has, with an image or not)
-    texture_storage_runs([](uint64_t lo, uint64_t hi, void* ctx) {
-        Game& g = *static_cast<Game*>(ctx);
-        uint64_t pinned = 0;
-        g.bytes += hi - lo, g.backed += window_backed(lo, hi, &pinned, nullptr), g.pinned += pinned;
-    }, &game);
-    const auto mb = [](uint64_t v) { return (unsigned long long)(v >> 20); };
-    const auto all = [](const uint64_t* v) { return v[ts::ASTC] + v[ts::BLOCK] + v[ts::PLAIN] + v[ts::TARGET]; };
-#ifdef __PROSPERO__
-    const char* const where = "";
-#else
-    const char* const where = "; off the console nothing says what is backed (0)";
-#endif
-    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    logf("vk: texture storage: the game's textures take %llu MB of its memory (virtual pools' apart), %llu MB of it backed in "
-         "the window (%llu MB pinned by imports); the %zu with an image: %llu MB (ASTC %llu, block %llu, plain %llu, targets "
-         "%llu), shared storage once %llu MB (ASTC %llu, block %llu, plain %llu, targets %llu; %llu MB through virtual pools, "
-         "%llu MB more unmapped), backed %llu MB (ASTC %llu, block %llu, plain %llu, targets %llu; %llu MB pinned), their images "
-         "%llu MB (ASTC %llu, block %llu, plain %llu, targets %llu); levels the images leave out: %llu MB of storage, %llu MB "
-         "backed, %llu MB a decommit would give back; counted in %.1f ms%s",
-         mb(game.bytes), mb(game.backed), mb(game.pinned), n, mb(all(sum)), mb(sum[ts::ASTC]), mb(sum[ts::BLOCK]),
-         mb(sum[ts::PLAIN]), mb(sum[ts::TARGET]), mb(all(t.once)), mb(t.once[ts::ASTC]),
-         mb(t.once[ts::BLOCK]), mb(t.once[ts::PLAIN]), mb(t.once[ts::TARGET]), mb(in_virtual), mb(unmapped), mb(all(t.backed)),
-         mb(t.backed[ts::ASTC]), mb(t.backed[ts::BLOCK]), mb(t.backed[ts::PLAIN]), mb(t.backed[ts::TARGET]), mb(all(t.pinned)),
-         mb(all(image)), mb(image[ts::ASTC]), mb(image[ts::BLOCK]), mb(image[ts::PLAIN]), mb(image[ts::TARGET]), mb(left_out),
-         mb(left_out_backed), mb(left_out_free), ms, where);
-    logf("vk:   by what the image has of it (MB of storage, MB backed): uploaded and not written since %llu, %llu (backed: ASTC "
-         "%llu, block %llu, plain %llu; last used in the last 8 presents %llu, 600 %llu, 3600 %llu, before %llu; %zu textures, "
-         "their images %llu MB); written since %llu, %llu; not uploaded yet %llu, %llu; nothing of it read %llu, %llu; a decommit "
-         "would give back %llu MB of that last, and with the uploaded and unwritten %llu MB (%llu without those used in the last "
-         "8 presents, %llu the last 600, %llu the last 3600)",
-         mb(state_once[ts::CLEAN]), mb(t.state_backed[ts::CLEAN]), mb(t.clean_backed[ts::ASTC]), mb(t.clean_backed[ts::BLOCK]),
-         mb(t.clean_backed[ts::PLAIN] + t.clean_backed[ts::TARGET]), mb(t.clean_age[0]), mb(t.clean_age[1]), mb(t.clean_age[2]),
-         mb(t.clean_age[3]), n_clean, mb(clean_image), mb(state_once[ts::WRITTEN]), mb(t.state_backed[ts::WRITTEN]),
-         mb(state_once[ts::PENDING]), mb(t.state_backed[ts::PENDING]), mb(state_once[ts::UNREAD]), mb(t.state_backed[ts::UNREAD]),
-         mb(t.free_unread), mb(t.free_from[0]), mb(t.free_from[1]), mb(t.free_from[2]), mb(t.free_from[3]));
-}
-/// (texture_frame) the dead images the GPU is done with: destroyed, or into the target pool (a render target's). Returns how many
-/// were destroyed, and their memory in *bytes (what the allocator held for them; the pooled ones are not counted)
-size_t reap_dead(uint64_t completed, uint64_t hold, uint64_t* bytes = nullptr) {
-    size_t n = 0;
-    for (auto it = dead.begin(); it != dead.end();) {
-        if (compact.in_pass) break;   // (RX_VK_COMPACT: nothing is freed while a pass is open; a frame or two. Off on the console)
-        if (!load_peak::reapable(it->value, completed, frame_no, it->at, hold)) {
-            ++it;
-            continue;
-        }
-        if (it->pool_key) {   // (a render target's image: kept for the next of its shape, above)
-            gt_note_num(gt::IMG_POOLED, it->value);
-            pool_put(*it);
-            it = dead.erase(it);
-            continue;
-        }
-        if (bytes) *bytes += allocation_size(it->allocation);
-        gt_note_num(gt::IMG_DESTROY, it->value);   // (the GPU trail: with the last submission that used it)
-        for (VkImageView v : it->views) vkDestroyImageView(dev.device, v, nullptr);
-        destroy_image(it->image, it->allocation);
-        if (it->buffer) destroy_buffer(it->buffer, it->buffer_alloc);
-        for (VkDeviceMemory m : it->memory) vkFreeMemory(dev.device, m, nullptr);
-        it = dead.erase(it);
-        n++;
-    }
-    return n;
-}
 } // namespace
 
 int64_t texture_readback_wait_ns() { return st_readback_wait_ns.load(std::memory_order_relaxed); }
@@ -8365,6 +8206,7 @@ void texture_frame(uint64_t completed) {
             static const int64_t burst_s = getenv("RX_VK_STAGING_BURST_S") ? atoll(getenv("RX_VK_STAGING_BURST_S")) : 0;
 #else
             static const int64_t burst_s = getenv("RX_VK_STAGING_BURST_S") ? atoll(getenv("RX_VK_STAGING_BURST_S")) : 2;
+#endif
             const bool recent = burst_s && !pool_pressure && now_t - it->used_at < std::chrono::seconds(burst_s);
             const uint64_t allowed = recent ? std::max<uint64_t>(keep, 256ull << 20) : keep;
             if (idle && (it->size > kArena || kept + it->size > allowed || (stale && kept + it->size > kArena * 2) || linux_entered_pressure)) {
@@ -8758,6 +8600,7 @@ void texture_frame(uint64_t completed) {
     const uint64_t count_line = allowed / 100 * line_pct;
     // (longshot) and on an integrated GPU no room in the blocks spares it: vram_compact::room_in_blocks
     const bool room_in_blocks = vram_compact::room_in_blocks(used, allowed, reusable_block_free(block_free), integrated);
+#endif
     // (nor while the textures' pool is down to its blocks made at the start, which VMA keeps: what this evicts would leave the
     // count as it is, the same ratchet, past the allowance too: there no eviction can bring the count down)
     if (known && !kept_only && used > count_line && !room_in_blocks) {
