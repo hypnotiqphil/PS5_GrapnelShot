@@ -558,7 +558,8 @@ fn link_steps(
     std::fs::write(&param, param_json(flexible)).map_err(|e| io(&param, e))?;
     // (the home screen's art, which the console copies when the title is registered: the tile's icon0.png, and pic0.dds
     // as both pic0.dds and pic1.dds, the console wanting both, as Grapnel Shot's builder puts them (grapnel_core.py
-    // TITLE_ART); assets/ps5/grapnel-next/: Grapnel's icon marked NEXT, Grapnel's background)
+    // TITLE_ART); assets/ps5/grapnel-next/: Grapnel's icon in teal, marked NEXT, apart from Grapnel Shot's gold; Grapnel's
+    // background)
     let art = t.root.join("assets/ps5/grapnel-next");
     for (from, to) in [("icon0.png", "icon0.png"), ("pic0.dds", "pic0.dds"), ("pic0.dds", "pic1.dds")] {
         let (src, dst) = (art.join(from), app.join("sce_sys").join(to));
