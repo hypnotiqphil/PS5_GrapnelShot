@@ -1037,21 +1037,8 @@ static void pads_read(uint64_t *buttons, int32_t stick[4], int *deck_builtin_inp
     __atomic_store_n(&pad_count_now, (LONG)controlled, __ATOMIC_RELEASE);
     /* Back and Start together open the Insert menu (gpu/vk/settings/, for pads whose Home button the system
        keeps): they reach the game only one at a time */
-    {   /* (ps5, lot 79) the menus answer the left stick as the D-pad, past 60% as the launch screen does (a menu should follow
-           the stick too, not the D-pad alone); only the menus' copy: the game reads the stick as a stick */
-        uint64_t menu = raw;
-#ifdef __PROSPERO__
-        if (s[0] < -19660) menu |= 1ULL << HOS_PAD_LEFT;
-        if (s[0] > 19660) menu |= 1ULL << HOS_PAD_RIGHT;
-        if (s[1] > 19660) menu |= 1ULL << HOS_PAD_UP;   /* (up is positive: pad_sdl.c turns SDL's axes the Switch's way) */
-        if (s[1] < -19660) menu |= 1ULL << HOS_PAD_DOWN;
-#endif
-        InterlockedExchange(&pad_menu_now, (LONG)menu);
-    }
-    InterlockedExchange(&pads_read_once, 1);
-    /* Back and Start together open the Insert menu (gpu/vk/vk_menu.cpp, for pads whose Home button the system
-       keeps): they reach the game only one at a time. (ps5, lot 79) On the console the touchpad's click and R1: Options is
-       the game's pause, which the chord would also open, so R1 takes Start's place in it */
+    /* (ps5, lot 79) On the console the touchpad's click and R1: Options is the game's pause, which the chord would also
+       open, so R1 takes Start's place in it */
 #ifdef __PROSPERO__
     const uint64_t chord = 1ULL << HOS_PAD_BACK | 1ULL << HOS_PAD_RSHOULDER;
 #else

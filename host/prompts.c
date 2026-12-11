@@ -43,6 +43,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include "../gpu/vk/vk_api.h"   /* (HOS_SW_*, HOS_PAD_*, HOS_BIND_PAD) */
+#include "../gpu/vk/compat/longshot_env.h"   /* (env_on: the console's HOOKSHOT_PS5_PROMPTS) */
 #include "prompts_parts.h"   /* (the parts a check compiles on their own: prompts_face.c, _binds.c, _sizes.c, _cache.c) */
 #include "restbl.h"   /* (the game's size table, its font entry raised: own_sizes) */
 #include "../game/game.h"   /* (the game's hooks this file calls; the prompts' bases, patch and live writes: game_prompts_*) */

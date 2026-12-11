@@ -96,7 +96,7 @@ int hos_sdl_init(uint32_t subsystems) {
 }
 
 /* ---- the window: the TV, through VK_KHR_display (not yet: D1) ---- */
-void *hos_sdl_window(const char *title, int width, int height) { (void)title, (void)width, (void)height; return NULL; }
+void *hos_sdl_window(const char *title, int width, int height, int hidden) { (void)title, (void)width, (void)height, (void)hidden; return NULL; }
 void hos_sdl_fullscreen(void *window, int on) { (void)window, (void)on; }   /* (always) */
 void hos_sdl_relative_mouse(void *window, int on) { (void)window, (void)on; }
 int hos_sdl_desktop_size(int *width, int *height) { *width = 3840, *height = 2160; return 1; }   /* (VideoOut's 4K) */
@@ -169,8 +169,9 @@ static void *audio_main(void *unused) {
    them, a close detaches the stream's pull (after the thread is out of it, as waveOutClose frees what it reads), and an open
    after a close attaches the new stream to the same port and thread. device: the console lists none (hos_sdl_output_count is
    not defined here), so it is always Default and is not looked at) */
-void *hos_sdl_audio_open(unsigned device, int freq, int channels, int s16, void (*pull)(void *user, uint8_t *out, int len), void *user) {
-    (void)device;
+void *hos_sdl_audio_open(unsigned device, int freq, int channels, int s16, int frames, void (*pull)(void *user, uint8_t *out, int len),
+                         void *user) {
+    (void)device, (void)frames;   /* (the console's port takes its own block: 256 frames) */
     if (!pull) return NULL;
     if (freq != 48000 || channels != 2 || !s16) {   /* (nn_audio.c renders 48 kHz S16 stereo: nothing else is asked) */
         fprintf(stderr, "ps5: sound: %d Hz, %d channels, %s asked: only 48000 Hz S16 stereo is played\n", freq, channels,
@@ -615,8 +616,63 @@ int hos_sdl_hint_override(const char *name, const char *value) { (void)name, (vo
 int hos_sdl_knows_steam_pads(void) { return 0; }
 uint16_t hos_sdl_pad_vendor(void *pad) { (void)pad; return 0; }
 uint64_t hos_sdl_pad_steam_handle(void *pad) { (void)pad; return 0; }
-void hos_sdl_pad_log_connection(void *pad, int motion, int steam) { (void)pad, (void)motion, (void)steam; }
+void hos_sdl_pad_log_connection(void *pad, const HosSdlPadDiag *diag) { (void)pad, (void)diag; }
 int hos_sdl_pad_type(void *pad) { (void)pad; return 0; }
 int hos_sdl_pad_has_effect(void) { return 0; }
 int hos_sdl_pad_effect(void *pad, const void *data, int size) { (void)pad, (void)data, (void)size; return 0; }
+
+/* ---- (ps5, Grapnel Shot Next) what Longshot 4's hos_sdl.h added since Grapnel's layer: the console has one display (the TV,
+   VideoOut), no window system, no clipboard, no text input, no popouts, one sound output and no HID: each answers as SDL
+   would with nothing there (0, NULL, -1, or "unknown") ---- */
+int hos_sdl_show_window(void *window) { (void)window; return 1; }
+int hos_sdl_monitor_list(void *window, struct MkwVkMonitor *out, uint32_t *tokens, int cap) { (void)window, (void)out, (void)tokens, (void)cap; return 0; }
+uint32_t hos_sdl_window_display(void *window) { (void)window; return UINT32_MAX; }
+int hos_sdl_fullscreen_target(void *window, int on, uint32_t token) { (void)window, (void)on, (void)token; return 1; }
+int hos_sdl_is_fullscreen(void *window) { (void)window; return 1; }
+int hos_sdl_refresh_mhz(void *window) { (void)window; return 0; }   /* (the renderer's display knows it: vk_ps5.cpp) */
+void hos_sdl_mouse_position(float *x, float *y) { *x = 0, *y = 0; }
+void hos_sdl_text_input(void *window, int on) { (void)window, (void)on; }
+void hos_sdl_cursor(int shown) { (void)shown; }
+void hos_sdl_cursor_shape(int shape) { (void)shape; }
+char *hos_sdl_clipboard(void) { return NULL; }
+void hos_sdl_text_area(void *window, const float frac[4]) { (void)window, (void)frac; }
+void hos_sdl_set_clipboard(const char *utf8) { (void)utf8; }
+void hos_sdl_free(void *p) { free(p); }
+void *hos_sdl_popout_window(const char *title, int width, int height, int x, int y) { (void)title, (void)width, (void)height, (void)x, (void)y; return NULL; }
+void hos_sdl_destroy_window(void *window) { (void)window; }
+uint32_t hos_sdl_window_id(void *window) { (void)window; return 0; }
+void hos_sdl_set_window_size(void *window, int width, int height) { (void)window, (void)width, (void)height; }
+void hos_sdl_set_window_title(void *window, const char *utf8) { (void)window, (void)utf8; }
+void hos_sdl_window_position(void *window, int *x, int *y) { (void)window; *x = 0, *y = 0; }
+float hos_sdl_window_scale(void *window) { (void)window; return 1.0f; }
+float hos_sdl_window_density(void *window) { (void)window; return 1.0f; }
+int hos_sdl_window_drag(void *window, int (*drag)(void *window, int x, int y, void *data), void *data) { (void)window, (void)drag, (void)data; return 0; }
+const char *hos_sdl_video_driver(void) { return "ps5"; }
+int hos_sdl_window_on_top(void *window, int on) { (void)window, (void)on; return 0; }
+int hos_sdl_window_blit(void *window, const uint8_t *bgra, int w, int h, int stride, uint32_t background) {
+    (void)window, (void)bgra, (void)w, (void)h, (void)stride, (void)background;
+    return 0;
+}
+int hos_sdl_push_key(int scancode, int down) { (void)scancode, (void)down; return 0; }
+int hos_sdl_output_count(void) { return 0; }   /* (the console's one output: Default) */
+int hos_sdl_output_info(int index, char *id, int id_capacity, char *name, int name_capacity) { (void)index, (void)id, (void)id_capacity, (void)name, (void)name_capacity; return 0; }
+int hos_sdl_output_resolve(const char *id) { (void)id; return -1; }
+int hos_sdl_output_channels(int index) { (void)index; return 0; }
+int hos_sdl_pad_volume(void *pad, float *level, int *mute, int set) { (void)pad, (void)level, (void)mute, (void)set; return 0; }
+int hos_sdl_pad_audio_endpoint(void *pad) { (void)pad; return -1; }
+int hos_sdl_pad_audio_guessed(void) { return 0; }
+int hos_sdl_pad_virtual(int32_t id, int open_index) { (void)id, (void)open_index; return 0; }
+uint16_t hos_sdl_pad_product(void *pad) { (void)pad; return 0; }
+int hos_sdl_pad_wireless(void *pad) { (void)pad; return -1; }
+int hos_sdl_pad_battery(void *pad) { (void)pad; return -1; }
+int hos_sdl_pad_touch(void *pad) { (void)pad; return 0; }
+int hos_sdl_pad_rumble_triggers(void *pad, uint16_t left, uint16_t right, uint32_t ms) { (void)pad, (void)left, (void)right, (void)ms; return 0; }
+const char *hos_sdl_pad_path(void *pad) { (void)pad; return ""; }
+int hos_sdl_hid_can(void) { return 0; }
+int hos_sdl_pad_hid_can(void *pad) { (void)pad; return 0; }
+void *hos_sdl_pad_hid_open(void *pad) { (void)pad; return NULL; }
+void *hos_sdl_hid_open(const char *path) { (void)path; return NULL; }
+int hos_sdl_hid_write(void *hid, const void *data, int size) { (void)hid, (void)data, (void)size; return -1; }
+void hos_sdl_hid_close(void *hid) { (void)hid; }
+int hos_sdl_pad_headphones(void *pad) { (void)pad; return 0; }
 #endif /* __PROSPERO__ */

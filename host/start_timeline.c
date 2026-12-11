@@ -50,6 +50,9 @@ static int64_t mono_ns(void) {
     clock_gettime(CLOCK_MONOTONIC, &t);
     return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec;
 }
+#ifdef __PROSPERO__   /* (ps5: no /proc, no CLOCK_BOOTTIME: the time before main is not known) */
+static int64_t age_ms(void) { return 0; }
+#else
 static int64_t age_ms(void) {
     /* (field 22 of /proc/self/stat, after the command's closing parenthesis: clock ticks since the boot) */
     FILE *f = fopen("/proc/self/stat", "r");
@@ -72,6 +75,7 @@ static int64_t age_ms(void) {
     const int64_t start_ms = hz > 0 ? (int64_t)(start * 1000ULL / (unsigned long long)hz) : now_ms;
     return now_ms > start_ms ? now_ms - start_ms : 0;
 }
+#endif
 #endif
 
 #if defined(__GNUC__) || defined(__clang__)

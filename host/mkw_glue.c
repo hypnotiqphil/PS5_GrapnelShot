@@ -18,7 +18,9 @@
 #ifndef _WIN32
 #include <dlfcn.h>
 #include <execinfo.h>
+#ifndef __PROSPERO__   /* (ps5: no sysinfo; the console's memory line is host/posix/ps5_platform.c's) */
 #include <sys/sysinfo.h>
+#endif
 #endif
 
 /* ---- the guest window ---------------------------------------------------------------------------------------
@@ -129,7 +131,7 @@ void hos_alloc_gave_up(size_t n, const char *what) {
 #ifdef _WIN32
     MEMORYSTATUSEX m = {.dwLength = sizeof m};
     if (GlobalMemoryStatusEx(&m)) left = m.ullAvailPageFile >> 20;
-#else
+#elif !defined(__PROSPERO__)
     struct sysinfo si;
     if (!sysinfo(&si)) left = ((unsigned long long)si.freeram + si.bufferram + si.freeswap) * si.mem_unit >> 20;
 #endif

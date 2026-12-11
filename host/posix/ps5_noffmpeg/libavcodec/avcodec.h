@@ -13,7 +13,8 @@ enum AVCodecID { AV_CODEC_ID_NONE, AV_CODEC_ID_VP8 = 139, AV_CODEC_ID_VP9 = 167,
 enum AVPixelFormat { AV_PIX_FMT_NONE = -1, AV_PIX_FMT_YUV420P = 0, AV_PIX_FMT_RGBA = 26, AV_PIX_FMT_NV12 = 23, AV_PIX_FMT_YUVA420P = 33 };
 #define AVERROR(e) (-(e))
 typedef struct AVCodec { const char *name; } AVCodec;
-typedef struct AVCodecContext { int thread_count; } AVCodecContext;
+typedef struct AVCodecContext { int thread_count; const AVCodec *codec; } AVCodecContext;
+#define AV_INPUT_BUFFER_PADDING_SIZE 64
 typedef struct AVPacket { uint8_t *data; int size; int64_t pts; } AVPacket;
 typedef struct AVFrame { uint8_t *data[8]; int linesize[8]; int width, height, format; int64_t pts; } AVFrame;
 const AVCodec *avcodec_find_decoder(enum AVCodecID id);

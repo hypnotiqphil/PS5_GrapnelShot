@@ -476,7 +476,7 @@ static HThread *thread_self(void) {
     if (!self_thread) {   /* (a thread this file did not start: the main thread, a library's) */
         HThread *t = thread_new();
         t->th = pthread_self();
-        t->tid = (pid_t)syscall(SYS_gettid);
+        t->tid = posix_tid();
         t->refs = 1;   /* (kept for the thread's life) */
         self_thread = t;
 #ifdef __PROSPERO__
@@ -537,6 +537,7 @@ static void *thread_entry(void *p) {
     thread_finish(t->fn(t->arg));
     return NULL;
 }
+#ifndef __PROSPERO__   /* (ps5: a thread's stack is hos_ps5_stack's, of the size asked: CreateThread) */
 /* Round a stack request up to a page multiple; 0 when it cannot be represented (a request that large is no stack). */
 static SIZE_T stack_round(SIZE_T n) {
     const SIZE_T page = 0xFFFF;
@@ -576,6 +577,7 @@ static SIZE_T stack_want(SIZE_T stack) {
     const SIZE_T grown = stack_round(floor);
     return grown ? grown : want;
 }
+#endif
 HANDLE CreateThread(void *attr, SIZE_T stack, LPTHREAD_START_ROUTINE fn, void *arg, DWORD flags, DWORD *id) {
     (void)attr;
     HThread *t = thread_new();
@@ -1905,7 +1907,7 @@ static void on_signal(int sig, siginfo_t *si, void *uctx) {
     rec.ExceptionAddress = (void *)(uintptr_t)ctx.Rip;
     if (sig == SIGSEGV || sig == SIGBUS) {
         rec.NumberParameters = 2;
-        rec.ExceptionInformation[0] = (uc->uc_mcontext.gregs[REG_ERR] & 2) ? 1 : 0;   /* (1: a write) */
+        rec.ExceptionInformation[0] = FAULT_WRITE(uc);   /* (1: a write; the console's mc_err as Linux's REG_ERR) */
         rec.ExceptionInformation[1] = (ULONG_PTR)si->si_addr;
     }
     EXCEPTION_POINTERS ep = {&rec, &ctx};

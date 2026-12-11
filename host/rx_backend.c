@@ -18,6 +18,9 @@
 #include "../gpu/vk/vk_api.h"
 #include "game_settings.h"   /* (HOS_SETTING_START) */
 #include "game_host.h"   /* (hos_output_size) */
+#ifdef __PROSPERO__
+#include "hos_thread_times.h"   /* (HOS_CPU_MARK: lot 40) */
+#endif
 #include "hos_wide_size.h"
 #include "../gpu/vk/dlss_math.h"
 #include "control.h"

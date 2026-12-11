@@ -74,7 +74,8 @@ void hos_prof_start(void) {
 int hos_crash_helper_main(int argc, char **argv) { (void)argc, (void)argv; return -1; }
 void hos_crash_watch_start(int argc, char **argv) { (void)argc, (void)argv; }
 void hos_crash_test_arm(void) {}
-void hos_crash_record_start(const char *dir, const char *version, const char *log_path) { (void)dir, (void)version, (void)log_path; }
+void hos_crash_record_fatal(const uint64_t *guest_registers, int reason) { (void)guest_registers, (void)reason; }
+void hos_crash_record_start(const char *version) { (void)version; }
 void hos_crash_clean_end(void) {}
 void hos_crash_quit_asked(void) {}
 const char *hos_crash_record_run(void) { return NULL; }

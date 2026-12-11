@@ -14,6 +14,8 @@
 #include "../gpu/vk/compat/longshot_env.h"
 #endif
 #include "game_settings.h"   /* the game's settings snapshot */
+int rx_menu_open(void);             /* (game_host.h) */
+int rx_display_refresh_mhz(void);   /* (game_host.h) */
 
 void hos_system_event_init(uint64_t key, int autoclear);   /* nn_os_sync.c */
 void hos_system_event_signal(uint64_t key);

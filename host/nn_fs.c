@@ -1528,6 +1528,7 @@ static void fs_write_file(Ctx *c, Handle *fh) {
             RET(R_OUT_OF_MEMORY);
             return;
         }
+#endif
         wrote_now();
         ok = WriteFile(fh->h, GP(ARG(2)), (DWORD)ARG(3), &put, &ov) && put == ARG(3);
         wrote_now();
