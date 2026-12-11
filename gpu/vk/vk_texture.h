@@ -43,8 +43,6 @@ struct Texture {
     std::vector<uint8_t> tail_bound;            // (per layer, or [0] with SINGLE_MIPTAIL: its mip tail has memory)
     std::vector<VkDeviceMemory> sparse_chunks;  // (the device memory blocks are taken from, 64 MB at a time)
     VkDeviceSize chunk_used = 0;
-    struct SparseFree { VkDeviceMemory memory; VkDeviceSize offset, size; };
-    std::vector<SparseFree> sparse_free;        // (taken for binds that failed: given out again before the chunks)
     VkSparseImageMemoryRequirements sparse_req{};
     uint32_t sparse_type = 0;
     VkDeviceSize sparse_align = 0;
@@ -270,6 +268,11 @@ bool texture_gpu_written_ever(uint64_t gpu, uint64_t size);   // (longshot) its 
 /// would have left them there: before those virtual pages are unmapped or remapped (the work recorded before is
 /// submitted; the replay's lock held). How many were.
 int texture_flush_to_guest(uint64_t gpu, uint64_t size);
+/// (the storage report's, vk_texture.cpp storage_report) The storage of every texture the game has now (made and not
+/// finalized, whether or not an image was ever made of it), in the guest window, each 4 KB page once: its runs of pages,
+/// in ascending order, given to run(lo, hi, ctx) as guest addresses. Textures of virtual pools are not among them. A count
+/// made while the game's threads make and finalize textures, not a snapshot (vk_replay.cpp)
+void texture_storage_runs(void (*run)(uint64_t lo, uint64_t hi, void* ctx), void* ctx);
 size_t texture_count();
 uint64_t texture_made();
 /// (and by kind: 0 colour targets, 1 depth, 2 ASTC or BC, 3 other; with their bytes)

@@ -639,8 +639,13 @@ bool software_stage_b_wanted(VkDriverId driver, bool compute_pinned_32, const ch
 /// The mma_unroll setting's text (RX_VK_MMA_UNROLL, setting_text.h) 0: the loop; 1: the unrolled forms tried on any GPU; unset: on RADV and on AMD RDNA 4 (is_rdna4)
 /// with AMD's proprietary driver, where they were measured (the Steam Deck and an RX 9060 XT)
 bool software_unroll_wanted(VkDriverId driver, bool rdna4, const char* env) {
+#if defined(__PROSPERO__)   // (ps5, Grapnel: the loop, as before #1086, unless RX_VK_MMA_UNROLL=1: no self-test dispatches at start on the console)
+    (void)driver, (void)rdna4;
+    return env && !env_value_off(env);
+#else
     const bool def = driver == VK_DRIVER_ID_MESA_RADV || (rdna4 && driver == VK_DRIVER_ID_AMD_PROPRIETARY);
     return env ? !env_value_off(env) : def;
+#endif
 }
 
 /// (mma_software.h SoftwareMmaStagedB) B through workgroup memory for the chosen form, where it gives that form's own words

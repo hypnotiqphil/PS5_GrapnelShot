@@ -73,13 +73,23 @@ inline bool may_write(const uint8_t* now, size_t n, uint64_t own_hash) {
 // as `only`, it takes the texels out again where it put them and they still are: a write-back that met a guest write is
 // undone as a whole, and the memory is as the guest has it. Only those: a guest write of the texel's own value, which
 // the first call left, stays
+// (ps5) the console's payload SDK has libc++ 18.1, and std::atomic_ref came in libc++ 19: the same strong compare-and-exchange
+// through the compiler's builtin, which is what atomic_ref compiles to (as vk_memory.cpp's load_u32 and store_u32)
+template <class T>
+inline bool cas_strong(T& x, T& was, T now) {
+#if defined(__PROSPERO__) || (defined(_LIBCPP_VERSION) && _LIBCPP_VERSION < 190000)   // (and the PC's builds of the console's caches)
+    return __atomic_compare_exchange_n(&x, &was, now, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+#else
+    return std::atomic_ref<T>(x).compare_exchange_strong(was, now);
+#endif
+}
 inline size_t swap_words(uint8_t* mem, const uint8_t* from, const uint8_t* to, size_t n, uint8_t* went = nullptr,
                          const uint8_t* only = nullptr) {
     size_t left = 0, i = 0;
     const auto byte = [&] {
         uint8_t was = from[i];
         if (was != to[i] && (!only || only[i])) {
-            const bool in = std::atomic_ref<uint8_t>(mem[i]).compare_exchange_strong(was, to[i]);
+            const bool in = cas_strong<uint8_t>(mem[i], was, to[i]);
             if (!in) left++;
             if (went) went[i] = in;
         }
@@ -91,7 +101,7 @@ inline size_t swap_words(uint8_t* mem, const uint8_t* from, const uint8_t* to, s
         std::memcpy(&was, from + i, 8);
         std::memcpy(&now, to + i, 8);
         if (was == now || (only && !only[i])) continue;
-        const bool in = std::atomic_ref<uint64_t>(*reinterpret_cast<uint64_t*>(mem + i)).compare_exchange_strong(was, now);
+        const bool in = cas_strong<uint64_t>(*reinterpret_cast<uint64_t*>(mem + i), was, now);
         if (!in) left += 8;
         if (went) std::memset(went + i, in, 8);
     }

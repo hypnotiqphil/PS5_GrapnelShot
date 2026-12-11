@@ -7,6 +7,13 @@
 #include <mutex>
 #include <string>
 #include <vector>
+#if defined(__PROSPERO__)
+#include <functional>
+#include <memory>
+#include <thread>
+#else
+#include <thread>   // (CompileThread, below: a std::thread off the console too)
+#endif
 
 #include "vk_loader.h"
 #include "vk_api.h"
@@ -27,6 +34,35 @@
 #endif
 
 typedef struct VmaAllocation_T* VmaAllocation;   // (vk_mem_alloc.h's handle)
+
+#if defined(_LIBCPP_VERSION) && _LIBCPP_VERSION < 190000
+// (ps5) std::atomic_ref came in libc++ 19, and the console's payload SDK has libc++ 18.1 (the PC's builds of the console's caches
+// use its headers too): this one, there only, is the loads, stores and strong exchange upstream's code asks of it, through the
+// compiler's builtins, which is what libc++'s compiles to (as vk_memory.cpp's load_u32 and drawn_writeback.h's cas_strong). Upstream's
+// code keeps its std::atomic_ref; with a libc++ that has it, this is not compiled
+namespace std {
+template <class T>
+struct atomic_ref {
+    T& x;
+    explicit atomic_ref(T& r) : x(r) {}
+    T load(memory_order o = memory_order_seq_cst) const { return __atomic_load_n(&x, (int)o); }
+    void store(T v, memory_order o = memory_order_seq_cst) const { __atomic_store_n(&x, v, (int)o); }
+    bool compare_exchange_strong(T& was, T now) const {
+        return __atomic_compare_exchange_n(&x, &was, now, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    }
+};
+}   // namespace std
+#endif
+#if defined(__PROSPERO__)
+// (ps5, 2026-11-16, lot 40) The renderer's own threads publish their CPU time around their waits for the per-thread report
+// (host/hos_thread_times.c, HOOKSHOT_PS5_THREAD_TIMES; host/posix/win32_posix.c hos_ps5_cpu_mark): no lock taken, no log
+// line, at most a clock read every 50 ms a thread. Off (the default), one load and a branch
+extern "C" volatile int hos_cpu_marks;
+extern "C" void hos_ps5_cpu_mark(int blocking);
+#define VK_CPU_MARK(blocking) do { if (__builtin_expect(hos_cpu_marks != 0, 0)) hos_ps5_cpu_mark(blocking); } while (0)
+#else
+#define VK_CPU_MARK(blocking) ((void)0)
+#endif
 
 namespace mkwvk {
 
@@ -402,7 +438,8 @@ void memory_replayed_through(uint64_t value);
 // (longshot) The recording being made, as vk_replay.cpp numbers them (Recording::part), and the newest of them in which
 // the GPU reads guest memory in place (a pool bound with no mirror, a mirror's dirty pages copied from guest memory, a
 // mirror made): a CPU read of GPU results that returned before such a part let the game write what that part still reads
-void memory_recording_part(uint64_t part);
+/// (mapped: a recording's part, which submit_recording puts on the recordings' timeline; false: a parallel replay's segment)
+void memory_recording_part(uint64_t part, bool mapped = true);
 uint64_t memory_in_place_part();
 /// (longshot) The buffer pools have VRAM mirrors (vk_memory.cpp mirror_on): the GPU reads the copies the replay makes of guest
 /// memory, not guest memory itself (but for a pool bound in place: memory_in_place_part)
@@ -415,8 +452,6 @@ bool memory_has_shadow(uint64_t guest, uint64_t n);
 /// A read of guest memory by the replay as the submission being recorded had it: the pages a kept capture holds from
 /// there (the game writes several submits ahead of the replay), the rest from guest memory. False when unreadable
 bool memory_read_as_submitted(uint64_t gpu, void* dst, uint64_t n);
-struct SubmittedRead { uint64_t gpu; void* dst; uint64_t n; };
-void memory_read_as_submitted_many(const SubmittedRead* reads, size_t count);   // (pools_mu once for all of them)
 bool pools_mirrored();   // (vk_memory.cpp mirror_on: the buffer pools have VRAM mirrors)
 bool memory_sparse_wait(VkSemaphoreSubmitInfo* w);   // (vk_memory.cpp, RX_VK_MIRROR_SPARSE: a submission's wait for the sparse binds; dev.present_mu held)
 VkResult memory_sparse_bind(const VkBindSparseInfo& si, bool idle, uint64_t* signaled);   // (vk_memory.cpp: a sparse texture's binds on that timeline; takes dev.present_mu)
@@ -439,8 +474,29 @@ void memory_stamp_gpu(uint64_t guest, uint64_t size);   // (a GPU write: memory_
 void memory_protect_gpu(uint64_t guest, uint64_t size);  // (RX_VK_PROTECT_BARE=1: pages a shader writes through a table pointer)
 /// (vk_replay.cpp) guest memory as the stream's place sees it: as submitted, the stream's uniform updates before it over it
 bool ub_read(uint64_t addr, void* dst, uint64_t n);
+/// (hookshot, ps5, 2026-11-15) The bytes an upload reads a texture's storage into (vk_texture.cpp's scratch: a whole 16 MB
+/// level where the texture shadow has a page of it). On the console a buffer of 1 MB or more is a block of direct memory of its
+/// own (hos_ps5_block), given back when the vector lets it go: from the host heap, each was a 32 MB block mapped for one
+/// upload, and the small allocations that landed in its other half kept it. Smaller ones, a block refused and every other
+/// platform: the heap, as std::allocator. RX_VK_SCRATCH_BLOCKS=0: the heap always (vk_memory.cpp)
+void* scratch_take(size_t bytes);
+void scratch_give(void* p, size_t bytes);
+template <class T>
+struct ScratchAlloc {
+    using value_type = T;
+    ScratchAlloc() = default;
+    template <class U>
+    ScratchAlloc(const ScratchAlloc<U>&) {}
+    T* allocate(size_t n) { return static_cast<T*>(scratch_take(n * sizeof(T))); }
+    void deallocate(T* p, size_t n) { scratch_give(p, n * sizeof(T)); }
+    template <class U>
+    bool operator==(const ScratchAlloc<U>&) const { return true; }
+    template <class U>
+    bool operator!=(const ScratchAlloc<U>&) const { return false; }
+};
+using ScratchBytes = std::vector<uint8_t, ScratchAlloc<uint8_t>>;
 /// [guest, guest + n) as of the submit being replayed: live itself, or scratch holding it with the kept pages over it
-const uint8_t* memory_as_submitted(uint64_t guest, const uint8_t* live, uint64_t n, std::vector<uint8_t>& scratch);
+const uint8_t* memory_as_submitted(uint64_t guest, const uint8_t* live, uint64_t n, ScratchBytes& scratch);
 void memory_drop_shadow(uint64_t guest, uint64_t size);   // (a write the capture did not take: the copies go)
 /// (EvilBoyce) the newest submission value whose write-back reaches into [guest, guest + size) (0: none ever); *ever set
 /// when any write-back ever did
@@ -697,6 +753,49 @@ bool create_swapchain(uint32_t width, uint32_t height);
 bool present_thread_drain();   // (vk_replay.cpp: the presenter thread's present made, RX_VK_PRESENT_THREAD. true: the presenter is idle, nothing mid-flight; false: gave up after 5 s — the close must not destroy under a present still running)
 bool swapchain_made_ready();   // (vk_replay.cpp: the same rule, factored: drain, and say whether the chain may be let go and made again now. The resize, out-of-date and startup-retry paths retire through create_swapchain, and retire clears the very vector the presenter thread reads — a present in the making keeps its chain)
 extern std::mutex present_image_mu;   // (vk_replay.cpp: one present at a time, direct or made; held over acquire and present)
+#if defined(__PROSPERO__)
+bool ps5_display_surface(const MkwVkDisplay* want, VkExtent2D* extent);   // (vk_ps5.cpp: dev.surface on the display)
+size_t ps5_thread_stack_bytes();   // (vk_ps5.cpp: the calling thread's stack)
+/// (PS5) The threads that translate programs and build pipelines (vk_jobs.cpp's workers, vk_draw.cpp's prepare, predict and
+/// precompile pools), as std::thread's join and detach. A std::thread there gets the platform layer's 2 MiB (more asked of it
+/// comes from libkernel, out of the title's 448 MiB of flexible memory), and RADV's compiler needs more for big pipelines: a
+/// 191 KB mesh pipeline died in vkCreateGraphicsPipelines on the console's 2 MiB, and needs 1.5 MiB on the PC (PLAN.md phase 2,
+/// r8). host/posix's CreateThread on the console places the stack asked for in direct memory: 8 MiB, Linux's default.
+constexpr SIZE_T kCompileStack = (SIZE_T)8 << 20;
+class CompileThread {
+public:
+    template <class F>
+    explicit CompileThread(F f) {
+        auto* fn = new std::function<void()>(std::move(f));
+        h = CreateThread(nullptr, kCompileStack, [](void* a) -> DWORD {
+            std::unique_ptr<std::function<void()>> run(static_cast<std::function<void()>*>(a));
+            (*run)();
+            return 0;
+        }, fn, 0, nullptr);
+        if (!h) {   // (no direct memory for it: a std::thread, on the platform's 2 MiB, rather than none)
+            logf("vk: CreateThread with %zu MiB of stack failed: a 2 MiB thread instead", (size_t)(kCompileStack >> 20));
+            fallback = std::thread([run = std::unique_ptr<std::function<void()>>(fn)] { (*run)(); });
+        }
+    }
+    CompileThread(CompileThread&& o) noexcept : h(o.h), fallback(std::move(o.fallback)) { o.h = nullptr; }
+    CompileThread(const CompileThread&) = delete;
+    ~CompileThread() { detach(); }
+    void join() {
+        if (h) WaitForSingleObject(h, INFINITE), CloseHandle(h), h = nullptr;
+        if (fallback.joinable()) fallback.join();
+    }
+    void detach() {
+        if (h) CloseHandle(h), h = nullptr;
+        if (fallback.joinable()) fallback.detach();
+    }
+
+private:
+    HANDLE h = nullptr;
+    std::thread fallback;
+};
+#else
+using CompileThread = std::thread;   // (the PS5's has a stack of its own size, above)
+#endif
 int swapchain_framegen();   // (vk_main.cpp: frame generation's fixed multiplier as the swapchain is made for it, 0 none)
 /// (longshot) present_image's frame slots (vk_replay.cpp frames[]), at most; the painter keeps one more vertex buffer, and the
 /// overlays keep what they let go one more present (vk_paint.cpp kRing, kFramesLater)

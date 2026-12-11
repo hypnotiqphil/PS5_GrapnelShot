@@ -634,6 +634,21 @@ typedef struct MkwVkWindow {
 } MkwVkWindow;
 #endif
 
+#ifdef __PROSPERO__
+/* (PS5) what start() may be given in place of a window handle: the console has no window system, and with this the back
+   end draws to its one display through a VK_KHR_display plane over VideoOut that it makes itself (gpu/vk/vk_ps5.cpp).
+   The mode is the one of this size (0 x 0: the largest the display offers) nearest this refresh (0: 59.94 Hz; 119.88 Hz
+   needs param.json's high frame rate bit). VideoOut scales the mode to the screen. The host's MkwVkWindow works too, as
+   on Linux (its create_surface then makes the surface): start() tells the two apart by their first word, which is why
+   the version is a tag ("PS5" and 1) that MKWVK_WINDOW_VERSION never is */
+#define MKWVK_DISPLAY_VERSION 0x50533501u
+typedef struct MkwVkDisplay {
+    uint32_t version;   /* MKWVK_DISPLAY_VERSION */
+    uint32_t width, height;   /* 3840x2160, 2560x1440 or 1920x1080 */
+    uint32_t refresh_mhz;     /* 59940 or 119880 */
+} MkwVkDisplay;
+#endif
+
 #ifdef __cplusplus
 }
 #endif

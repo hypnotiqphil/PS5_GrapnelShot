@@ -5,6 +5,10 @@
 #ifdef _WIN32
 #define VK_USE_PLATFORM_WIN32_KHR
 #define VKX_WIN32_SURFACE(X) X(vkCreateWin32SurfaceKHR)
+#elif defined(__PROSPERO__)
+// (PS5: no window system; the surface is a VK_KHR_display plane over VideoOut, gpu/vk/vk_ps5.cpp)
+#define VKX_WIN32_SURFACE(X) X(vkGetPhysicalDeviceDisplayPropertiesKHR) X(vkGetDisplayModePropertiesKHR) \
+    X(vkCreateDisplayPlaneSurfaceKHR)
 #else
 #define VKX_WIN32_SURFACE(X)   /* (linux: SDL makes the surface, host/posix/display_sdl.c) */
 #endif

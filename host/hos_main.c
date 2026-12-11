@@ -5,7 +5,9 @@
    guest main thread, run every module's DT_INIT in rtld's order (the SDK crt's _init: TLS registration with musl,
    then the module's constructors), then nninitStartup and nnMain.
 
-   Usage: <game>.exe [image.bin] [--romfs <dir>] [--user <dir>] [--trace] [--prepare-shaders] [--compile-shaders all|most]
+   Usage: <game>.exe [image.bin] [--romfs <dir> | --nup <file.nup>] [--user <dir>] [--trace] [--prepare-shaders] [--compile-shaders all|most]
+   (hookshot-ps5) --nup: the RomFS read in place from the user's .nup package (host/nup_fs.c); started with nothing, the game
+   takes game.nup beside image.bin when no romfs/ folder is there (game_main: rom_from_package)
    Environment: HOS_TRACE=1 (log HLE calls), HOS_MEMORY_MB (memory the game is told it has),
                 HOS_NVN_CONTINUE=1 (go on past nvnBootstrapLoader). */
 #include "hos.h"
@@ -62,6 +64,50 @@ const char *hos_version(void);   /* (host/version.c: the one file builder/crates
 #include <sys/sendfile.h>
 #include <sys/sysinfo.h>
 #endif
+#ifdef __PROSPERO__
+#include "ps5.h"   /* (host/posix/ps5.h: the console's memory, paths and exit) */
+#include <stdarg.h>
+#include <sys/stat.h>
+/* (ps5) The boot test's entry (scripts/ps5/boot, linked only into the title nx2/build.py --runtime makes: no game code). When
+   it is there, main runs it in place of the game, after the same start (stages 1 to 5 below). Weak: the game's eboot has
+   none, and its link sets it to 0 (nx2/toolchain_ps5.py link_title) */
+int hos_ps5_boot(int argc, char **argv) __attribute__((weak));
+/* (ps5) The storage broker (host/posix/ps5_broker.h, the platform layer's: Forever's ps5/writebroker adapted, the open
+   sibling of Savage Wind's storagebroker.elf): a payload process that makes the title's large writes outside the
+   console's write throttle and sees /data whatever the sandbox has. Started at stage 5 below, before anything is written
+   in the data root, when the root is a data folder it serves (/data/grapnel; lot 80: /data/hookshot when that one is used in
+   place) (HOOKSHOT_PS5_BROKER=0 in hookshot_env.txt: not): WriteFile's and
+   stdio's writes of 16 KiB or more there then go through it, and it outlives the title (a payload sent to the console's
+   ELF loader on 127.0.0.1:9021) */
+#include "ps5_broker.h"   /* (and host/posix/ps5_data_folder.h, the data folders' names) */
+#include "ps5_game_file.h"   /* (lot 88: HOOKSHOT_PS5_NUP, the game file on another drive) */
+/* (ps5) main's stage lines: what a console run says first, in klog (prefix [hookshot]), kept here for the boot test's file.
+   docs/ps5-port.md and dist/README-console.md list what each says */
+char hos_ps5_stages[4096];
+static void ps5_stage(const char *fmt, ...) {
+    char line[1000];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(line, sizeof line, fmt, ap);
+    va_end(ap);
+    fprintf(stderr, "%s\n", line);
+    fflush(stderr);
+    const size_t at = strlen(hos_ps5_stages);
+    snprintf(hos_ps5_stages + at, sizeof hos_ps5_stages - at, "%s\n", line);
+    hos_ps5_trail("%s", line);   /* (and in hookshot_stages.txt, written through at once: host/posix/ps5_early.c) */
+}
+/* (ps5) A step of the start in the stage trail (hookshot_stages.txt, host/posix/ps5_early.c): a launch that powers the console
+   off still says by its last line how far it got. HOS_TRAIL_MEM adds the free flexible and direct memory */
+#define HOS_TRAIL(...) hos_ps5_trail(__VA_ARGS__)
+#define HOS_TRAIL_MEM(fmt, ...) do { char trail_mem_[200]; \
+        hos_ps5_trail(fmt "%s", ##__VA_ARGS__, hos_ps5_trail_memory(trail_mem_, sizeof trail_mem_)); } while (0)
+static double trail_ms(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec * 1e3 + (double)t.tv_nsec / 1e6;
+}
+#endif
+#include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/syscall.h>
@@ -128,6 +174,106 @@ int hos_game_is_mkw(void) { return !strcmp(hos_main_build_id, "d00e4f399e411d061
 /* nn_fs.c */
 extern const char *hos_romfs_dir, *hos_user_dir;
 
+/* (hookshot-ps5) Where the RomFS comes from: the package given (--nup), else game.nup in the folder when the folder has no
+   romfs/ (romfs/ wins when both are there), else the folder as before. folder: the game folder ("" when the game was
+   given its files by hand), nup: --nup's file or NULL. Opens the package once (host/nn_fs.c hos_fs_use_nup) and writes
+   the one line that says what was taken into line: 1 package, 0 folder (or neither) */
+#ifdef __PROSPERO__
+static int ps5_file_there(const char *path) {
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISREG(st.st_mode);
+}
+static char ps5_game_chose[900];   /* (lot 88: how the game file was chosen, for stage 4's line) */
+#endif
+static int rom_from_package(const char *folder, const char *nup, char *line, size_t cap) {
+    char romfs[MAX_PATH], beside[MAX_PATH];
+    snprintf(romfs, sizeof romfs, "%s%sromfs", folder, *folder ? SEP_S : "");
+    snprintf(beside, sizeof beside, "%s%sgame.nup", folder, *folder ? SEP_S : "");
+    const int have_dir = *folder && GetFileAttributesA(romfs) != INVALID_FILE_ATTRIBUTES;
+    const int have_nup = *folder && GetFileAttributesA(beside) != INVALID_FILE_ATTRIBUTES;
+#ifdef __PROSPERO__
+    /* (lot 88) HOOKSHOT_PS5_NUP in hookshot_env.txt: the game file on another drive, read after stage 4 (main). Over game.nup
+       and romfs/ in the data folder, as --nup is; its file not there: game.nup in the data folder when it is (host/posix/
+       ps5_game_file.h) */
+    const char *setting = getenv("HOOKSHOT_PS5_NUP");
+    if (!nup && *folder && setting && *setting) {
+        static char chosen[MAX_PATH];
+        int from_setting = 0;
+        snprintf(chosen, sizeof chosen, "%s",
+                 ps5_game_file_choose(setting, beside, ps5_file_there, &from_setting, ps5_game_chose, sizeof ps5_game_chose));
+        nup = chosen;
+    } else if (!nup && *folder) {
+        snprintf(ps5_game_chose, sizeof ps5_game_chose, "game.nup in the data folder (%s)", beside);
+    }
+#endif
+    if (!nup && *folder && !have_dir && have_nup) nup = beside;
+    if (!nup) {
+        if (have_dir) snprintf(line, cap, "the folder %s%s", romfs, have_nup ? " (game.nup beside it is not used: romfs/ comes first)" : "");
+        else if (*folder) snprintf(line, cap, "NEITHER %s NOR %s: the game cannot read its data", romfs, beside);
+        else snprintf(line, cap, "the folder given by hand (--romfs)");
+        return 0;
+    }
+    char said[1024];
+    const int ok = hos_fs_use_nup(nup, said, sizeof said);
+    snprintf(line, cap, "the package %s%s", said, ok ? "" : have_dir ? "; the folder romfs/ instead" : "");
+    return ok;
+}
+
+#ifdef __PROSPERO__
+/* (lot 88) The game file, after stage 4 (main): the RomFS opened (rom_from_package, host/posix/ps5_game_file.h), and its line:
+   the file, how it was chosen, its size and its drive. When there is no game data at all, what the launch screen says
+   (hos_ps5_game_missing: gpu/vk/vk_launcher.cpp shows it and does not start the game, which stopped later without a word) */
+static char ps5_game_missing_line[1200];
+int hos_ps5_game_missing(char *buf, size_t cap) {
+    if (!ps5_game_missing_line[0]) return 0;
+    if (buf && cap) snprintf(buf, cap, "%s", ps5_game_missing_line);
+    return 1;
+}
+static void ps5_game_file_stage(int argc, char **argv) {
+    const char *root = hos_ps5_data_root();
+    const char *nup = NULL;
+    for (int i = 1; i + 1 < argc; i++) if (!strcmp(argv[i], "--nup")) nup = argv[i + 1];
+    char line[1200], romfs[MAX_PATH];
+    const int ok = rom_from_package(root, nup, line, sizeof line);
+    ps5_stage("ps5: stage 4 romfs: %s", line);
+    snprintf(romfs, sizeof romfs, "%s/romfs", root);
+    struct stat st;
+    if (ok && hos_romfs_nup) {
+        const char *path = nup_path(hos_romfs_nup);
+        const double gb = stat(path, &st) == 0 ? (double)st.st_size / (1u << 30) : -1;
+        ps5_stage("ps5: stage 4 game file: %s, %.2f GiB, on %s (%s)", path, gb, ps5_game_file_volume(path), ps5_game_chose);
+    } else if (stat(romfs, &st) == 0 && S_ISDIR(st.st_mode)) {
+        ps5_stage("ps5: stage 4 game file: none; the folder %s instead", romfs);
+    } else {
+        snprintf(ps5_game_missing_line, sizeof ps5_game_missing_line, "%s", ps5_game_chose[0] ? ps5_game_chose : line);
+        ps5_stage("ps5: stage 4 game file: NONE: %s (%s): the launch screen says so and the game does not start", line,
+                  ps5_game_chose);
+    }
+}
+/* (lot 88) Whether the driver's shader cache folder can be written: the driver opens its files to read and write
+   (O_RDWR | O_CREAT), and a folder it cannot write leaves it with no cache at all (every shader compiled in play). Its folder is
+   the title's, /app0/radv-shader-cache, unless the settings name another (MESA_SHADER_CACHE_DIR): with the title on the
+   extended storage, /app0 is that drive's folder. A small file made and removed; the line says what happened */
+static void ps5_cache_folder_probe(void) {
+    const char *named = getenv("MESA_SHADER_CACHE_DIR");
+    char dir[700], probe[760];
+    snprintf(dir, sizeof dir, "%s", named && *named ? named : "/app0/radv-shader-cache");
+    struct stat st;
+    const int there = stat(dir, &st) == 0 && S_ISDIR(st.st_mode);
+    snprintf(probe, sizeof probe, "%s/.grapnel-write-check", there ? dir : "/app0");
+    const int fd = open(probe, O_CREAT | O_WRONLY | O_TRUNC, 0666);
+    const int err = fd < 0 ? errno : 0;
+    if (fd >= 0) close(fd), unlink(probe);
+    if (fd >= 0)
+        ps5_stage("ps5: stage 4 driver cache folder: %s%s: writable (%s)", dir, there ? "" : " (not there yet: /app0 tried)",
+                  named && *named ? "MESA_SHADER_CACHE_DIR" : "the title's folder");
+    else
+        ps5_stage("ps5: stage 4 driver cache folder: %s%s: NOT WRITABLE (errno %d): the driver cannot open its shader cache "
+                  "there; put the folder radv-shader-cache in /data/grapnel and MESA_SHADER_CACHE_DIR=/data/grapnel/radv-shader-cache "
+                  "in hookshot_env.txt", dir, there ? "" : " (not there: /app0 tried)", err);
+}
+#endif
+
 /* HOS_LARGE_PAGES=1 (experiment): the guest window in 2 MB pages, for fewer TLB misses (the game touches hundreds of MB
    of scattered heap; 4 KB pages cover only ~12 MB of it in the CPU's TLB). The whole window is then physical memory at
    once (4 GB, locked), and Windows needs the account to hold "Lock pages in memory" (SeLockMemoryPrivilege, Local
@@ -179,6 +325,15 @@ static int reserve_guest(void) {
     void hos_commit_init(void);
     hos_commit_init();
     return VirtualAlloc((void *)A64_HOST_BASE, GUEST_SPACE, MEM_RESERVE, PAGE_NOACCESS) == (void *)A64_HOST_BASE;
+#elif defined(__PROSPERO__)
+    /* (ps5) Reserved whole at A64_HOST_BASE (0x80_0000_0000: the console grants nothing at or above 1 TiB), backed with
+       direct memory in 64 KiB units as Windows commits: what the runtime hands out (hos_commit) and, on first touch, the
+       rest (mkw_glue.c commit_on_touch, through host/posix's VirtualAlloc). No write watch: the soft one marks pages
+       (A64_WRITE_TRACK), as on Linux. Whether 512 GiB is granted in one reservation is phase 4's first probe
+       (docs/ps5-port.md, "Memory") */
+    void hos_commit_init(void);
+    hos_commit_init();   /* (commit on first touch, and the crash report) */
+    return hos_ps5_guest_reserve(A64_HOST_BASE, GUEST_SPACE);
 #else
     /* (linux) the whole window readable and writable at once, its pages made as they are first touched (no commit
        step: MAP_NORESERVE). Decommitting is madvise (host/posix/win32_posix.c VirtualFree): the pages read as zero. */
@@ -195,6 +350,7 @@ static int reserve_guest(void) {
            needed. system/memory-settings:guest_memfd On (HOS_GUEST_MEMFD=1): the memfd all the same; Off (=0): anonymous) */
         const int asked = HOS_SETTING_START(guest_memfd, 0);   /* (0 Auto, 1 Off, 2 On) */
         int usable = 0;
+        unsigned long long limit_mb = 0;
         {
             const int u = open("/dev/udmabuf", O_RDWR | O_CLOEXEC);
             if (u < 0 && (errno == EACCES || errno == EPERM)) {
@@ -214,11 +370,11 @@ static int reserve_guest(void) {
                    default, 64 MB, when it can't (gpu/vk/vk_memory.cpp import_dma_buf), and a limit too small only makes more
                    dma-bufs. A Flatpak's or Steam's container shows /dev/udmabuf but not /sys/module */
                 FILE *f = fopen("/sys/module/udmabuf/parameters/size_limit_mb", "r");
-                if (f)
+                if (f) {
+                    if (fscanf(f, "%llu", &limit_mb) != 1) limit_mb = 0;
                     fclose(f);
-                else
-                    hos_log("mem: udmabuf's size_limit_mb cannot be read (in a container?): its default, 64 MB, assumed");
-                usable = 1;
+                }
+                usable = limit_mb > 0;
             }
             if (!usable && !asked)
                 hos_log("mem: guest memory stays host-pointer imports for the GPU (slow submissions on AMD): "
@@ -262,9 +418,13 @@ static int reserve_guest(void) {
    they read as zero again on either kind of mapping */
 int hos_guest_memfd = -1;
 int hos_posix_guest_memfd(void) { return hos_guest_memfd; }
+#ifdef __PROSPERO__   /* (ps5: the units wholly inside go back to the direct pool, and read as zero when touched again) */
+int hos_posix_guest_discard(void *p, size_t n) { return hos_ps5_guest_decommit(p, n); }
+#else
 int hos_posix_guest_discard(void *p, size_t n) {
     return madvise(p, n, hos_guest_memfd >= 0 ? MADV_REMOVE : MADV_DONTNEED);
 }
+#endif
 #endif
 
 /* The guest window, for the renderer (MkwVkHost.guest_base and guest_size, host/rx_backend.c). */
@@ -281,7 +441,9 @@ static void call_guest_args(Ctx *c, uint64_t addr, uint64_t sp, const char *what
     c->x[31] = sp;
     void hos_mem_checkpoint(const char *what);
     hos_mem_checkpoint(what);
+    HOS_TRAIL("guest: %s at %#llx: entering (lifted code)", what, (unsigned long long)addr);
     f(c);
+    HOS_TRAIL("guest: %s returned", what);
 }
 static void call_guest(Ctx *c, uint64_t addr, uint64_t sp, const char *what) {
     c->x[0] = c->x[1] = 0;
@@ -315,6 +477,78 @@ static void recover_writes(void) {
     hos_atomic_remove_stale(path);
 }
 
+#ifdef __PROSPERO__
+/* (grapnel next) The console's settings file, hookshot_env.txt in the data root: on a PC 4.1's builder resolves
+   longshot_env.txt into the game's environment when it starts the game; the console starts the game from its home
+   screen, with no builder, so the game reads the file itself as Grapnel 0.2.6 did (its loader, every line taken) */
+static int load_longshot_env(void) {   /* (the settings it set; -1: no file) */
+    int set = 0;
+    char path[MAX_PATH + 32];
+    const char *other = getenv("HOS_ENV_FILE");
+    if (other && *other) {
+        snprintf(path, sizeof path, "%s", other);
+    } else {
+        DWORD n = hos_game_path_a(path, MAX_PATH);
+        while (n && path[n - 1] != 92 && path[n - 1] != 47) n--;
+        memcpy(path + n, HOS_NAME_PREFIX "_env.txt", 17);   /* (ps5: hookshot_env.txt, hos_paths.h) */
+    }
+    FILE *f = fopen(path, "r");
+    if (!f) return -1;
+    /* The environment the game was started with wins over the file: a switch set for one launch (HOS_FULLSCREEN=0 in a
+       shell, a script's RX_VK_PACE=1) beats the same name saved in the file. The file's own later lines still replace its
+       earlier ones: the names it set are kept here (for the whole run: a second read sets them again), so they are not taken
+       for the environment's */
+    static char from_file[256][128];   /* (names of up to 127 characters; a file with more names than this has its later
+                                          lines for the names past it taken as the environment's, logged as left out) */
+    static int from_file_n;
+    char line[512];
+    while (fgets(line, sizeof line, f)) {
+        char *s = line;
+        if ((unsigned char)s[0] == 0xEF && (unsigned char)s[1] == 0xBB && (unsigned char)s[2] == 0xBF) s += 3;   /* (Notepad's BOM) */
+        while (*s == ' ' || *s == 9) s++;
+        size_t len = strlen(s);
+        while (len && (s[len - 1] == 10 || s[len - 1] == 13 || s[len - 1] == ' ' || s[len - 1] == 9)) s[--len] = 0;
+        if (!len || *s == '#' || !strchr(s, '=')) continue;
+        char *eq = strchr(s, '=');
+        *eq = 0;
+        if (0) {   /* (ps5: every line of the console's own file is taken: Grapnel's env_line_allowed) */
+            fprintf(stderr, "env: " HOS_NAME_PREFIX "_env.txt: %s left out (only the game's switches, and no paths, are taken from it)\n", s);
+            continue;
+        }
+        int ours = 0;
+        for (int i = 0; i < from_file_n && !ours; i++) ours = !strcmp(from_file[i], s);
+        if (!ours && getenv(s)) {
+            fprintf(stderr, "env: %s: %s left out (set in the environment, which goes first)\n",
+                    other && *other ? "HOS_ENV_FILE" : HOS_NAME_PREFIX "_env.txt", s);
+            continue;
+        }
+        if (!ours && from_file_n < (int)(sizeof from_file / sizeof *from_file) && strlen(s) < sizeof from_file[0])
+            strcpy(from_file[from_file_n++], s);
+#ifdef __PROSPERO__
+        {   /* (lot 80) a file named under the data folder the game does not use is read under the one it does: the takeover brought
+               a hookshot_env.txt that says RX_VK_SKIP_FILE=/data/hookshot/skip.txt along into /data/grapnel (and a file written
+               for /data/grapnel works when /data/hookshot is used in place). host/posix/ps5_data_folder.h */
+            char moved[MAX_PATH + 32];
+            if (ps5_data_path_follow(eq + 1, hos_ps5_data_root(), moved, sizeof moved)) {
+                hos_ps5_trail("env: %s: %s read as %s (the data folder is %s)", s, eq + 1, moved, hos_ps5_data_root());
+                setenv(s, moved, 1);
+                set++;
+                continue;
+            }
+        }
+#endif
+#ifdef _WIN32
+        *eq = '=';
+        _putenv(s);
+#else
+        setenv(s, eq + 1, 1);
+#endif
+        set++;
+    }
+    fclose(f);
+    return set;
+}
+#endif
 
 float hos_aspect_ratio = 0;   /* (the window's default shape: host/display.c) */
 float hos_screen_ratio = 0;   /* (the main screen's shape, width over height, set before the game's settings are read: 0 none) */
@@ -674,6 +908,68 @@ static int game_main(int argc, char **argv) {
         if (set && !env_on("HOS_DPI_UNAWARE")) set((void *)(intptr_t)-4);
     }
 #endif
+#ifdef __PROSPERO__
+    void hos_crash_record_prepare(const char *log_path);
+    {   // (started from its icon the game has nowhere to log to: longshot_log.txt in the game folder's logs/ (host/game_layout.c), for players to send in)
+#ifdef _WIN32
+        {   /* (started again by the Insert menu's Restart now (host/hos_relaunch.c): the run before still has its log open until
+               it exits, so wait for it (up to 10 s) before the log moves to .1, or the move fails and its log is overwritten) */
+            const char *of = getenv("HOS_RESTART_OF");
+            if (of && *of) {
+                HANDLE before = OpenProcess(SYNCHRONIZE, FALSE, (DWORD)strtoul(of, NULL, 10));
+                if (before) WaitForSingleObject(before, 10000), CloseHandle(before);
+                SetEnvironmentVariableA("HOS_RESTART_OF", NULL);   /* (not passed on: a later restart sets its own) */
+                _putenv("HOS_RESTART_OF=");
+            }
+        }
+#endif
+        HANDLE err = GetStdHandle(STD_ERROR_HANDLE);
+        if (!err || err == INVALID_HANDLE_VALUE || GetFileType(err) == FILE_TYPE_UNKNOWN) {
+            char path[MAX_PATH + 32];
+            DWORD n = hos_game_path_a(path, MAX_PATH);
+            while (n && path[n - 1] != 92 && path[n - 1] != 47) n--;
+#ifndef __PROSPERO__   /* (ps5: beside the game, as the console's log has always been: no logs/ there) */
+            if (n && n + 5 < MAX_PATH) {   /* (its logs/, which hos_game_layout made; else beside the game, as before) */
+                memcpy(path + n, "logs", 5);
+                if (GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES) path[n + 4] = path[n - 1], n += 5;
+            }
+#endif
+            memcpy(path + n, HOS_NAME_PREFIX "_log.txt", 17);
+            hos_crash_record_prepare(path);   /* recovery before rotation; keep this run's actual destination */
+            /* (the four runs before stay as longshot_log.1.txt (the last) to .4.txt: a player who started the game again after a
+               crash sent in the new run's log, and the crash was gone) */
+            char from[MAX_PATH + 32], to[MAX_PATH + 32];
+            for (int k = 4; k >= 1; k--) {
+                if (k == 1) memcpy(from + n, HOS_NAME_PREFIX "_log.txt", 17), memcpy(from, path, n);
+                else memcpy(from, path, n), snprintf(from + n, 32, HOS_NAME_PREFIX "_log.%d.txt", k - 1);
+                memcpy(to, path, n), snprintf(to + n, 32, HOS_NAME_PREFIX "_log.%d.txt", k);
+                MoveFileExA(from, to, MOVEFILE_REPLACE_EXISTING);
+            }
+#ifdef __PROSPERO__
+            /* (ps5) standard error is klog's pipe (hos_ps5_start), which a freopen would end: the log file is a copy of what
+               hos_log writes instead (host/hos_thread.c), so klog keeps every line and the file is beside the game as on a PC */
+            extern FILE *hos_log_tee;
+            if ((hos_log_tee = fopen(path, "w"))) setvbuf(hos_log_tee, NULL, _IONBF, 0), chmod(path, 0666);
+            extern char hos_log_tee_path[];
+            if (hos_log_tee) snprintf(hos_log_tee_path, 1024, "%s", path);   /* (the log thread's block goes through the broker) */
+            fprintf(stderr, "ps5: the log: %s%s\n", path, hos_log_tee ? "" : ": NOT OPENED (klog only)");
+            HOS_TRAIL("game: the log %s: %s", path, hos_log_tee ? "open" : "NOT OPENED (klog only)");
+#else
+#if !defined(_WIN32) && !defined(A64_MEM_ZERO)
+            startup_stderr = fcntl(STDERR_FILENO, F_DUPFD_CLOEXEC, 0);
+#endif
+            /* (opened first: freopen closes stderr when it cannot open the file, and the next file opened would take its
+               descriptor. A log that cannot be written leaves the stderr the game was started with) */
+            FILE *log = fopen(path, "w");
+            if (log) {
+                fclose(log);
+                if (freopen(path, "w", stderr)) setvbuf(stderr, NULL, _IONBF, 0);
+            }
+#endif
+        } else hos_crash_record_prepare(NULL);   /* an externally supplied stderr, not the game's log */
+    }
+    hos_log(HOS_NAME_PREFIX " %s", LONGSHOT_VERSION);   /* (the log's first line: which build a report comes from) */
+#else
     /* (the game's log is the builder's: it turned the runs before over, made longshot_log.txt and copies everything this
        process writes to its stderr into it, redacted, and to the stderr the builder was given (build_core::game_log), so
        the game opens, moves and names no file of its logs folder. Its crash record is the builder's too: the block it
@@ -681,6 +977,7 @@ static int game_main(int argc, char **argv) {
     void hos_crash_record_start(const char *version);
     hos_crash_record_start(LONGSHOT_VERSION);
     hos_log("longshot %s", LONGSHOT_VERSION);   /* (the log's first line: which build a report comes from) */
+#endif
     const char *hos_report_run_id(void);
     hos_log("run_id: %s", hos_report_run_id());
     hos_log_flush();   /* (the run's own boundary, on disk before anything written straight to stderr: on Windows
@@ -722,6 +1019,7 @@ static int game_main(int argc, char **argv) {
     hos_prepare_args_env(argc, argv);   /* (longshot) a supervised preparation's journal, skips and limit: prepare_args.h */
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--romfs") && i + 1 < argc) hos_romfs_dir = argv[++i];
+        else if (!strcmp(argv[i], "--nup") && i + 1 < argc) nup = argv[++i];   /* (hookshot-ps5: the RomFS from the package) */
         else if (!strcmp(argv[i], "--compile-shaders") && i + 1 < argc) i++;   /* (taken above) */
         else if (hos_prepare_arg_switch(argv[i]) && i + 1 < argc) i++;         /* (taken above) */
         else if (!strcmp(argv[i], "--user") && i + 1 < argc) i++;   /* (the builder's choice: user_dir_early) */
@@ -760,12 +1058,13 @@ static int game_main(int argc, char **argv) {
             snprintf(beside_romfs, HOS_PATH_CAP, "%s" SEP_S "romfs", dir);
             if (GetFileAttributesA(beside_image) != INVALID_FILE_ATTRIBUTES) {
                 image = beside_image;
+                snprintf(game_folder, MAX_PATH, "%s", dir);   /* (rom_from_package: romfs/ or game.nup in it) */
                 if (!hos_romfs_dir) hos_romfs_dir = beside_romfs;
             }
         }
     }
     if (!image) {
-        fprintf(stderr, "usage: %s [image.bin] [--romfs <dir>] [--user <dir>] [--trace] [--prepare-shaders] [--compile-shaders all|most]\n",
+        fprintf(stderr, "usage: %s [image.bin] [--romfs <dir> | --nup <file.nup>] [--user <dir>] [--trace] [--prepare-shaders] [--compile-shaders all|most]\n",
                 argv[0]);
         return 2;
     }
@@ -823,9 +1122,11 @@ static int game_main(int argc, char **argv) {
     }
     size_t n = (size_t)got;
 #else
+    HOS_TRAIL("game: image.bin: opening %s", image);
     FILE *f = fopen(image, "rb");
     if (!f) {
         fprintf(stderr, "cannot open %s\n", image);
+        HOS_TRAIL("game: image.bin: CANNOT OPEN %s: the game stops", image);
         return 1;
     }
     /* exactly the file's size: a read into "the rest of the guest window" (~4 GB) made Windows commit physical memory
@@ -833,7 +1134,16 @@ static int game_main(int argc, char **argv) {
     fseek(f, 0, SEEK_END);
     const long long file_size = _ftelli64(f);
     fseek(f, 0, SEEK_SET);
+#ifdef __PROSPERO__
+    HOS_TRAIL("game: image.bin: %lld bytes; the first guest commit: %lld MiB at %#llx", file_size, file_size >> 20,
+              (unsigned long long)(uintptr_t)(A64_MEM + IMAGE_BASE));
+    double trail_t = trail_ms();
+#endif
     if (file_size > 0) hos_commit(IMAGE_BASE, (uint64_t)file_size);
+#ifdef __PROSPERO__
+    HOS_TRAIL_MEM("game: image.bin: guest memory committed in %.1f ms; reading it", trail_ms() - trail_t);
+    trail_t = trail_ms();
+#endif
     size_t n = 0;
 #ifdef __linux__
     /* (linux, the window a memfd's) the kernel copies the image straight into the window's own pages (sendfile into
@@ -855,10 +1165,15 @@ static int game_main(int argc, char **argv) {
         n = file_size > 0 && (uint64_t)file_size <= GUEST_SPACE - IMAGE_BASE
                 ? fread(A64_MEM + IMAGE_BASE, 1, (size_t)file_size, f) : 0;
     fclose(f);
+#ifdef __PROSPERO__
+    HOS_TRAIL("game: image.bin: %zu bytes read into the window in %.1f ms", n, trail_ms() - trail_t);
+#endif
 #endif
     if (IMAGE_BASE + n != hos_image_end) {
         fprintf(stderr, "%s: %zu bytes, the lifted code expects %#llx: lift and image do not match\n", image, n,
                 (unsigned long long)(hos_image_end - IMAGE_BASE));
+        HOS_TRAIL("game: image.bin: %zu bytes, the lifted code expects %#llx: lift and image do NOT match: the game stops", n,
+                  (unsigned long long)(hos_image_end - IMAGE_BASE));
         return 1;
     }
     hos_start_mark("image");
@@ -927,6 +1242,13 @@ static int game_main(int argc, char **argv) {
     const A64Image *im = hos_game_image();   /* (the image's boot constants: gen/image.c, through the module's table) */
     Ctx *c = hos_boot_main_thread(im->main_stack_size);
     uint64_t sp = c->x[31];
+    HOS_TRAIL("game: the guest main thread made (%llu KiB of stack)", (unsigned long long)(hos_main_stack_size >> 10));
+#ifdef __PROSPERO__
+    {   /* (the scheduling report, every 10 s: "sched:" lines in the log, one in three in the trail; host/hos_thread.c) */
+        void hos_sched_watch_start(void);
+        hos_sched_watch_start();
+    }
+#endif
     void hos_prof_start(void);
     hos_prof_start();   /* HOS_PROFILE_EVERY=<seconds>, the samplers, HOS_PROFILE=1 */
     void hos_code_warm_start(void);
@@ -940,8 +1262,20 @@ static int game_main(int argc, char **argv) {
     ws_floor();   /* (the game's memory kept in RAM under memory pressure: host/ws_floor.h) */
 #endif
     void hos_display_start(void);
+#ifdef __PROSPERO__
+    HOS_TRAIL_MEM("game: renderer: starting (hos_display_start: Vulkan on the TV, the caches, the precompile)");
+    const double trail_r = trail_ms();
+#endif
     hos_display_start();  /* the game's window; HOS_HEADLESS=1 for none */
     hos_start_mark("display");
+#ifdef __PROSPERO__
+    {
+        const char *rx_describe(void);
+        const char *what = rx_describe();
+        HOS_TRAIL_MEM("game: renderer: hos_display_start returned in %.0f ms: %s", trail_ms() - trail_r, what ? what : "?");
+    }
+    HOS_TRAIL("game: the first guest instruction is next (_init_libc0)");
+#endif
     /* nn::init::Start's order (sdk+0xfa060), with rtld's three callbacks done here: f1 only marks rtld initialized,
        f2 is every module's DT_INIT, f3 the DT_FINIs (not needed: we never return from nnMain to unload). */
     call_guest(c, im->entry_init_libc0, sp, "_init_libc0");
@@ -1083,6 +1417,120 @@ int main(int argc, char **argv) {
 #endif
     int hos_display_init(void);
     void hos_display_loop(void);
+#ifdef __PROSPERO__
+    /* (ps5) klog, the IEEE floating-point state, the splash: before anything else (host/posix/ps5_platform.c). The game
+       folder is /data/grapnel once /data is granted (lot 80: /data/hookshot taken over, host/posix/ps5_data_folder.h), else
+       /app0 (GetModuleFileNameA answers <root>/eboot.bin), so image.bin, romfs/, user/,
+       hookshot_env.txt and the logs are found there as beside the executable on a PC. A launch has argv[0] "" and no
+       program name (PS5_VulkanTemplate platform-contracts.md): game_main's loop from 1 skips it, as a program name */
+    /* (the guest window first, before any thread's stack (klog's is the first) or the renderer's memory is placed: an
+       unplaced reservation goes to the lowest free 4 GiB step up to 1 TiB, and could take the window's place.
+       reserve_guest finds it made) */
+    HOS_TRAIL_MEM("main: entered (the constructors ran: the eboot's %s first); Hookshot %s, %s; the guest window next",
+                  hos_ps5_early_by(), LONGSHOT_VERSION, hos_ps5_boot ? "the boot test" : "the game");
+    const int guest_window = hos_ps5_guest_reserve(A64_HOST_BASE, GUEST_SPACE);
+    HOS_TRAIL("main: the guest window: %s", guest_window ? "reserved" : "NOT RESERVED");
+    hos_ps5_start();
+    HOS_TRAIL("main: klog captured, /data %s, the splash hidden", hos_ps5_data_status());
+    /* (the stages every console run logs first, the game's and the boot test's: "ps5: stage <n> <what>: ...". A run that stops
+       says how far it got by its last one) */
+    ps5_stage("ps5: stage 1 klog: Hookshot %s, %s", LONGSHOT_VERSION, hos_ps5_boot ? "the boot test (no game code)" : "the game");
+    {   /* (the write-watch table: backed by the eboot's first code, host/posix/ps5_early.c. Without it the lifted code faults at
+           its first mark: stop here, and say so) */
+        const char *text = NULL;
+        const int dirty = hos_ps5_dirty_state(&text);
+        char mem[200];
+        ps5_stage("ps5: stage 1 table: the write-watch table: %s; the trail: %s%s", text, hos_ps5_trail_file(),
+                  hos_ps5_trail_memory(mem, sizeof mem));
+        if (dirty < 0) {
+            ps5_stage("ps5: stage 1 table: the game cannot run without it: exit");
+            hos_ps5_exit(1);
+        }
+    }
+    {   /* (how the platform layer made it: host/posix/ps5_window.c, one reservation or its fallbacks) */
+        struct hos_ps5_guest_stats w;
+        hos_ps5_guest_stats(&w);
+        static const char *const how[] = {"NOT RESERVED (the game cannot run)", "one reservation", "adjacent pieces",
+                                          "the pieces granted from the base up"};
+        ps5_stage("ps5: stage 2 guest window: %llu GiB at %#llx: %s (one reservation answered %#x; %u pieces); the guest's "
+                  "address space ends at %llu GiB%s",
+                  (unsigned long long)(w.size >> 30), (unsigned long long)w.base, guest_window ? how[w.mode & 3] : how[0],
+                  (unsigned)w.whole_result, w.pieces, (unsigned long long)(w.space_end >> 30),
+                  w.space_end < GUEST_SPACE ? " (shorter: the heap and the regions fit under it)" : "");
+    }
+    {
+        struct stat st;
+        const char *root = hos_ps5_data_root();
+        ps5_stage("ps5: stage 3 data root: %s (%s), the eboot as %s; /data: %s", root,
+                  stat(root, &st) ? "MISSING" : S_ISDIR(st.st_mode) ? "a folder" : "NOT A FOLDER", hos_ps5_exe_path(),
+                  hos_ps5_data_status());
+        /* (lot 88: the RomFS is opened after stage 4 now, once the settings are in the environment: HOOKSHOT_PS5_NUP may name it) */
+        hos_ps5_trail_root(root);   /* (the trail in the data root from here, its lines so far copied) */
+    }
+#endif
+#ifdef __PROSPERO__
+    {
+        const int env = load_longshot_env();
+        ps5_stage(env < 0 ? "ps5: stage 4 settings: no hookshot_env.txt in the data root" :
+                            "ps5: stage 4 settings: hookshot_env.txt: %d settings", env);
+        /* (lot 80) what stage 3's data root line said of the data folder, again: the settings name the PC the lines go to as
+           well (HOOKSHOT_PS5_LOG_UDP), and stage 3 came before them. One of "there", "taken over" (/data/hookshot renamed to
+           /data/grapnel), "in place" (that rename failed: /data/hookshot used as it is), "made" (new) */
+        ps5_stage("ps5: stage 4 data folder: %s (the game folder %s)", hos_ps5_data_status(), hos_ps5_data_root());
+        {   /* (lot 62) HOS_TSC_CLOCK=1: QueryPerformanceCounter on the time stamp counter from here, before the game's threads
+               and the renderer start (host/posix/tsc_clock.h); off, the system clock as before. Its line says which */
+            char clock_line[400];
+            hos_ps5_tsc_clock_start(clock_line, sizeof clock_line);
+            hos_ps5_trail("ps5: %s", clock_line);
+        }
+        hos_ps5_trail("ps5: the guest window backs %llu KiB at each first touch (HOOKSHOT_PS5_FAULT_KB, read after the settings)",
+                      (unsigned long long)(hos_ps5_guest_settings() >> 10));
+        {
+            int hos_ps5_guest_zero_reads(void);
+            hos_ps5_trail("ps5: reads of guest memory nothing wrote: %s (HOOKSHOT_PS5_ZERO_READS)",
+                          hos_ps5_guest_zero_reads() ? "one shared unit of zeros, memory of its own at the first write" : "backed as writes are");
+        }
+        /* (lot 88) the RomFS from here, the settings read: HOOKSHOT_PS5_NUP may name the game file on another drive (stage 3
+           opened it before them); and whether the driver's shader cache folder can be written */
+        ps5_game_file_stage(argc, argv);
+        ps5_cache_folder_probe();
+    }
+    {   /* (the storage broker, before anything writes in the data root. On whenever the root is a data folder it serves
+           (/data/grapnel; lot 80: /data/hookshot when used in place): the console holds the title's own writes to 16 MiB/s
+           past about 1 GiB, the broker wrote 2 GiB at 151 MiB/s (the platform probe PPSA99147, docs/ps5-port.md); the
+           runtime's WriteFile and stdio writes of 16 KiB or more under the data folder then go through it
+           (host/posix/ps5_files.c, ps5_stdio.c). HOOKSHOT_PS5_BROKER=0 in hookshot_env.txt keeps it off) */
+        static const char elf[] = "/app0/hookshot-broker.elf";
+        const char *want = getenv("HOOKSHOT_PS5_BROKER");
+        struct stat st;
+        if (want && !strcmp(want, "0"))
+            ps5_stage("ps5: stage 5 broker: off (HOOKSHOT_PS5_BROKER=0 in hookshot_env.txt): the title writes by itself");
+        else if (!hb_serves_root(hos_ps5_data_root()))
+            ps5_stage("ps5: stage 5 broker: off: the data root is %s, not %s or %s (the broker writes only there): the title "
+                      "writes by itself", hos_ps5_data_root(), PS5_DATA_DIR, PS5_DATA_OLD_DIR);
+        else if (stat(elf, &st))
+            ps5_stage("ps5: stage 5 broker: %s is missing: the title writes by itself", elf);
+        else {
+            int detail = 0;
+            const enum hb_start r = hb_start(elf, &detail);
+            ps5_stage("ps5: stage 5 broker: %s (%d)%s%s%s", hb_start_name(r), detail,
+                      r == HB_PRESENT || r == HB_STARTED ? ": answering on 127.0.0.1:9147 (version 2); writes of 16 KiB or more "
+                                                           "under " : ": the title writes by itself",
+                      r == HB_PRESENT || r == HB_STARTED ? hos_ps5_data_root() : "",
+                      r == HB_PRESENT || r == HB_STARTED ? " go through it" : "");
+        }
+    }
+    {   /* (the scheduling: main adopted by win32_posix.c, so put on HOOKSHOT_PS5_SCHED's policy as every thread it starts;
+           the policy before and after, the CPUs: host/hos_thread.c, host/posix/ps5_platform.c) */
+        SetThreadDescription(GetCurrentThread(), L"main");
+        void hos_sched_describe(char *buf, size_t cap);
+        char line[900];
+        hos_sched_describe(line, sizeof line);
+        ps5_stage("ps5: sched: %s", line);
+    }
+    if (hos_ps5_boot) return hos_ps5_boot(argc, argv);   /* (the boot test: scripts/ps5/boot) */
+    ps5_stage("ps5: stage 6 game: started; the rest is in hookshot_log.txt in the data root (and in klog)");
+#else
     hos_game_layout();   /* (the game folder's cache/ and logs/, before anything writes there, --prepare-shaders too: longshot-game's layout.rs) */
     hos_profiling_env();   /* (HOS_PROFILE=1, host/profiling.c: the environment the builder gave, its file's lines in it) */
     {   /* (longshot) the game's test mode's switches (--mod-tests <folder>, or HOS_MOD_TESTS) and --mod-dev, before the
@@ -1092,9 +1540,11 @@ int main(int argc, char **argv) {
         if (code >= 0) return code;
     }
     hos_options_choose();   /* (host/options_path.c) */
+#endif
     driver_cache_room();
     driver_cache_folder();
-    driver_env_choose();
+    driver_env_choose();   /* (Linux's Steam Deck Game Mode variable; not on the console) */
+#endif
     game_argc = argc, game_argv = argv;
     int prepare_shaders = 0;
     for (int i = 1; i < argc; i++) {
@@ -1117,6 +1567,7 @@ int main(int argc, char **argv) {
 #endif
     /* The builder's preparation worker needs Vulkan, but no SDL display. */
     const int window = prepare_shaders ? 0 : hos_display_init();
+    HOS_TRAIL("main: hos_display_init: %s; the game's thread next (64 MiB of stack)", window > 0 ? "an SDL window" : "no window");
     if (window < 0) {
         hos_log_flush();
         return 1;
@@ -1124,6 +1575,7 @@ int main(int argc, char **argv) {
     HANDLE t = CreateThread(NULL, 64u << 20, game_thread, NULL, 0, NULL);
     if (!t) {
         fprintf(stderr, "cannot start the game's thread\n");
+        HOS_TRAIL("main: the game's thread: CreateThread FAILED: the game stops");
         return 1;
     }
     SetThreadDescription(t, L"Game");

@@ -10,6 +10,7 @@
 #include "vk_draw.h"   // (end_pass: a pass cannot stay open across a transfer)
 #include "vk_texture.h"
 #include "vk_gprof.h"
+#include "vk_gputrail.h"   // (ps5: the GPU trail, RX_VK_GPU_TRAIL: the game's copies and texture clears)
 #ifndef LONGSHOT_ENV_H   // (env_on: the switches' one rule)
 #include "longshot_env.h"
 #endif
@@ -344,6 +345,7 @@ void copy_t2t(VkCommandBuffer cmd, NvnState& st, const nvn_p_copy_tt& p) {
                 bl.srcOffsets[1] = {s.x + (int32_t)s.w, s.y + (int32_t)s.h, s.z + (int32_t)s.d};
                 bl.dstOffsets[0] = offset(d);
                 bl.dstOffsets[1] = {d.x + (int32_t)d.w, d.y + (int32_t)d.h, d.z + (int32_t)d.d};
+                trail_note(gt::BLIT_T2T, d);
                 vkCmdBlitImage(cmd, s.tex->image, VK_IMAGE_LAYOUT_GENERAL, d.tex->image, VK_IMAGE_LAYOUT_GENERAL, 1, &bl,
                                VK_FILTER_NEAREST);
                 done = true;
@@ -421,6 +423,7 @@ void clear_tex(VkCommandBuffer cmd, NvnState& st, const nvn_p_clear_tex& p) {
         if (s.tex->aspect & VK_IMAGE_ASPECT_COLOR_BIT) {
             VkClearColorValue cv{};
             std::memcpy(&cv, &p.c, sizeof cv);
+            trail_note(gt::CLEAR_TEX_COLOR, s);
             vkCmdClearColorImage(cmd, s.tex->image, VK_IMAGE_LAYOUT_GENERAL, &cv, 1, &rng);
         } else {
             VkClearDepthStencilValue dv{};
@@ -474,6 +477,7 @@ void clear_tex(VkCommandBuffer cmd, NvnState& st, const nvn_p_clear_tex& p) {
             if (color) std::memcpy(&ca.clearValue.color, &p.c, sizeof ca.clearValue.color);
             else ca.clearValue.depthStencil = {p.c.f[0], p.c.u[0]};
             const VkClearRect rect{{{rx, ry}, {rw, rh}}, 0, 1};
+            trail_note(gt::CLEAR_TEX_ATT, s);
             vkCmdClearAttachments(cmd, 1, &ca, 1, &rect);
             vkCmdEndRendering(cmd);
             if (attachment.blocks) {

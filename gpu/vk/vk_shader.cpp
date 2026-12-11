@@ -789,7 +789,7 @@ Shader::HostTranslateInfo host_info() {
 }
 
 /// The pools a translation's IR lives in, with small block chunks (the default chunk of 8192 IR::Blocks of 8 KB each
-/// committed 68 MB a stage)
+/// committed 68 MB a stage). (ps5: the 32 the console took since 2026-11-10, e0e88b0: its heap maps a chunk whole)
 struct Pools {
     Shader::ObjectPool<Shader::IR::Inst> insts{8192};
     Shader::ObjectPool<Shader::IR::Block> blocks{32};
@@ -1273,7 +1273,6 @@ std::atomic<int64_t> st_translated, st_failed, st_translate_ns;
 // were counted nowhere
 constexpr int64_t kFailNamed = 30;
 std::atomic<int64_t> st_left_out, st_not_translated, st_mesh_not_translated, st_stage_failed;
-std::atomic<int64_t> st_translate_wait_ns;   // (the translations a draw waited for, program_pick: the performance summary's hitches)
 
 } // namespace
 
@@ -1658,7 +1657,11 @@ uint64_t translator_stamp() {
     // already cached. tests/test_program_stamp_knobs.py checks the translator's switches against this list)
     // (not a name that is no longer a switch (switches.def's GONE rows: nothing reads it), though it begins as a family
     // here does: a run that still sets one keeps the cache of a run that does not)
+#if defined(__PROSPERO__)   // (PS5, Grapnel: a title has no environment the SDK declares: the walk is left out)
+    for (char** e = nullptr; e && *e; e++) {
+#else
     for (char** e = _environ; e && *e; e++) {
+#endif
         const char* const eq = strchr(*e, '=');
         if (eq && switches::find_gone(std::string(*e, (size_t)(eq - *e)).c_str())) continue;
         // (RX_VK_GP_TABLE: what it does is graphics_table_loads, in the flags above; by its name too, setting it to the default
@@ -1668,6 +1671,15 @@ uint64_t translator_stamp() {
                                 "RX_VK_ALL_GLOBAL_PROGS", "RX_VK_MISS_LOG", "RX_VK_BLOCK_PROBE", "EDEN_"})
             if (!strncmp(*e, pre, strlen(pre))) add(*e, strlen(*e));
     }
+#if defined(__PROSPERO__)
+    // (ps5) the one switch of the walk the console's way back needs: RX_VK_MESH_FB_LAYOUT (#906) changes every fallback mesh
+    // program, and without it in the key RX_VK_MESH_FB_LAYOUT=aos would keep the soa programs the cache holds. Its text, as the
+    // walk adds it elsewhere; unset (the console's file), nothing, so the stamp is the one the walk gives without it
+    if (const char* v = getenv("RX_VK_MESH_FB_LAYOUT")) {
+        const std::string kv = std::string("RX_VK_MESH_FB_LAYOUT=") + v;
+        add(kv.data(), kv.size());
+    }
+#endif
     return h;
 }
 // A rejection depends on the translator, switches and the device's matrix limits.
@@ -2979,9 +2991,6 @@ void shader_fail_lines() {
 }
 double shader_translate_ms() {
     return st_translate_ns.load() / 1e6;
-}
-double shader_translate_wait_ms() {
-    return st_translate_wait_ns.load() / 1e6;
 }
 
 void program_released(const nvn_prog* p) {

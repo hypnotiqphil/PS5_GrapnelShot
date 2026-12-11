@@ -1,5 +1,8 @@
 /* (linux) The Win32 calls of host/posix/windows.h, on POSIX. Built into the executable and, on its own, into
-   longshot_vk.so (each its own copy, -Bsymbolic: the executable exports nothing of it). */
+   hookshot_vk.so (each its own copy, -Bsymbolic: the executable exports nothing of it).
+   (ps5) The same file on the console (RX_TARGET=ps5, __PROSPERO__): one copy in eboot.bin for the runtime and the renderer.
+   Where Linux has a system call, a /proc file or dlopen the console lacks, the __PROSPERO__ branches call host/posix/ps5.h
+   (ps5_platform.c). */
 #define _GNU_SOURCE
 #include <windows.h>
 #include <mmsystem.h>
@@ -12,18 +15,35 @@
 #include <fcntl.h>
 #include <fnmatch.h>
 #include <limits.h>
+#include "../hos_thread_times.h"   /* (HOS_CPU_MARK: the threads' own CPU times on the console, host/hos_thread_times.c; nothing elsewhere) */
+#ifdef __PROSPERO__
+#include "ps5.h"
+#include <ps5platform/context.h>   /* (the console's ucontext_t: 48 bytes more before uc_mcontext than FreeBSD's) */
+#include <ps5platform/libc.h>      /* (ps5_pthread_[gs]etaffinity_np: libkernel answers ERANGE to a 32-byte cpuset_t) */
+#include <pthread_np.h>
+#include <sys/cpuset.h>
+#else
 #include <link.h>
 #include <linux/futex.h>
+#endif
 #include <signal.h>
 #include <sys/file.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
 #include <ucontext.h>
+#ifdef __PROSPERO__   /* (the file calls below through ps5platform/fdv.h: more than the console's 249 files open, ps5_files.c) */
+#include "ps5_fdv_hooks.h"
+#include "ps5_helpers.h"   /* (lot 66: HOOKSHOT_PS5_HELPERS_SHARED, the render thread's helpers off its CPU) */
+#endif
 
 /* the guest window (builder/rt/a64.h A64_HOST_BASE, host/hos.h HOS_GUEST_SPACE): one mapping, all of it
    readable and writable, which VirtualQuery reports as committed without asking the kernel */
+#ifdef A64_HOST_BASE   /* (ps5: 0x80_0000_0000, given by nx2/build.py: the console grants nothing at or above 1 TiB) */
+#define GUEST_LO ((uint64_t)A64_HOST_BASE)
+#else
 #define GUEST_LO 0x100000000000ULL
+#endif
 #define GUEST_HI (GUEST_LO + (1ULL << 39))
 
 /* ---- errors ---- */
@@ -77,15 +97,35 @@ static void monitor_init(pthread_mutex_t *mu, pthread_cond_t *cv) {
         struct timespec until_ = abs_after_ms(ms);                                                                    \
         (result) = WAIT_OBJECT_0;                                                                                     \
         while (!(pred)) {                                                                                             \
+            HOS_CPU_MARK(1);                                                                                          \
             if ((ms) == INFINITE) pthread_cond_wait((cv), (mu));                                                      \
-            else if (pthread_cond_timedwait((cv), (mu), &until_) == ETIMEDOUT && !(pred)) { (result) = WAIT_TIMEOUT; break; } \
+            else if (pthread_cond_timedwait((cv), (mu), &until_) == ETIMEDOUT && !(pred)) { HOS_CPU_MARK(0); (result) = WAIT_TIMEOUT; break; } \
+            HOS_CPU_MARK(0);                                                                                          \
         }                                                                                                             \
     } while (0)
 
 /* ---- futexes: condition variables, WaitOnAddress ---- */
+#ifdef __PROSPERO__   /* (FreeBSD's _umtx_op in Linux's futex shape: ps5_platform.c) */
+enum { FUTEX_WAIT_PRIVATE = 128, FUTEX_WAKE_PRIVATE = 129 };
+static long futex(volatile uint32_t *a, int op, uint32_t v, const struct timespec *ts) {
+    if (op != FUTEX_WAIT_PRIVATE) return hos_ps5_futex_wake(a, (int)(v > INT_MAX ? INT_MAX : v));
+    /* (2026-11-16, lot 40: every wait here publishes the thread's own CPU time for HOOKSHOT_PS5_THREAD_TIMES; off, a load) */
+    HOS_CPU_MARK(1);
+    const long r = hos_ps5_futex_wait(a, v, ts);
+    HOS_CPU_MARK(0);
+    return r;
+}
+#else
 static long futex(volatile uint32_t *a, int op, uint32_t v, const struct timespec *ts) {
     return syscall(SYS_futex, a, op, v, ts, NULL, 0);
 }
+#endif
+#ifdef __PROSPERO__
+#define isatty ps5_isatty   /* (libc's isatty is only libScePosixForWebKit's: the platform's, which says there are no terminals) */
+#define posix_tid() ((pid_t)hos_ps5_tid())
+#else
+#define posix_tid() ((pid_t)syscall(SYS_gettid))
+#endif
 static struct timespec rel_ms(DWORD ms) {
     struct timespec ts = {(time_t)(ms / 1000), (long)(ms % 1000) * 1000000L};
     return ts;
@@ -111,11 +151,53 @@ static BOOL cv_wait(CONDITION_VARIABLE *cv, DWORD ms, void (*unlock)(void *), vo
     if (timed_out) { last_error = ERROR_TIMEOUT; return FALSE; }
     return TRUE;
 }
+#ifdef __PROSPERO__
+/* (the SRW lock's waits: host/posix/windows.h says why it is a word here. A short spin first: the locks are held for
+   microseconds; then the waiter marks the word and sleeps on it, and the release that finds the mark wakes everyone) */
+void hos_srw_lock_slow(SRWLOCK *l, int shared) {
+    /* (2026-11-10: the scene's first frame shown, then every thread asleep: a wait of 5 s and more for one of these locks
+       says so once in the stage trail, with the lock, its word and who asked: a lock taken twice by its own thread, which
+       pthread's read-write lock answered with an error nobody read, waits for good here) */
+    int64_t waiting_since = 0;
+    int told = 0;
+    for (int spin = 0;; spin++) {
+        if (shared ? TryAcquireSRWLockShared(l) : TryAcquireSRWLockExclusive(l)) return;
+        if (spin < 100) {
+            __builtin_ia32_pause();
+            continue;
+        }
+        uint32_t s = __atomic_load_n(&l->state, __ATOMIC_RELAXED);
+        if (!s || (shared && !(s & HOS_SRW_WRITER))) continue;   /* (free for this caller now) */
+        if (!(s & HOS_SRW_WAIT) &&
+            !__atomic_compare_exchange_n(&l->state, &s, s | HOS_SRW_WAIT, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+            continue;
+        if (!waiting_since) waiting_since = now_ns();
+        const struct timespec second = {1, 0};
+        futex(&l->state, FUTEX_WAIT_PRIVATE, s | HOS_SRW_WAIT, &second);
+        if (!told && now_ns() - waiting_since > 5000000000LL) {
+            static volatile int lines;
+            told = 1;
+            if (__atomic_fetch_add(&lines, 1, __ATOMIC_RELAXED) < 16)
+                hos_ps5_trail("srw: thread %d has waited 5 s for lock %p (%s; its word %#x: bit 31 held exclusively, bit 30 waiters, "
+                              "the rest readers); asked from %p (image: hos_srw_lock_slow at %p)",
+                              hos_ps5_tid(), (void *)l, shared ? "shared" : "exclusive", __atomic_load_n(&l->state, __ATOMIC_RELAXED),
+                              __builtin_return_address(0), (void *)&hos_srw_lock_slow);
+        }
+    }
+}
+void hos_srw_wake(SRWLOCK *l) { futex(&l->state, FUTEX_WAKE_PRIVATE, INT_MAX, NULL); }
+static void srw_unlock(void *l) { hos_srw_unlock((SRWLOCK *)l); }
+static void srw_relock(void *l, ULONG flags) {
+    if (flags & CONDITION_VARIABLE_LOCKMODE_SHARED) AcquireSRWLockShared((SRWLOCK *)l);
+    else AcquireSRWLockExclusive((SRWLOCK *)l);
+}
+#else
 static void srw_unlock(void *l) { pthread_rwlock_unlock((pthread_rwlock_t *)l); }
 static void srw_relock(void *l, ULONG flags) {
     if (flags & CONDITION_VARIABLE_LOCKMODE_SHARED) pthread_rwlock_rdlock((pthread_rwlock_t *)l);
     else pthread_rwlock_wrlock((pthread_rwlock_t *)l);
 }
+#endif
 static void cs_unlock(void *l) { pthread_mutex_unlock((pthread_mutex_t *)l); }
 static void cs_relock(void *l, ULONG flags) { (void)flags; pthread_mutex_lock((pthread_mutex_t *)l); }
 BOOL SleepConditionVariableSRW(CONDITION_VARIABLE *cv, SRWLOCK *l, DWORD ms, ULONG flags) {
@@ -159,7 +241,9 @@ void hos_posix_wake_atomic32(volatile uint32_t *word, int all) {
 void Sleep(DWORD ms) {
     if (!ms) { sched_yield(); return; }
     struct timespec ts = rel_ms(ms);
+    HOS_CPU_MARK(1);
     while (nanosleep(&ts, &ts) && errno == EINTR) {}
+    HOS_CPU_MARK(0);
 }
 void GetSystemTimeAsFileTime(FILETIME *ft) {
     struct timespec ts;
@@ -196,6 +280,9 @@ typedef struct {
     LPTHREAD_START_ROUTINE fn;
     void *arg;
     char name[64];
+#ifdef __PROSPERO__
+    struct hos_cpu_slot cpu;   /* (its own CPU time as it last published it: HOOKSHOT_PS5_THREAD_TIMES, host/hos_thread_times.c) */
+#endif
 } HThread;
 static __thread HThread *self_thread;
 static void thread_unref(HThread *t) {
@@ -209,11 +296,116 @@ static void thread_unref(HThread *t) {
    notice's thread is started after a host allocation kept failing, when this one may be refused too) */
 static HThread *thread_new(void) {
     HThread *t = (HThread *)calloc(1, sizeof *t);
-    if (!t) return NULL;
     t->h.type = H_THREAD;
     monitor_init(&t->mu, &t->cv);
     return t;
 }
+#ifdef __PROSPERO__
+/* (ps5) Every thread this file started or adopted, for the scheduling report (host/hos_thread.c, hos_posix_threads): each
+   entry holds a reference, dropped once the thread has ended */
+#define REGISTRY_MAX 512
+static HThread *registry[REGISTRY_MAX];
+static int registry_n;
+static pthread_mutex_t registry_mu = PTHREAD_MUTEX_INITIALIZER;
+static void registry_add(HThread *t) {
+    pthread_mutex_lock(&registry_mu);
+    int i = 0;
+    while (i < registry_n && registry[i] && !registry[i]->done) i++;
+    if (i < REGISTRY_MAX) {
+        if (i < registry_n && registry[i]) thread_unref(registry[i]);   /* (an ended thread's place) */
+        __atomic_add_fetch(&t->refs, 1, __ATOMIC_ACQ_REL);
+        registry[i] = t;
+        if (i == registry_n) registry_n++;
+    }
+    pthread_mutex_unlock(&registry_mu);
+}
+#ifdef __PROSPERO__
+/* (the scheduling report's watchdog, host/hos_thread.c: SIGUSR2 to each live thread whose name starts with `prefix`; its
+   handler writes where the thread is to the stage trail) */
+int hos_posix_ask_where(const char *prefix) {
+    int n = 0;
+    pthread_mutex_lock(&registry_mu);
+    for (int i = 0; i < registry_n; i++) {
+        HThread *t = registry[i];
+        if (t && !t->done && !strncmp(t->name, prefix, strlen(prefix)) && !pthread_kill(t->th, SIGUSR2)) n++;
+    }
+    pthread_mutex_unlock(&registry_mu);
+    return n;
+}
+#endif
+/* (2026-11-16, lot 40) The per-thread CPU report's (host/hos_thread_times.c, HOOKSHOT_PS5_THREAD_TIMES): the live threads with
+   the CPU time each last published in its slot. The slots are read without their threads' help: each writes its own, with a
+   sequence count, and takes no lock for it */
+int hos_posix_thread_times(hos_thread_time_row *out, int max) {
+    int n = 0;
+    pthread_mutex_lock(&registry_mu);
+    for (int i = 0; i < registry_n; i++) {
+        HThread *t = registry[i];
+        if (!t) continue;
+        if (t->done) {
+            thread_unref(t);
+            registry[i] = NULL;
+            continue;
+        }
+        if (n < max) {
+            out[n].tid = t->tid;
+            out[n].pthread = (void *)t->th;
+            memcpy(out[n].name, t->name, sizeof out[n].name);
+            out[n].name[sizeof out[n].name - 1] = 0;
+            hos_cpu_slot_read(&t->cpu, &out[n].cpu);
+            n++;
+        }
+    }
+    pthread_mutex_unlock(&registry_mu);
+    return n;
+}
+/* the calling thread's own CPU time into its slot (HOS_CPU_MARK, only once the report turned the marks on): nothing for a
+   thread this file did not start or adopt (RADV's), or that has ended; errno as it was (a wait's caller reads it after) */
+void hos_ps5_cpu_mark(int blocking) {
+    HThread *t = self_thread;
+    if (!t || t->done) return;
+    const int e = errno;
+    hos_cpu_slot_mark(&t->cpu, blocking);
+    errno = e;
+}
+int hos_posix_threads(hos_posix_thread_info *out, int max) {
+    int n = 0;
+    pthread_mutex_lock(&registry_mu);
+    for (int i = 0; i < registry_n; i++) {
+        HThread *t = registry[i];
+        if (!t) continue;
+        if (t->done) {
+            thread_unref(t);
+            registry[i] = NULL;
+            continue;
+        }
+        if (n < max) {
+            out[n].handle = t;
+            out[n].pthread = (void *)t->th;
+            out[n].tid = t->tid;
+            memcpy(out[n].name, t->name, sizeof out[n].name);
+            out[n].name[sizeof out[n].name - 1] = 0;
+            n++;
+        }
+    }
+    pthread_mutex_unlock(&registry_mu);
+    return n;
+}
+/* (an adopted thread's end, which thread_finish does not see: a key's destructor marks it done, so the registry drops it
+   before the report asks the kernel about a thread that is gone) */
+static pthread_key_t adopted_key;
+static pthread_once_t adopted_once = PTHREAD_ONCE_INIT;
+static void adopted_end(void *p) {
+    HThread *t = (HThread *)p;
+    pthread_mutex_lock(&t->mu);
+    t->done = 1;
+    pthread_cond_broadcast(&t->cv);
+    pthread_mutex_unlock(&t->mu);
+}
+static void adopted_key_make(void) { pthread_key_create(&adopted_key, adopted_end); }
+#endif
+#ifndef __PROSPERO__   /* (ps5: the console's mask is hos_ps5_cpus', GetProcessAffinityMask below; its threads' are
+                          set by HOOKSHOT_PS5_AFFINITY in thread_entry, as before) */
 /* The process's affinity as the process started: Windows keeps a process mask apart from its threads' masks, Linux has
    only the threads'. Read from the asking thread each time, it was that thread's own mask, which shrank once hos_thread_pin
    pinned it off the reserved core: the Presentation Thread's pin, asked for from a game thread kept off that core, then
@@ -238,6 +430,7 @@ static void apply_process_affinity(pthread_t th) {
     for (int i = 0; i < 64; i++) if (process_affinity >> i & 1) CPU_SET(i, &want);
     pthread_setaffinity_np(th, sizeof want, &want);
 }
+#endif
 /* A thread this file did not start gives its record back when it ends: the key's destructor (a std::thread that called
    GetCurrentThread or GetCurrentThreadId, one per helper of a big texture). CreateThread's threads leave the key clear:
    thread_finish gives theirs back, and clears the key first for a registered thread that calls ExitThread. The main thread
@@ -252,18 +445,62 @@ static void thread_done(HThread *t, DWORD code) {
     self_thread = NULL;
     thread_unref(t);
 }
+#ifdef __PROSPERO__
+/* (ps5, lot 66) HOOKSHOT_PS5_HELPERS_SHARED=1: a thread made on the render thread, which starts on its one CPU (ps5_helpers.h
+   says why), goes to the title's other CPUs when it first registers here (CreateThread's thread_entry, or a std::thread's
+   first GetCurrentThread in SetThreadDescription). hos_ps5_replay_cpus is the render thread's mask, written by it once it has
+   pinned itself (gpu/vk/vk_replay.cpp), so the settings are loaded by then; 0 until then, and always with the switch unset.
+   The title's CPUs are the ones hos_thread.c took from the main thread at stage 6 (hos_ps5_title_cpus), not this thread's.
+   Unset: nothing read but that 0, as before */
+volatile uint64_t hos_ps5_replay_cpus;
+uint64_t hos_ps5_title_cpus(void);   /* host/hos_thread.c */
+static void ps5_helper_leave_replay_cpu(pthread_t th, int tid) {
+    const uint64_t replay = __atomic_load_n(&hos_ps5_replay_cpus, __ATOMIC_ACQUIRE);
+    if (!replay) return;
+    static int on = -1;   /* (read once the render thread runs: its settings are loaded) */
+    if (on < 0) {
+        const char *e = getenv("HOOKSHOT_PS5_HELPERS_SHARED");
+        on = e && atoi(e) != 0;
+    }
+    if (!on) return;
+    cpuset_t cur;
+    CPU_ZERO(&cur);
+    if (ps5_pthread_getaffinity_np(th, sizeof cur, &cur)) return;
+    uint64_t inherited = 0;
+    for (int i = 0; i < 64; i++) if (CPU_ISSET(i, &cur)) inherited |= 1ull << i;
+    const uint64_t want = ps5_helper_mask(inherited, replay, hos_ps5_title_cpus());
+    if (!want) return;
+    cpuset_t w;
+    CPU_ZERO(&w);
+    for (int i = 0; i < 64; i++) if (want >> i & 1) CPU_SET(i, &w);
+    const int failed = ps5_pthread_setaffinity_np(th, sizeof w, &w);
+    static volatile int said;
+    if (__atomic_add_fetch(&said, 1, __ATOMIC_RELAXED) <= 8)
+        hos_ps5_trail("ps5: thread %d, made on the render thread's CPUs %#llx, %s %#llx (HOOKSHOT_PS5_HELPERS_SHARED=1)", tid,
+                      (unsigned long long)replay, failed ? "NOT moved to" : "moved to", (unsigned long long)want);
+}
+#endif
 static void self_key_end(void *p) { thread_done((HThread *)p, 0); }
 static void self_key_make(void) { pthread_key_create(&self_key, self_key_end); }
 static HThread *thread_self(void) {
     if (!self_thread) {   /* (a thread this file did not start: the main thread, a library's) */
         HThread *t = thread_new();
         t->th = pthread_self();
-        t->tid = (pid_t)syscall(SYS_gettid);
+        t->tid = posix_tid();
         t->refs = 1;   /* (kept for the thread's life) */
         self_thread = t;
+#ifdef __PROSPERO__
+        snprintf(t->name, sizeof t->name, "thread %d", (int)t->tid);
+        hos_ps5_sched_apply();   /* (HOOKSHOT_PS5_SCHED: ps5_platform.c) */
+        pthread_once(&adopted_once, adopted_key_make);
+        pthread_setspecific(adopted_key, t);
+        registry_add(t);
+        ps5_helper_leave_replay_cpu(t->th, (int)t->tid);   /* (lot 66: a std::thread the render thread made, off its CPU) */
+#else
         pthread_once(&self_key_once, self_key_make);
         pthread_setspecific(self_key, t);
         apply_process_affinity(t->th);
+#endif
     }
     return self_thread;
 }
@@ -282,7 +519,20 @@ static void thread_finish(DWORD code) {
 static void *thread_entry(void *p) {
     HThread *t = (HThread *)p;
     self_thread = t;
-    t->tid = (pid_t)syscall(SYS_gettid);
+    t->tid = posix_tid();
+#ifdef __PROSPERO__
+    hos_ps5_thread_started();   /* (the IEEE MXCSR: a console thread starts FTZ/DAZ) */
+    hos_ps5_sched_apply();      /* (HOOKSHOT_PS5_SCHED: real-time threads of one priority are not time-sliced) */
+    if (hos_ps5_new_thread_cpus) {   /* (HOOKSHOT_PS5_AFFINITY=pinned: host/hos_thread.c) */
+        cpuset_t want;
+        CPU_ZERO(&want);
+        for (int i = 0; i < 64; i++) if (hos_ps5_new_thread_cpus >> i & 1) CPU_SET(i, &want);
+        ps5_pthread_setaffinity_np(pthread_self(), sizeof want, &want);
+    } else {
+        ps5_helper_leave_replay_cpu(pthread_self(), (int)t->tid);   /* (lot 66: a thread the render thread made, off its CPU) */
+    }
+    registry_add(t);
+#else
     /* (longshot: unless its maker has pinned it by its handle already, hos_thread_start's hos_thread_pin right after
        CreateThread: the reset coming second would have put a game thread back on the reserved core) */
     pthread_mutex_lock(&t->mu);
@@ -338,13 +588,22 @@ static SIZE_T stack_want(SIZE_T stack) {
 HANDLE CreateThread(void *attr, SIZE_T stack, LPTHREAD_START_ROUTINE fn, void *arg, DWORD flags, DWORD *id) {
     (void)attr;
     HThread *t = thread_new();
-    if (!t) {
-        last_error = ERROR_NOT_ENOUGH_MEMORY;
-        return NULL;
-    }
     t->fn = fn, t->arg = arg, t->refs = 2;   /* (the handle's and the thread's own) */
     pthread_attr_t a;
     pthread_attr_init(&a);
+#ifdef __PROSPERO__
+    /* (ps5) The stack placed by us, in direct memory: the platform's pthread_create wrap gives its 2 MiB only to threads that
+       ask for less, and libkernel takes a larger one from the title's 448 MiB of flexible memory (64 MiB a guest thread).
+       Reserved at the size asked, backed at its top only (hos_ps5_stack: HOOKSHOT_PS5_STACK_MB, 8 by default; RADV's
+       pipeline compiles need more than 1.5 MiB, PLAN.md's r8). Not freed when the thread ends: phase 4 (a reaper, as the
+       platform's wrap has) */
+    const SIZE_T want = stack ? (stack + 0xFFFF) & ~(SIZE_T)0xFFFF : (8u << 20);
+    {
+        void *base = hos_ps5_stack(want);
+        if (!base) { free(t); last_error = ERROR_NOT_ENOUGH_MEMORY; pthread_attr_destroy(&a); return NULL; }
+        pthread_attr_setstack(&a, base, want);
+    }
+#else
     /* (Windows' default is the executable's: 8 MB here, as longshot-game.exe's /stack; guest threads ask 64 MB) */
     SIZE_T want = stack_want(stack);
     if (!want) {
@@ -353,9 +612,13 @@ HANDLE CreateThread(void *attr, SIZE_T stack, LPTHREAD_START_ROUTINE fn, void *a
         last_error = ERROR_INVALID_PARAMETER;
         return NULL;
     }
+#endif
     pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
     if (flags & CREATE_SUSPENDED) fprintf(stderr, "[win32] CreateThread: CREATE_SUSPENDED is not supported: started at once\n");
     int r;
+#ifdef __PROSPERO__   /* (grapnel next: the stack is ours, placed above: no size to grow) */
+    r = pthread_create(&t->th, &a, thread_entry, t);
+#else
     for (;;) {   /* (glibc's reservation also counts a startup library's TLS block, which the floor above cannot see) */
         r = pthread_attr_setstacksize(&a, want) ? EINVAL : pthread_create(&t->th, &a, thread_entry, t);
         if (r != EINVAL || !stack || want >= (64u << 20)) break;
@@ -363,6 +626,7 @@ HANDLE CreateThread(void *attr, SIZE_T stack, LPTHREAD_START_ROUTINE fn, void *a
         if (!next) break;
         want = next;
     }
+#endif
     pthread_attr_destroy(&a);
     if (r) {
         free(t);
@@ -402,11 +666,18 @@ BOOL SetThreadPriority(HANDLE h, int p) {
     HThread *t = thread_of(h);
     if (!t) { last_error = ERROR_INVALID_HANDLE; return FALSE; }
     t->priority = p;
+#ifdef __PROSPERO__
+    /* (ps5: kept as a note only. A title's threads are real-time, so a priority is strict here, not a weight: a raised
+       thread that spins (vk_framegen.cpp's pacer yields with SwitchToThread, which lets no lower thread run) would starve
+       the rest, a lowered one (the compile workers, OoT's OptimizeChangeBank) would get nothing while the game is busy.
+       All threads keep one priority; HOOKSHOT_PS5_SCHED (ps5_platform.c) gives them time slices instead) */
+#else
     const int nice = p <= THREAD_PRIORITY_IDLE ? 19 : p <= THREAD_PRIORITY_LOWEST ? 10 : p == THREAD_PRIORITY_BELOW_NORMAL ? 5 : 0;
     if (!nice) return TRUE;
     /* (a thread just made has no id until it runs: hos_thread_start lowers it right after CreateThread) */
     while (!t->tid && !t->done) sched_yield();
     if (t->tid) setpriority(PRIO_PROCESS, (id_t)t->tid, nice);
+#endif
     return TRUE;
 }
 int GetThreadPriority(HANDLE h) {
@@ -416,6 +687,14 @@ int GetThreadPriority(HANDLE h) {
 DWORD_PTR SetThreadAffinityMask(HANDLE h, DWORD_PTR mask) {
     HThread *t = thread_of(h);
     if (!t || !mask) { last_error = ERROR_INVALID_PARAMETER; return 0; }
+#ifdef __PROSPERO__   /* (FreeBSD's cpuset_t, through the platform's calls: libkernel's answer ERANGE to its 32-byte set) */
+    cpuset_t old, want;
+    CPU_ZERO(&old);
+    ps5_pthread_getaffinity_np(t->th, sizeof old, &old);
+    CPU_ZERO(&want);
+    for (int i = 0; i < 64; i++) if (mask >> i & 1) CPU_SET(i, &want);
+    if (ps5_pthread_setaffinity_np(t->th, sizeof want, &want)) { last_error = ERROR_INVALID_PARAMETER; return 0; }
+#else
     cpu_set_t old, want;
     CPU_ZERO(&old);
     pthread_getaffinity_np(t->th, sizeof old, &old);
@@ -426,15 +705,23 @@ DWORD_PTR SetThreadAffinityMask(HANDLE h, DWORD_PTR mask) {
     if (!failed) t->pinned = 1;
     pthread_mutex_unlock(&t->mu);
     if (failed) { last_error = ERROR_INVALID_PARAMETER; return 0; }
+#endif
     DWORD_PTR r = 0;
     for (int i = 0; i < 64; i++) if (CPU_ISSET(i, &old)) r |= (DWORD_PTR)1 << i;
     return r ? r : 1;
 }
 BOOL GetProcessAffinityMask(HANDLE p, DWORD_PTR *proc, DWORD_PTR *sys) {
     (void)p;
+#ifdef __PROSPERO__   /* (the 13 CPUs a title's threads get, 0x1fff measured; sysconf says 16) */
+    uint64_t cpus = 0;
+    hos_ps5_cpus(&cpus);
+    *proc = (DWORD_PTR)cpus;
+    long n = 16;
+#else
     if (!process_affinity) init_process_affinity();   /* (the constructor did not run, or the call failed then) */
     long n = sysconf(_SC_NPROCESSORS_CONF);
     *proc = process_affinity;
+#endif
     *sys = n >= 64 ? ~(DWORD_PTR)0 : (((DWORD_PTR)1 << n) - 1);
     return TRUE;
 }
@@ -486,6 +773,9 @@ HRESULT SetThreadDescription(HANDLE h, PCWSTR name) {
     t->name[sizeof t->name - 1] = 0;
     char shortname[16];
     snprintf(shortname, sizeof shortname, "%s", t->name);   /* (the kernel keeps 15 characters) */
+#ifdef __PROSPERO__   /* (pthread_setname_np is only libScePosixForWebKit's: NULL in a title. FreeBSD's own name call) */
+    hos_ps5_set_name((void *)t->th, shortname);
+#else
     pthread_setname_np(t->th, shortname);
 #ifdef TRACY_ENABLE
     if (pthread_equal(t->th, pthread_self())) HT_THREAD_NAME(t->name);   /* (LONGSHOT_TRACY: the whole name) */
@@ -529,10 +819,17 @@ BOOL GetExitCodeThread(HANDLE h, DWORD *code) {
 }
 void ExitThread(DWORD code) {
     thread_finish(code);
+#ifdef __PROSPERO__   /* (the platform's: a thread's thread_local destructors before its keys', which libkernel runs in any order) */
+    ps5_pthread_exit(NULL);
+#else
     pthread_exit(NULL);
+#endif
 }
 __attribute__((weak)) void hos_log_close(void);   /* (host/hos_thread.c; absent from a check that links this file alone) */
 void ExitProcess(UINT code) {
+#ifdef __PROSPERO__   /* (a title never exits: it asks the shell to close it, and exit() is a crash report) */
+    hos_ps5_exit((int)code);
+#else
     /* (at once, as Windows ends the other threads first: exit() would run static destructors under running threads. The
        log's queued lines first, the queue closed so no thread's line is left in it: _exit runs no atexit. On Windows
        ExitProcess writes no queue: the host's ways out flush it before calling it (hos_close_finish, svcExitProcess), and
@@ -540,6 +837,7 @@ void ExitProcess(UINT code) {
     if (hos_log_close) hos_log_close();
     fflush(NULL);
     _exit((int)code);
+#endif
 }
 BOOL TerminateProcess(HANDLE p, UINT code) { (void)p; ExitProcess(code); }
 
@@ -643,7 +941,11 @@ DWORD WaitForMultipleObjects(DWORD n, const HANDLE *hs, BOOL all, DWORD ms) {
 
 /* ---- fibers ---- */
 typedef struct {
+#ifdef __PROSPERO__
+    void *rsp;   /* (ps5: where the fiber's switch left its stack: hos_ps5_fiber_switch, no ucontext_t) */
+#else
     ucontext_t uc;
+#endif
     void *param, *stack;
     size_t stack_size;
     LPFIBER_START_ROUTINE fn;
@@ -664,8 +966,13 @@ BOOL ConvertFiberToThread(void) {
     cur_fiber = NULL;
     return TRUE;
 }
+#ifdef __PROSPERO__
+static void fiber_start(void *p) {
+    Fiber *f = (Fiber *)p;
+#else
 static void fiber_start(unsigned lo, unsigned hi) {
     Fiber *f = (Fiber *)(uintptr_t)((uint64_t)hi << 32 | lo);
+#endif
     f->fn(f->param);
     ExitThread(0);   /* (a fiber function that returns ends its thread, as on Windows) */
 }
@@ -674,17 +981,35 @@ void *CreateFiberEx(SIZE_T commit, SIZE_T reserve, DWORD flags, LPFIBER_START_RO
     size_t size = reserve > commit ? reserve : commit;
     if (size < (1u << 20)) size = 1u << 20;
     size = (size + 0xFFFF) & ~(size_t)0xFFFF;
+#ifdef __PROSPERO__
+    /* (ps5) direct memory, backed whole: a guest fiber asks 64 MiB (host/hos_thread.c), which the title's flexible memory
+       (448 MiB) cannot give. Phase 4: back only the top (commit) and grow on touch, as the window does, when fibers
+       are counted in the game (docs/ps5-port.md, "Threads") */
+    /* (2026-11-10: 5 fibers held 320 MiB of real memory, 64 MiB each, while a playable area ran the console's memory
+       out. As a thread's stack now: the size reserved, the top HOOKSHOT_PS5_STACK_MB backed (hos_ps5_stack), the rest
+       below unbacked, which is the guard too. HOOKSHOT_PS5_FIBER_WHOLE=1: backed whole, as before) */
+    static int whole = -1;
+    if (whole < 0) whole = getenv("HOOKSHOT_PS5_FIBER_WHOLE") && atoi(getenv("HOOKSHOT_PS5_FIBER_WHOLE")) != 0;
+    void *stack = whole ? hos_ps5_reserve(size, 1) : hos_ps5_stack(size);
+    if (!stack) { last_error = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
+    if (whole) mprotect(stack, 16384, PROT_NONE);   /* (a guard page at the bottom: 16 KiB on the console) */
+#else
     void *stack = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_STACK, -1, 0);
     if (stack == MAP_FAILED) { last_error = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
     mprotect(stack, 4096, PROT_NONE);   /* (a guard page at the bottom) */
+#endif
     Fiber *f = (Fiber *)calloc(1, sizeof *f);
     f->param = param, f->fn = fn, f->stack = stack, f->stack_size = size;
+#ifdef __PROSPERO__
+    f->rsp = hos_ps5_fiber_init(stack, size, fiber_start, f);
+#else
     getcontext(&f->uc);
     f->uc.uc_stack.ss_sp = stack;
     f->uc.uc_stack.ss_size = size;
     f->uc.uc_link = NULL;
     const uint64_t p = (uint64_t)(uintptr_t)f;
     makecontext(&f->uc, (void (*)(void))fiber_start, 2, (unsigned)p, (unsigned)(p >> 32));
+#endif
     return f;
 }
 void *CreateFiber(SIZE_T stack, LPFIBER_START_ROUTINE fn, void *param) { return CreateFiberEx(stack, stack, 0, fn, param); }
@@ -692,13 +1017,21 @@ void SwitchToFiber(void *to) {
     Fiber *from = cur_fiber;
     if (!from || from == to) return;
     cur_fiber = (Fiber *)to;
+#ifdef __PROSPERO__
+    hos_ps5_fiber_switch(&from->rsp, ((Fiber *)to)->rsp);
+#else
     swapcontext(&from->uc, &((Fiber *)to)->uc);
+#endif
 }
 void DeleteFiber(void *p) {
     Fiber *f = (Fiber *)p;
     if (!f) return;
     if (f == cur_fiber) ExitThread(0);   /* (deleting the running fiber ends the thread) */
+#ifdef __PROSPERO__
+    if (f->stack) hos_ps5_release(f->stack, f->stack_size);
+#else
     if (f->stack) munmap(f->stack, f->stack_size);
+#endif
     free(f);
 }
 void *GetCurrentFiber(void) { return cur_fiber; }
@@ -716,6 +1049,17 @@ static int read_int(const char *path) {
 }
 BOOL GetLogicalProcessorInformation(SYSTEM_LOGICAL_PROCESSOR_INFORMATION *info, DWORD *len) {
     /* one RelationProcessorCore entry per physical core, its logical processors (SMT siblings) in the mask */
+#ifdef __PROSPERO__
+    /* (no /sys: the title's CPUs (0x1fff) in pairs, 2k and 2k+1 taken as one Zen 2 core's two threads. An assumption until
+       the platform's topology probe says which pairs share a core: phase 4. host/hos_thread.c keeps the last core for the
+       renderer's replay from this) */
+    uint64_t cpus = 0;
+    hos_ps5_cpus(&cpus);
+    ULONG_PTR masks[32];
+    int n = 0;
+    for (int i = 0; i < 64; i += 2)
+        if (cpus >> i & 3) masks[n++] = (ULONG_PTR)(cpus >> i & 3) << i;
+#else
     int core_of[64], pkg_of[64], n = 0;
     long cpus = sysconf(_SC_NPROCESSORS_CONF);
     if (cpus > 64) cpus = 64;
@@ -733,6 +1077,7 @@ BOOL GetLogicalProcessorInformation(SYSTEM_LOGICAL_PROCESSOR_INFORMATION *info, 
         if (k == n) keys[n][0] = pkg_of[i], keys[n][1] = core_of[i], masks[n] = 0, n++;
         masks[k] |= (ULONG_PTR)1 << i;
     }
+#endif
     const DWORD need = (DWORD)(n * sizeof *info);
     if (*len < need) { *len = need; last_error = 122; return FALSE; }
     memset(info, 0, need);
@@ -749,7 +1094,11 @@ void GetSystemInfo(SYSTEM_INFO *si) {
     si->wProcessorArchitecture = 9;   /* (PROCESSOR_ARCHITECTURE_AMD64) */
     si->dwPageSize = (DWORD)sysconf(_SC_PAGESIZE);
     si->dwAllocationGranularity = 0x10000;
+#ifdef __PROSPERO__
+    si->dwNumberOfProcessors = (DWORD)hos_ps5_cpus(NULL);   /* (13, where sysconf says 16) */
+#else
     si->dwNumberOfProcessors = (DWORD)sysconf(_SC_NPROCESSORS_ONLN);
+#endif
     DWORD_PTR proc, sys;
     GetProcessAffinityMask(NULL, &proc, &sys);
     si->dwActiveProcessorMask = proc;
@@ -771,6 +1120,104 @@ static int prot_of(DWORD p) {
 /* the reservations VirtualAlloc made, for MEM_RELEASE (which gives no size) */
 static struct { uintptr_t base; size_t size; } regions[256];
 static pthread_mutex_t regions_mu = PTHREAD_MUTEX_INITIALIZER;
+#ifdef __PROSPERO__
+/* (ps5) Memory on the console (ps5_platform.c): the guest window is reserved whole and backed in 64 KiB units of direct
+   memory as it is committed (Linux maps it all at once with MAP_NORESERVE, which the console has not), so here
+   MEM_COMMIT backs, MEM_DECOMMIT gives back, and VirtualQuery says which, as on Windows. Other reservations are direct
+   memory too, placed: an anonymous mmap would take the title's small flexible memory and could land in the GPU window. */
+int hos_posix_guest_discard(void *p, size_t n) __attribute__((weak));
+int32_t sceKernelQueryMemoryProtection(void *address, void **start, void **end, uint32_t *protection);
+static int discard_pages(void *p, size_t n) {
+    if (hos_posix_guest_discard && hos_ps5_in_guest(p, n)) return hos_posix_guest_discard(p, n);
+    memset(p, 0, n);   /* (not the window's: kept, zeroed) */
+    return 0;
+}
+void *VirtualAlloc(void *addr, SIZE_T size, DWORD type, DWORD protect) {
+    (void)protect;   /* (read-write: nothing here asks the window or a reservation for another protection) */
+    if (type & MEM_RESET) {   /* (the contents are not wanted any more: they read as zero after this) */
+        if (hos_ps5_in_guest(addr, size)) {
+            hos_ps5_guest_decommit(addr, size);
+            return hos_ps5_guest_commit(addr, size) ? NULL : addr;
+        }
+        memset(addr, 0, size);
+        return addr;
+    }
+    if (addr && (type & MEM_COMMIT) && !(type & MEM_RESERVE)) {
+        const int r = hos_ps5_in_guest(addr, size) ? hos_ps5_guest_commit(addr, size) : hos_ps5_commit(addr, size);
+        if (r) { last_error = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
+        return addr;
+    }
+    void *p = hos_ps5_reserve(size, (type & MEM_COMMIT) != 0);
+    if (!p || (addr && p != addr)) {   /* (a fixed address outside the window: nothing asks for one) */
+        if (p) hos_ps5_release(p, size);
+        last_error = ERROR_INVALID_PARAMETER;
+        return NULL;
+    }
+    pthread_mutex_lock(&regions_mu);
+    for (int i = 0; i < 256; i++)
+        if (!regions[i].base) { regions[i].base = (uintptr_t)p, regions[i].size = size; break; }
+    pthread_mutex_unlock(&regions_mu);
+    return p;
+}
+BOOL VirtualFree(void *addr, SIZE_T size, DWORD type) {
+    if (type & MEM_DECOMMIT) {
+        if (hos_ps5_in_guest(addr, size)) return hos_ps5_guest_decommit(addr, size) == 0 ? TRUE : FALSE;
+        memset(addr, 0, size);
+        return TRUE;
+    }
+    if (type & MEM_RELEASE) {
+        pthread_mutex_lock(&regions_mu);
+        for (int i = 0; i < 256; i++)
+            if (regions[i].base == (uintptr_t)addr) {
+                hos_ps5_release(addr, regions[i].size);
+                regions[i].base = 0;
+                pthread_mutex_unlock(&regions_mu);
+                return TRUE;
+            }
+        pthread_mutex_unlock(&regions_mu);
+        last_error = ERROR_INVALID_PARAMETER;
+        return FALSE;
+    }
+    return FALSE;
+}
+BOOL VirtualProtect(void *addr, SIZE_T size, DWORD protect, DWORD *old) {
+    /* (16 KiB pages on the console: the debugging page watches of nvn_native.c round to them) */
+    const uintptr_t lo = (uintptr_t)addr & ~(uintptr_t)16383, hi = ((uintptr_t)addr + size + 16383) & ~(uintptr_t)16383;
+    if (old) *old = PAGE_READWRITE;
+    return mprotect((void *)lo, hi - lo, prot_of(protect)) == 0 ? TRUE : fail_errno();
+}
+SIZE_T VirtualQuery(const void *addr, MEMORY_BASIC_INFORMATION *mbi, SIZE_T size) {
+    if (size < sizeof *mbi) return 0;
+    memset(mbi, 0, sizeof *mbi);
+    const uintptr_t a = (uintptr_t)addr, page = a & ~(uintptr_t)16383;
+    mbi->BaseAddress = (void *)page;
+    if (hos_ps5_in_guest(addr, 1)) {
+        size_t run = 0;
+        const int on = hos_ps5_guest_committed((const void *)page, &run);
+        mbi->AllocationBase = (void *)GUEST_LO;
+        mbi->RegionSize = run;
+        mbi->State = on ? MEM_COMMIT : MEM_RESERVE;
+        mbi->Protect = mbi->AllocationProtect = on ? PAGE_READWRITE : PAGE_NOACCESS;
+        mbi->Type = 0x20000;
+        return sizeof *mbi;
+    }
+    /* (anything else: the kernel's own answer, no /proc on the console) */
+    void *start = NULL, *end = NULL;
+    uint32_t prot = 0;
+    if (sceKernelQueryMemoryProtection((void *)page, &start, &end, &prot) != 0 || (uintptr_t)end <= page) {
+        mbi->State = MEM_FREE, mbi->Protect = PAGE_NOACCESS, mbi->RegionSize = 16384;
+        return sizeof *mbi;
+    }
+    const int r = prot & 1, w = prot & 2, x = prot & 4;
+    mbi->AllocationBase = start;
+    mbi->RegionSize = (uintptr_t)end - page;
+    mbi->State = r || w || x ? MEM_COMMIT : MEM_RESERVE;
+    mbi->Protect = mbi->AllocationProtect = !r ? PAGE_NOACCESS : x ? (w ? PAGE_EXECUTE_READWRITE : PAGE_EXECUTE_READ)
+                                                                   : (w ? PAGE_READWRITE : PAGE_READONLY);
+    mbi->Type = 0x20000;
+    return sizeof *mbi;
+}
+#else
 /* guest pages given back so that they read as zero: MADV_REMOVE when the window is the memfd's (hos_main.c), as
    MADV_DONTNEED leaves a shared mapping's pages as they were; MADV_DONTNEED elsewhere */
 static int discard_pages(void *p, size_t n) {
@@ -871,8 +1318,47 @@ SIZE_T VirtualQuery(const void *addr, MEMORY_BASIC_INFORMATION *mbi, SIZE_T size
     if (f) fclose(f);
     return sizeof *mbi;
 }
+#endif /* !__PROSPERO__ */
 
 /* ---- modules ---- */
+#ifdef __PROSPERO__
+/* (ps5) No dlopen on the console: a title cannot load a module it brought. What Linux loads at run time is linked into
+   eboot.bin, and LoadLibraryA and GetProcAddress name those entry points (ps5_platform.c: hookshot_vk's mkwvk_init,
+   Vulkan's vkGetInstanceProcAddr, which is RADV's vk_icdGetInstanceProcAddr). SDL, xinput and Windows' own DLLs are not
+   there, as on a PC without them. */
+static void exe_path(char *out, size_t cap) { snprintf(out, cap, "%s", hos_ps5_exe_path()); }
+HMODULE LoadLibraryA(LPCSTR name) {
+    HMODULE m = name ? (HMODULE)hos_ps5_module(name) : NULL;
+    if (!m) last_error = ERROR_FILE_NOT_FOUND;
+    return m;
+}
+/* (upstream's hos_load_error, dlerror()'s text off the console: none here, a module is linked in or not there) */
+const char *hos_load_error(void) { return ""; }
+BOOL FreeLibrary(HMODULE m) { return m != NULL; }
+FARPROC GetProcAddress(HMODULE m, LPCSTR name) { return m ? (FARPROC)hos_ps5_symbol(m, name) : NULL; }
+HMODULE GetModuleHandleA(LPCSTR name) { return name ? NULL : (HMODULE)hos_ps5_self(); }
+BOOL GetModuleHandleExA(DWORD flags, LPCSTR name, HMODULE *out) {
+    *out = NULL;
+    if (!(flags & GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS)) {
+        *out = GetModuleHandleA(name);
+        return *out != NULL;
+    }
+    Dl_info di;   /* (the platform's dladdr, bound by the link recipe: the eboot's base, for the crash report's offsets) */
+    if (!dladdr(name, &di) || !di.dli_fbase) return FALSE;
+    *out = di.dli_fbase;
+    return TRUE;
+}
+DWORD GetModuleFileNameA(HMODULE m, LPSTR out, DWORD cap) {
+    (void)m;   /* (one module: the eboot) */
+    if (!cap) return 0;
+    char path[PATH_MAX];
+    exe_path(path, sizeof path);
+    const size_t n = strlen(path), k = n < cap - 1 ? n : cap - 1;
+    memcpy(out, path, k);
+    out[k] = 0;
+    return (DWORD)k;
+}
+#else
 static void exe_path(char *out, size_t cap) {
     const ssize_t n = readlink("/proc/self/exe", out, cap - 1);
     out[n > 0 ? n : 0] = 0;
@@ -955,6 +1441,7 @@ DWORD GetModuleFileNameA(HMODULE m, LPSTR out, DWORD cap) {
     out[k] = 0;
     return (DWORD)k;
 }
+#endif /* !__PROSPERO__ */
 static void slashes(char *dst, size_t cap, const char *src) {
     snprintf(dst, cap, "%s", src);
     for (char *p = dst; *p; p++) if (*p == '\\') *p = '/';
@@ -962,11 +1449,19 @@ static void slashes(char *dst, size_t cap, const char *src) {
 BOOL SetCurrentDirectoryA(LPCSTR dir) {
     char p[PATH_MAX];
     slashes(p, sizeof p, dir);
+#ifdef __PROSPERO__   /* (no working directory worth trusting on the console: remembered, every path the runtime makes is absolute) */
+    return hos_ps5_chdir(p) == 0 ? TRUE : fail_errno();
+#else
     return chdir(p) == 0 ? TRUE : fail_errno();
+#endif
 }
 DWORD GetCurrentDirectoryA(DWORD cap, LPSTR out) {
     char p[PATH_MAX];
+#ifdef __PROSPERO__   /* (libc's getcwd faults for a title: its __getcwd is only libkernel_sys's) */
+    snprintf(p, sizeof p, "%s", hos_ps5_cwd());
+#else
     if (!getcwd(p, sizeof p)) return 0;
+#endif
     const DWORD n = (DWORD)strlen(p);
     if (n + 1 > cap) return n + 1;
     memcpy(out, p, n + 1);
@@ -1012,6 +1507,9 @@ HANDLE CreateFileA(LPCSTR name, DWORD access, DWORD share, void *attr, DWORD dis
 BOOL ReadFile(HANDLE h, void *buf, DWORD n, DWORD *got, OVERLAPPED *ov) {
     if (got) *got = 0;
     if (!is(h, H_FILE)) { last_error = ERROR_INVALID_HANDLE; return FALSE; }
+#ifdef __PROSPERO__   /* (the kernel writes into guest memory with no fault to commit it on: EFAULT on an unbacked unit) */
+    if (hos_ps5_in_guest(buf, n)) hos_ps5_guest_commit(buf, n);
+#endif
     const int fd = ((HFile *)h)->fd;
     off_t at = ov ? (off_t)((uint64_t)ov->OffsetHigh << 32 | ov->Offset) : 0;
     DWORD done = 0;
@@ -1029,6 +1527,9 @@ BOOL ReadFile(HANDLE h, void *buf, DWORD n, DWORD *got, OVERLAPPED *ov) {
 BOOL WriteFile(HANDLE h, const void *buf, DWORD n, DWORD *put, OVERLAPPED *ov) {
     if (put) *put = 0;
     if (!is(h, H_FILE)) { last_error = ERROR_INVALID_HANDLE; return FALSE; }
+#ifdef __PROSPERO__   /* (likewise for the kernel's reads of it: a guest buffer never touched reads as zero once backed) */
+    if (hos_ps5_in_guest(buf, n)) hos_ps5_guest_commit((void *)buf, n);
+#endif
     const int fd = ((HFile *)h)->fd;
     off_t at = ov ? (off_t)((uint64_t)ov->OffsetHigh << 32 | ov->Offset) : 0;
     DWORD done = 0;
@@ -1200,7 +1701,11 @@ typedef struct { HObj h; DIR *d; char dir[PATH_MAX], pat[256]; } HFind;
 static BOOL find_next(HFind *f, WIN32_FIND_DATAA *fd) {
     struct dirent *e;
     while ((e = readdir(f->d)) != NULL) {
+#ifdef __PROSPERO__   /* (fnmatch is only libScePosixForWebKit's, NULL in a title) */
+        if (hos_ps5_fnmatch_casefold(f->pat, e->d_name) && strcmp(f->pat, "*.*")) continue;
+#else
         if (fnmatch(f->pat, e->d_name, FNM_CASEFOLD) && strcmp(f->pat, "*.*")) continue;
+#endif
         memset(fd, 0, sizeof *fd);
         snprintf(fd->cFileName, sizeof fd->cFileName, "%s", e->d_name);
         char full[PATH_MAX + 260];
@@ -1293,6 +1798,28 @@ static LPTOP_LEVEL_EXCEPTION_FILTER unhandled;
 static struct sigaction previous[32];
 static pthread_mutex_t handlers_mu = PTHREAD_MUTEX_INITIALIZER;
 
+#ifdef __PROSPERO__
+/* (ps5) FreeBSD's mcontext_t, at the console's place (ps5platform/context.h refuses an SDK whose ucontext_t lacks the 48
+   bytes); mc_err's bit 1 is a write, as Linux's REG_ERR */
+static void context_from(CONTEXT *c, const ucontext_t *uc) {
+    const mcontext_t *m = &uc->uc_mcontext;
+    c->Rax = (DWORD64)m->mc_rax, c->Rcx = (DWORD64)m->mc_rcx, c->Rdx = (DWORD64)m->mc_rdx, c->Rbx = (DWORD64)m->mc_rbx;
+    c->Rsp = (DWORD64)m->mc_rsp, c->Rbp = (DWORD64)m->mc_rbp, c->Rsi = (DWORD64)m->mc_rsi, c->Rdi = (DWORD64)m->mc_rdi;
+    c->R8 = (DWORD64)m->mc_r8, c->R9 = (DWORD64)m->mc_r9, c->R10 = (DWORD64)m->mc_r10, c->R11 = (DWORD64)m->mc_r11;
+    c->R12 = (DWORD64)m->mc_r12, c->R13 = (DWORD64)m->mc_r13, c->R14 = (DWORD64)m->mc_r14, c->R15 = (DWORD64)m->mc_r15;
+    c->Rip = (DWORD64)m->mc_rip, c->EFlags = (DWORD)m->mc_rflags, c->ContextFlags = CONTEXT_FULL;
+}
+static void context_to(ucontext_t *uc, const CONTEXT *c) {
+    mcontext_t *m = &uc->uc_mcontext;
+    m->mc_rax = (__register_t)c->Rax, m->mc_rcx = (__register_t)c->Rcx, m->mc_rdx = (__register_t)c->Rdx, m->mc_rbx = (__register_t)c->Rbx;
+    m->mc_rsp = (__register_t)c->Rsp, m->mc_rbp = (__register_t)c->Rbp, m->mc_rsi = (__register_t)c->Rsi, m->mc_rdi = (__register_t)c->Rdi;
+    m->mc_r8 = (__register_t)c->R8, m->mc_r9 = (__register_t)c->R9, m->mc_r10 = (__register_t)c->R10, m->mc_r11 = (__register_t)c->R11;
+    m->mc_r12 = (__register_t)c->R12, m->mc_r13 = (__register_t)c->R13, m->mc_r14 = (__register_t)c->R14, m->mc_r15 = (__register_t)c->R15;
+    m->mc_rip = (__register_t)c->Rip;
+}
+#define FAULT_WRITE(uc) (((uc)->uc_mcontext.mc_err & 2) ? 1 : 0)
+#else
+#define FAULT_WRITE(uc) (((uc)->uc_mcontext.gregs[REG_ERR] & 2) ? 1 : 0)
 static void context_from(CONTEXT *c, const ucontext_t *uc) {
     const greg_t *g = uc->uc_mcontext.gregs;
     c->Rax = (DWORD64)g[REG_RAX], c->Rcx = (DWORD64)g[REG_RCX], c->Rdx = (DWORD64)g[REG_RDX], c->Rbx = (DWORD64)g[REG_RBX];
@@ -1309,6 +1836,67 @@ static void context_to(ucontext_t *uc, const CONTEXT *c) {
     g[REG_R12] = (greg_t)c->R12, g[REG_R13] = (greg_t)c->R13, g[REG_R14] = (greg_t)c->R14, g[REG_R15] = (greg_t)c->R15;
     g[REG_RIP] = (greg_t)c->Rip;
 }
+#endif
+#ifdef __PROSPERO__
+/* (ps5, 2026-11-10, the seventh run: the game ended 35 ms after its first mesh draws with no line anywhere. The crash
+   report is hos_log's, which is queued; an abort, a broken pipe or a signal from the system had no handler at all. So a
+   signal nobody answers, and the ones that end a process quietly, leave a line in the stage trail first (written and
+   synced at once: host/posix/ps5_early.c): the signal, where, the fault's address, and the stack's words that point into
+   the eboot (its return addresses, to read against link-game/llvm-pie.map; "image" is this function's address there). */
+static void ps5_trail_signal(const char *what, int sig, const siginfo_t *si, const ucontext_t *uc) {
+    static volatile int told;
+    if (__atomic_fetch_add(&told, 1, __ATOMIC_SEQ_CST) >= 24) return;
+    const uintptr_t rip = uc ? (uintptr_t)uc->uc_mcontext.mc_rip : 0, rsp = uc ? (uintptr_t)uc->uc_mcontext.mc_rsp : 0;
+    const uintptr_t here = (uintptr_t)&ps5_trail_signal;
+    char stack[700];
+    int n = 0;
+    stack[0] = 0;
+    /* (the eboot is loaded low, its code first: from 4 MiB to 64 MiB past this function. The eighth run's range went below
+       zero and found nothing) */
+    const uintptr_t lo = 4u << 20, hi = here + (64u << 20);
+    if (rsp && !(rsp & 7))
+        for (int i = 0; i < 4096 && n < 640; i++) {
+            /* (the thread's own stack above rsp, up to the end of its 64 KiB unit: a stack's top is at a unit's end, and the
+               run that read 8 KiB past rsp without asking went off a 2 MiB stack's end and ended the game itself) */
+            if ((((uintptr_t)rsp + (uintptr_t)i * 8) >> 16) != ((uintptr_t)rsp >> 16)) break;
+            const uintptr_t v = ((const uintptr_t *)rsp)[i];
+            if (v > lo && v < hi) n += snprintf(stack + n, sizeof stack - (size_t)n, " %#lx", (unsigned long)v);
+        }
+    const int tid = hos_ps5_tid();
+    char name[64] = "?";
+    for (int i = 0; i < registry_n; i++) {   /* (no lock: a handler; the names are read, never followed) */
+        HThread *t = registry[i];
+        if (t && t->tid == tid) { memcpy(name, t->name, sizeof name), name[sizeof name - 1] = 0; break; }
+    }
+    char err[1600];
+    if (sig != SIGUSR2) {
+        fflush(stderr);
+        usleep(50000);   /* (what the aborting code just wrote is still in the pipe: its reader's turn) */
+    }
+    hos_ps5_stderr_tail(err, sizeof err);
+    hos_ps5_trail("crash: %s: signal %d (code %d) on thread %d (%s): rip %#lx, address %p, rsp %#lx; image: ps5_trail_signal at %#lx; the "
+                  "stack's words into the eboot:%s",
+                  what, sig, si ? si->si_code : 0, tid, name, (unsigned long)rip, si ? si->si_addr : NULL, (unsigned long)rsp,
+                  (unsigned long)here, stack);
+    static volatile int tails;
+    if (sig != SIGUSR2 || !__atomic_fetch_add(&tails, 1, __ATOMIC_RELAXED))
+        hos_ps5_trail("crash: standard error's last lines that are not the log's: %s", err[0] ? err : "(none)");
+}
+static void ps5_trail_exit(void) { hos_ps5_trail("exit: the process's exit handlers run (exit was called, or main returned)"); }
+static void on_quiet_signal(int sig, siginfo_t *si, void *uctx) {
+    ps5_trail_signal(sig == SIGPIPE ? "a write to a closed pipe or socket (ignored from here on)" :
+                     sig == SIGUSR2 ? "no frame for 20 s: where this thread is (it goes on)" : "the process is ending", sig, si,
+                     (const ucontext_t *)uctx);
+    if (sig == SIGUSR2) return;   /* (the watchdog's question: where the thread is; it goes on) */
+    if (sig == SIGPIPE) {   /* (the write returns EPIPE instead of ending the game) */
+        signal(SIGPIPE, SIG_IGN);
+        return;
+    }
+    { void hos_log_flush(void); hos_log_flush(); }
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+#endif
 static void on_signal(int sig, siginfo_t *si, void *uctx) {
     ucontext_t *uc = (ucontext_t *)uctx;
     EXCEPTION_RECORD rec;
@@ -1321,7 +1909,7 @@ static void on_signal(int sig, siginfo_t *si, void *uctx) {
     rec.ExceptionAddress = (void *)(uintptr_t)ctx.Rip;
     if (sig == SIGSEGV || sig == SIGBUS) {
         rec.NumberParameters = 2;
-        rec.ExceptionInformation[0] = (uc->uc_mcontext.gregs[REG_ERR] & 2) ? 1 : 0;   /* (1: a write) */
+        rec.ExceptionInformation[0] = FAULT_WRITE(uc);   /* (1: a write) */
         rec.ExceptionInformation[1] = (ULONG_PTR)si->si_addr;
     }
     EXCEPTION_POINTERS ep = {&rec, &ctx};
@@ -1330,6 +1918,9 @@ static void on_signal(int sig, siginfo_t *si, void *uctx) {
             context_to(uc, &ctx);
             return;
         }
+#ifdef __PROSPERO__
+    ps5_trail_signal("a fault no handler answered", sig, si, uc);
+#endif
     /* Keep POSIX metadata in the unused tail, without changing NumberParameters
        (the legacy CRASH log's read/write interpretation stays unchanged). */
     rec.ExceptionInformation[13] = (ULONG_PTR)sig;
@@ -1366,6 +1957,18 @@ static void install_signals(void) {
         sigemptyset(&sa.sa_mask);
         sigaction(sigs[i], &sa, &previous[sigs[i]]);
     }
+#ifdef __PROSPERO__
+    atexit(ps5_trail_exit);
+    const int quiet[] = {SIGABRT, SIGSYS, SIGPIPE, SIGTERM, SIGHUP, SIGINT, SIGQUIT, SIGXCPU, SIGUSR1, SIGUSR2};
+    for (size_t i = 0; i < sizeof quiet / sizeof quiet[0]; i++) {
+        struct sigaction sa, old;
+        memset(&sa, 0, sizeof sa);
+        sa.sa_sigaction = on_quiet_signal;
+        sa.sa_flags = SA_SIGINFO | SA_RESTART;
+        sigemptyset(&sa.sa_mask);
+        if (sigaction(quiet[i], NULL, &old) == 0 && old.sa_handler == SIG_DFL) sigaction(quiet[i], &sa, NULL);   /* (only where nobody listens) */
+    }
+#endif
 }
 void *AddVectoredExceptionHandler(ULONG first, PVECTORED_EXCEPTION_HANDLER h) {
     pthread_mutex_lock(&handlers_mu);
@@ -1403,6 +2006,13 @@ LPTOP_LEVEL_EXCEPTION_FILTER SetUnhandledExceptionFilter(LPTOP_LEVEL_EXCEPTION_F
 }
 
 /* ---- the window's state, kept by display_sdl.c in the executable (found by name from the Vulkan back end) ---- */
+#ifdef __PROSPERO__   /* (ps5: one eboot, no dlsym: the names are linked, weakly, so a build without the window still links) */
+extern volatile uint8_t hos_posix_keys[256] __attribute__((weak));
+extern volatile int hos_posix_window[4] __attribute__((weak));
+void hos_posix_post_message(uint32_t msg, uintptr_t wp, intptr_t lp) __attribute__((weak));
+#define dlsym(h, name) (!strcmp(name, "hos_posix_keys") ? (void *)hos_posix_keys : !strcmp(name, "hos_posix_window") ? \
+                        (void *)hos_posix_window : !strcmp(name, "hos_posix_post_message") ? (void *)hos_posix_post_message : NULL)
+#endif
 static volatile uint8_t no_keys[256];
 static volatile uint8_t *keys_table(void) {
     static volatile uint8_t *keys;
@@ -1470,6 +2080,9 @@ int game_builder_message_box(const char *title, const char *text) __attribute__(
 int MessageBoxA(HWND w, LPCSTR text, LPCSTR caption, UINT type) {
     (void)w, (void)type;
     fprintf(stderr, "%s: %s\n", caption ? caption : "Longshot", text ? text : "");
+#ifdef __PROSPERO__   /* (ps5: klog only, through stderr. Phase 4: the console's own dialog or a notification) */
+    return 1;
+#endif
     /* (the builder's, when one serves the game: the sandboxed game runs no program, and SDL's box on Wayland is zenity's) */
     if (game_builder_message_box && game_builder_message_box(caption ? caption : "Longshot", text ? text : "") >= 0)
         return 1;

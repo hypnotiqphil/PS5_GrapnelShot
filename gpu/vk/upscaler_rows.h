@@ -241,8 +241,6 @@ inline unsigned model_preset(int model, uint64_t vram = 0, bool quality = false)
     case MODEL_M: return 13;
     case MODEL_L: return 12;
     case MODEL_DEFAULT: return 0;
-    case MODEL_E: return 5;
-    case MODEL_F: return 6;
     default: return 11;   // (K, also for a value past the row)
     }
 }

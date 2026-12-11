@@ -32,6 +32,9 @@
 #include <thread>
 #include <setjmp.h>
 #include <signal.h>
+#if defined(__PROSPERO__)
+#include <sys/stat.h>   // (PS5: skip_live's stat)
+#endif
 #if defined(__GLIBC__)
 #include <malloc.h>   // (malloc_trim: compute_gate.h trims)
 #endif
@@ -100,6 +103,7 @@
 #include "bounded_wait.h"   // (the load-at-create start's wait for its builds, bounded by their progress)
 #include "start_steps.h"    // (a first start's warm and load at create on the bar as one count)
 #include "quick_pipe.h"
+#include "cheap_clock.h"   // (ps5, lot 59: RX_VK_CHEAP_CLOCK, skip_live's look at the clock)
 
 #include "vk_builtin_spv.h"   // (RX_VK_SHADER_DIR)
 #include "shaders/clear_f_frag_spv.h"
@@ -171,6 +175,11 @@ T& tls_make(T*& slot) {
     tls_owned().push_back({slot, reinterpret_cast<void**>(&slot), [](void* p) { delete static_cast<T*>(p); }});
     return *slot;
 }
+// (longshot fbd42024) The draw's hot functions (begin_pass, end_pass, draw, draw_hazards, dynamic_state; bind_descriptors for
+// dw()) take a reference to the object once at their top and use it: each name() is a call and a thread-local read, and on
+// the console every thread_local is emulated (-femulated-tls: __emutls_get_address, a call into the runtime and
+// pthread_getspecific), so the compiler cannot keep one read for the next. The reference holds for the thread's life: the
+// object is made once and only reset in place (draw_begin_recording's pass() = Pass{}, build_descriptors' reset()).
 #define TLS_OBJECT(name, ...)                                                         \
     thread_local __VA_ARGS__* name##_tls = nullptr;                                   \
     inline __VA_ARGS__& name() {                                                      \
@@ -191,7 +200,7 @@ const char* const kFineT[] = {"banks", "c1", "user uniform buffers", "storage bu
 enum FineC { FC_DRAWS, FC_BUILDS, FC_DESCS, FC_WRITES, FC_BANK_CALLS, FC_BANK_GEN, FC_BANK_FILLS, FC_BANK_FILL_BYTES, FC_BANK_SAME,
              FC_BANK_NEW, FC_BANK_NEW_BYTES, FC_C1_CALLS, FC_UBO_CALLS, FC_UBO_OVERLAY, FC_UBO_STREAM, FC_PUSH_FULL, FC_PUSH_DELTA,
              FC_PUSH_NONE, FC_PUSH_WRITES, FC_PUSH_DESCS, FC_BIND_PIPE, FC_DYN_FAST, FC_DYN_FULL, FC_DYN_CALLS, FC_VBIND, FC_IBIND,
-             FC_PUSHC, FC_PIPE_FAST, FC_PIPE_MAP, FC_POOL_SETS, FC_POOL_DESCS, FC_SSBO_DESCS, FC_COUNT };
+             FC_PUSHC, FC_PIPE_FAST, FC_PIPE_MAP, FC_POOL_SETS, FC_POOL_DESCS, FC_SSBO_DESCS, FC_IBIND_MADE, FC_COUNT };
 const char* const kFineC[] = {"draws", "descriptor builds", "descriptors", "descriptor writes", "bank calls",
                                       "bank kept by its stage's generation", "bank fills", "bank bytes filled", "bank refills equal",
                                       "bank copies into the stream", "bank bytes copied", "c1 calls", "user uniform buffer calls",
@@ -200,9 +209,16 @@ const char* const kFineC[] = {"draws", "descriptor builds", "descriptors", "desc
                                       "writes pushed", "descriptors pushed", "pipeline binds", "dynamic state from the draw before",
                                       "dynamic state worked out", "dynamic state commands", "vertex stream binds", "index buffer binds",
                                       "push constants", "pipeline keys from the fast pair", "pipeline keys from the thread's map",
-                                      "sets allocated (over the push limit)", "descriptors in them", "storage buffer descriptors built"};
+                                      "sets allocated (over the push limit)", "descriptors in them", "storage buffer descriptors built",
+                                      "index buffer binds made"};
 static_assert(std::size(kFineT) == FT_COUNT && std::size(kFineC) == FC_COUNT, "every section and count is named");
-const bool g_fine = env_on("RX_VK_PROF_FINE");
+// (ps5-overlap: read at the first use, not while the library loads: on PS5 longshot_env.txt is applied after that, and the
+// switch read then was always off)
+inline bool fine_on() {
+    static const bool v = env_on("RX_VK_PROF_FINE");
+    return v;
+}
+#define g_fine fine_on()
 int64_t fine_ns[FT_COUNT], fine_n[FC_COUNT];
 struct FineScope {
     int ph;
@@ -718,17 +734,31 @@ bool skip_live(uint64_t key) {
     static std::vector<uint64_t> keys;
     static std::atomic<int64_t> next_check{0};
     static int64_t last_size = -1, last_time = -1;
-    const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    // (ps5, lot 59) RX_VK_CHEAP_CLOCK=1: the 300 ms on the TSC (prof_now). This runs at every draw, ~2,400 a frame in the crowded
+    // market, and a steady_clock read is a system call on the console (0.886 us: cheap_clock.h): ~2 ms of the render thread a frame
+    const int64_t now = cheap_clock::timers_on()
+                            ? prof_now() / 1000000
+                            : std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
     std::lock_guard lk(mu);
     if (now >= next_check.load(std::memory_order_relaxed)) {
         next_check.store(now + 300, std::memory_order_relaxed);
         // (size and write time, portably: the Linux build has no GetFileAttributesExA)
         std::error_code ec;
+#if defined(__PROSPERO__)
+        // (PS5) stat: libc++'s std::filesystem brings its operations.cpp in whole, and that imports pathconf, which no module
+        // a title loads exports (an import null at run time: the title link's check refuses it)
+        struct stat st;
+        if (stat(path, &st)) ec = std::make_error_code(std::errc::no_such_file_or_directory);
+        const uint64_t fsize = ec ? 0 : (uint64_t)st.st_size;
+        const int64_t ftime_count = ec ? 0 : (int64_t)st.st_mtim.tv_sec * 1000000000 + st.st_mtim.tv_nsec;
+#else
         const auto fsize = std::filesystem::file_size(path, ec);
         const auto ftime = ec ? std::filesystem::file_time_type{} : std::filesystem::last_write_time(path, ec);
+        const int64_t ftime_count = (int64_t)ftime.time_since_epoch().count();
+#endif
         if (!ec) {
             const int64_t size = (int64_t)fsize;
-            const int64_t time = (int64_t)ftime.time_since_epoch().count();
+            const int64_t time = ftime_count;
             if (size != last_size || time != last_time) {
                 last_size = size, last_time = time;
                 keys.clear();
@@ -766,6 +796,7 @@ thread_local VkCommandBuffer rec_cmd = VK_NULL_HANDLE;
 thread_local uint64_t rec_value = 0;
 
 // ---- per recording: a descriptor pool and an upload stream (reset when the recording is reused) ----
+constexpr int kPoolKinds = 6;   // (uniform, storage, texture, image, uniform texel, storage texel: make_pool's order)
 struct RecordingRes {
     VkDescriptorPool pool = VK_NULL_HANDLE;
     std::vector<VkDescriptorPool> extra;   // (pools added when the first ran out)
@@ -829,11 +860,89 @@ VkDescriptorPool make_pool(uint32_t shift = 0) {
         {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 32768 / div}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 4096 / div},
         {VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 2048 / div}, {VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, 2048 / div}};
     VkDescriptorPoolCreateInfo ci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    ci.maxSets = 8192 / div;
+    ci.maxSets = caps.sets;
     ci.poolSizeCount = (uint32_t)std::size(sizes);
     ci.pPoolSizes = sizes;
     VkDescriptorPool p = VK_NULL_HANDLE;
-    return vkCreateDescriptorPool(dev.device, &ci, nullptr, &p) == VK_SUCCESS ? p : VK_NULL_HANDLE;
+    const VkResult made = vkCreateDescriptorPool(dev.device, &ci, nullptr, &p);
+    if (made != VK_SUCCESS || !p) {   // (no memory for it: no set comes from it, and its draws are left out as with a full pool)
+        if (pool_stats.failed++ < 8) logf("vk: a recording's descriptor pool of %u sets was not made (%d)", caps.sets, (int)made);
+        return VK_NULL_HANDLE;
+    }
+    return p;
+}
+
+VkDescriptorSet pool_misfit() {
+    if (pool_stats.misfits++ < 8)
+        logf("vk: a set that an empty descriptor pool of %u sets does not hold: its draw is left out", pool_caps().sets);
+    return VK_NULL_HANDLE;
+}
+/// A set of the layout from the recording's pools: the one it is in, then the next one its slot has, then a new one, as before.
+/// VK_NULL_HANDLE: no pool could be made, or an empty pool does not hold the set (no other is made for it: it would not either)
+VkDescriptorSet pool_set(RecordingRes& r, VkDescriptorSetLayout layout) {
+    VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    ai.descriptorSetCount = 1;
+    ai.pSetLayouts = &layout;
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    ai.descriptorPool = r.extra_used ? r.extra[r.extra_used - 1] : r.pool;
+    if (ai.descriptorPool) {
+        if (vkAllocateDescriptorSets(dev.device, &ai, &set) == VK_SUCCESS) return r.in_pool++, set;
+        if (!r.in_pool) return pool_misfit();
+    }
+    if (r.extra_used == r.extra.size()) {
+        const VkDescriptorPool p = make_pool();
+        if (!p) return VK_NULL_HANDLE;
+        r.extra.push_back(p);
+        pools_extra.fetch_add(1, std::memory_order_relaxed);   // (longshot's count of the same, #387: the streams' line)
+        if (pool_stats.added++ < 8)
+            logf("vk: a recording needed more than its descriptor pool of %u sets (%u taken from it): another made (%llu added so far, "
+                 "%llu given back)", pool_caps().sets, r.in_pool, (unsigned long long)pool_stats.added.load(),
+                 (unsigned long long)pool_stats.retired.load());
+    }
+    ai.descriptorPool = r.extra[r.extra_used++];
+    r.in_pool = 0;
+    if (vkAllocateDescriptorSets(dev.device, &ai, &set) != VK_SUCCESS) return pool_misfit();
+    return r.in_pool++, set;
+}
+
+/// The slot's pools for its next recording, its last one being done (recording_wait): what that one took is counted, the first
+/// pool is reset (made at the slot's first recording, and again where it could not be), and the ones the slot's recordings went
+/// on into are reset, or destroyed when the slot does not keep them (pools_kept)
+void pools_begin(RecordingRes& r, bool first) {
+    PoolStats& s = pool_stats;
+    if (!first) {
+        s.recordings++;
+        if (r.sets) s.with_sets++;
+        if (r.extra_used) s.past_first++;
+        s.most_sets = std::max(s.most_sets, r.sets), s.most_pools = std::max(s.most_pools, r.sets ? 1 + r.extra_used : 0);
+        for (int k = 0; k < kPoolKinds; k++) s.most[k] = std::max(s.most[k], r.descs[k]);
+    }
+    if (!r.pool) r.pool = make_pool();
+    else vkResetDescriptorPool(dev.device, r.pool, 0);
+    const size_t keep = pools_kept(pool_caps().div, r.extra.size(), r.extra_used, r.extra_peak, r.pool_age);
+    for (size_t i = 0; i < r.extra.size(); i++) {
+        if (i >= keep) vkDestroyDescriptorPool(dev.device, r.extra[i], nullptr), s.retired++;
+        else if (i < r.extra_used) vkResetDescriptorPool(dev.device, r.extra[i], 0);   // (the others were not gone into since their reset)
+    }
+    r.extra.resize(std::min(keep, r.extra.size()));
+    r.extra_used = 0, r.in_pool = 0, r.sets = 0;
+    for (uint32_t& n : r.descs) n = 0;
+}
+/// "vk: the recording pools": how many there are, what one holds and the most a recording took (with the streams' line)
+void pools_log() {
+    PoolStats& s = pool_stats;
+    const PoolCaps& c = pool_caps();
+    const uint64_t added = s.added.load(), retired = s.retired.load();
+    logf("vk: the recording pools: %zu slots' first and %llu more kept now (%llu added when one ran out, %llu given back, %llu not made), "
+         "each of %u sets and %u uniform, %u storage, %u texture, %u image, %u+%u texel descriptors (RX_VK_DESC_POOL_DIV=%u); the most "
+         "a recording took: %u sets, of %u pools, and %u uniform, %u storage, %u texture, %u image, %u+%u texel descriptors; of the "
+         "last %llu recordings %llu took sets and %llu went past their first pool; %llu sets no pool held",
+         res.size(), (unsigned long long)(added - std::min(added, retired)), (unsigned long long)added, (unsigned long long)retired,
+         (unsigned long long)s.failed.load(),
+         c.sets, c.kinds[0], c.kinds[1], c.kinds[2], c.kinds[3], c.kinds[4], c.kinds[5], c.div, s.most_sets, s.most_pools, s.most[0],
+         s.most[1], s.most[2], s.most[3], s.most[4], s.most[5], (unsigned long long)s.recordings, (unsigned long long)s.with_sets,
+         (unsigned long long)s.past_first, (unsigned long long)s.misfits.load());
+    s.recordings = s.with_sets = s.past_first = 0;
 }
 
 constexpr VkBufferUsageFlags kStreamUse = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
@@ -943,7 +1052,13 @@ VkFormat supported_vertex_format(VkFormat f) {
 
 // ---- pipeline layouts and pipelines ----
 // (+ the guest page table's address, a task draw's first, and the fallback's two buffer addresses)
-constexpr uint32_t kPushSize = Shader::Backend::SPIRV::MESH_FALLBACK_PUSH_END;
+// (ps5-next-15: every program's layout keeps the push range it had, up to the fallback's two addresses; only a mesh fallback
+// program's covers the indirect task record's address after them (upstream 7fc0a61). A precaution: the console's RADV hashes
+// only the set layouts into a layout's key (radv_pipeline_layout_hash), but a driver that hashed the range would have missed
+// every pipeline of the driver cache made for the console)
+constexpr uint32_t kPushSize = Shader::Backend::SPIRV::MESH_FALLBACK_INDIRECT_INPUT_PUSH_OFFSET;
+constexpr uint32_t kPushSizeFallback = Shader::Backend::SPIRV::MESH_FALLBACK_PUSH_END;
+static_assert(kPushSize == Shader::Backend::SPIRV::MESH_FALLBACK_PUSH_OFFSET + 16, "the push range before the fallback's third address");
 
 struct DescTemplate {
     VkPipelineLayout layout = VK_NULL_HANDLE;
@@ -1049,7 +1164,7 @@ void ensure_layout(Program& p) {
     vkCreateDescriptorSetLayout(dev.device, &li, nullptr, &p.set_layout);
     VkShaderStageFlags stages = 0;
     for (const Stage& st : p.stages) stages |= st.vk_stage;
-    const VkPushConstantRange range{stages, 0, kPushSize};
+    const VkPushConstantRange range{stages, 0, p.fallback ? kPushSizeFallback : kPushSize};
     VkPipelineLayoutCreateInfo pi{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     pi.setLayoutCount = 1;
     pi.pSetLayouts = &p.set_layout;
@@ -1115,6 +1230,14 @@ void ensure_layout(Program& p) {
 // ---- the pipeline cache, on disk ----
 VkPipelineCache pcache = VK_NULL_HANDLE;
 std::string pcache_path;
+// (ps5, 2026-11-10: RX_VK_PCACHE_FILE=0: mkw_vk_pipelines.bin neither read nor written. It is read whole at every start
+// (113 MB here) and the driver turns all of it into objects it keeps for the whole run, on a console where the game's own
+// memory, the renderer's and the driver's share 11.7 GB and a playable area ran it out; RADV's own cache on disk
+// (radv-shader-cache) has the same binaries and reads the ones a pipeline asks for. The cache object stays, empty at start)
+static bool pcache_file_on() {
+    static const bool on = !(getenv("RX_VK_PCACHE_FILE") && atoi(getenv("RX_VK_PCACHE_FILE")) == 0);
+    return on;
+}
 /// (longshot) What the last save on this thread did: a forced save runs on its caller's thread, which reads it (precompile_save.h)
 thread_local precompile_save::Outcome pcache_save_outcome;
 std::atomic<int64_t> pcache_built_since_save{0};
@@ -1253,7 +1376,6 @@ size_t play_file_write(VkPipelineCache cache, const std::string& path, int wait_
     }
     return data.publish(n) ? n : 0;
 }
-extern bool pcache_no_save;   // (pcache_init, below: the file not read, RX_VK_PCACHE_LOAD or pcache_load.h)
 /// (pcache_init, before any other thread has pcache) the play files the last starts wrote, merged into pcache; at kPlayFilesKept
 /// of them pcache is written into its file and they are removed. A file of another driver is of no use: removed. The number merged
 size_t play_files_merge() {
@@ -1715,10 +1837,19 @@ void pcache_init() {
     const std::string dir = pcache_dir = cache_path("");   // (the shader cache folder, with its separator: vk_paths.h)
     if (const size_t removed = PipelineCacheFile::cleanup_temporaries(dir))
         logf("vk: pipeline cache: %zu old temporary files removed", removed);
+#if defined(__PROSPERO__)
+    // (ps5) the name the console's file has had since the port began (mkw_vk_pipelines.bin, 113 MB there), not console_name's
+    // hookshot_vk_pipelines.bin: with RX_VK_PCACHE_FILE=0, the console's setting, it is neither read nor written either way;
+    // turned back on, the same file is read again
+    pcache_path = dir + "mkw_vk_pipelines.bin";
+#else
     pcache_path = dir + "longshot_vk_pipelines.bin";
+#endif
     const bool off = pcache_load_off();
     pcache_no_save = off;
     pcache_drop_stale();   // (before the files are read)
+    // (ps5: RX_VK_PCACHE_FILE=0 is RX_VK_PCACHE_LOAD=0: pcache_load_off)
+    if (!pcache_file_on()) logf("vk: pipeline cache file left alone (RX_VK_PCACHE_FILE=0): the driver's own cache on disk serves");
     auto data = off ? PipelineCacheFile{} : pcache_file_read(pcache_path);
     // (a file there that this device and driver cannot take: another driver made it (a driver update changes the
     // pipelineCacheUUID), another GPU, or a write cut short. The cache starts empty, and what the pipelines' marker says is in
@@ -1741,7 +1872,7 @@ void pcache_init() {
     }
     logf("vk: pipeline cache %s (%zu KB)", pcache_path.c_str(), data.size() >> 10);
     data = {};
-    if (pcache && !off) play_files_merge();
+    if (pcache && !off) play_files_merge();   // (ps5: not with RX_VK_PCACHE_FILE=0, pcache_load_off)
     // (what it holds as read, the play files too: a save of data that size has nothing to add to the files)
     size_t held = 0;
     PcacheFetch fetch(-1);
@@ -1900,16 +2031,86 @@ void driver_fault_note(uint64_t key) {
     fclose(f);
 }
 
+// (PS5, LONGSHOT_RADV_SHADER_LOG=1) which program each pipeline the driver makes is: the driver logs a pipeline's handle with
+// its shaders' GPU addresses (ps5/radv-patches/lead-mesh-17), this the handle with the program's key, so that a GPU fault's
+// wave address in the console's crash dump names the program. 0: the renderer's own (its passes, the driver's meta shaders)
+thread_local uint64_t tl_pipeline_key = 0;
+bool pipeline_key_log_on() {
+    static const bool on = getenv("LONGSHOT_RADV_SHADER_LOG") && getenv("LONGSHOT_RADV_SHADER_LOG")[0] == '1';
+    return on;
+}
+void pipeline_key_note(uint64_t key) { tl_pipeline_key = key; }
+struct PipelineKeyLog {
+    VkPipeline* pl;
+    uint64_t key;
+    explicit PipelineKeyLog(VkPipeline* p) : pl(p), key(tl_pipeline_key) { tl_pipeline_key = 0; }
+    ~PipelineKeyLog() {
+        if (pipeline_key_log_on() && pl && *pl)
+            logf("vk: pipeline %p: program %016llx", (void*)*pl, (unsigned long long)key);
+    }
+};
+
 // (longshot) A driver's compiler that faults on a shader (amdvlk64.dll on a mesh program, Longshot issue 26) costs that one draw, not the game
 std::atomic<int> st_driver_faults{0};
 /// (the faults caught below, counted: a driver can stop answering after one, and the preparation's watchdog says so, vk_main.cpp
 /// driver_faults)
 void note_driver_fault() { st_driver_faults.fetch_add(1, std::memory_order_relaxed); }
 #ifdef _WIN32
+// (grapnel, 24/11/2026) Which faults the guards below take for the driver's. One whose instruction is in ntdll, kernelbase or
+// ucrtbase is not the driver's compiler: it is the process heap's (under Wine a corrupt free list faulted in ntdll's
+// heap_free_block, the heap's lock held), and going on would run the rest of the process on that heap, or wait for that lock
+// for ever. Those are left to end the process (the builder's preparation then runs again from where it stopped,
+// grapnel_core.crashed). Every fault the guards see is written first, with no allocation (the heap may be the one broken):
+// its code, instruction (module + offset), read or write, and the address it touched.
+namespace {
+struct ModRange { uintptr_t lo = 0, hi = 0; char name[16] = {}; };
+ModRange g_sys_mods[3];
+void sys_mods_once() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        static const char* const names[3] = {"ntdll.dll", "kernelbase.dll", "ucrtbase.dll"};
+        for (int i = 0; i < 3; i++) {
+            const HMODULE m = GetModuleHandleA(names[i]);
+            if (!m) continue;
+            const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(m);
+            const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(reinterpret_cast<const char*>(m) + dos->e_lfanew);
+            g_sys_mods[i].lo = (uintptr_t)m;
+            g_sys_mods[i].hi = (uintptr_t)m + nt->OptionalHeader.SizeOfImage;
+            snprintf(g_sys_mods[i].name, sizeof g_sys_mods[i].name, "%s", names[i]);
+        }
+    });
+}
+char* put_hex(char* o, uint64_t v) {
+    static const char d[] = "0123456789abcdef";
+    *o++ = '0', *o++ = 'x';
+    for (int sh = 60; sh >= 0; sh -= 4) *o++ = d[(v >> sh) & 15];
+    return o;
+}
+char* put_str(char* o, const char* s) { while (*s) *o++ = *s++; return o; }
+LONG driver_fault_filter(EXCEPTION_POINTERS* ep, const char* what) {
+    const EXCEPTION_RECORD* r = ep->ExceptionRecord;
+    const uintptr_t ip = (uintptr_t)r->ExceptionAddress;
+    const ModRange* sys = nullptr;
+    for (const ModRange& m : g_sys_mods) if (m.hi && ip >= m.lo && ip < m.hi) sys = &m;
+    char b[256], *o = b;
+    o = put_str(o, "[vk] fault in "), o = put_str(o, what), o = put_str(o, ": code "), o = put_hex(o, r->ExceptionCode);
+    o = put_str(o, " at "), o = put_hex(o, ip);
+    if (sys) o = put_str(o, " ("), o = put_str(o, sys->name), o = put_str(o, "+"), o = put_hex(o, ip - sys->lo), o = put_str(o, ")");
+    if (r->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && r->NumberParameters >= 2)
+        o = put_str(o, r->ExceptionInformation[0] ? " writing " : " reading "), o = put_hex(o, r->ExceptionInformation[1]);
+    o = put_str(o, sys ? ": not the driver's, the process ends\n" : ": the driver's, that one is left out\n");
+    DWORD w = 0;
+    WriteFile(GetStdHandle(STD_ERROR_HANDLE), b, (DWORD)(o - b), &w, nullptr);
+    return sys ? EXCEPTION_CONTINUE_SEARCH : EXCEPTION_EXECUTE_HANDLER;
+}
+}  // namespace
+#endif
+#ifdef _WIN32
 __declspec(noinline) VkResult guarded_graphics(VkPipelineCache cache, const VkGraphicsPipelineCreateInfo* ci, VkPipeline* pl) {
+    sys_mods_once();
     __try {
         return vkCreateGraphicsPipelines(dev.device, cache, 1, ci, nullptr, pl);
-    } __except (1) {
+    } __except (driver_fault_filter(GetExceptionInformation(), "a graphics pipeline")) {
         *pl = VK_NULL_HANDLE;   // (whatever the driver wrote before it faulted is not a pipeline)
         note_driver_fault();
         logf("vk: the driver faulted compiling a graphics pipeline (exception %#lx): that one is left out", (unsigned long)GetExceptionCode());
@@ -1917,9 +2118,10 @@ __declspec(noinline) VkResult guarded_graphics(VkPipelineCache cache, const VkGr
     }
 }
 __declspec(noinline) VkResult guarded_compute(VkPipelineCache cache, const VkComputePipelineCreateInfo* ci, VkPipeline* pl) {
+    sys_mods_once();
     __try {
         return vkCreateComputePipelines(dev.device, cache, 1, ci, nullptr, pl);
-    } __except (1) {
+    } __except (driver_fault_filter(GetExceptionInformation(), "a compute pipeline")) {
         *pl = VK_NULL_HANDLE;   // (whatever the driver wrote before it faulted is not a pipeline)
         note_driver_fault();
         logf("vk: the driver faulted compiling a compute pipeline (exception %#lx): that one is left out", (unsigned long)GetExceptionCode());
@@ -1964,7 +2166,10 @@ static void install_driver_fault_guard() {
     });
 }
 
+// (hookshot-ps5, 22/11/2026: heydemoura PR #49's pipeline memory gate (LONGSHOT_PS5_PIPELINE_FLOOR_MB) is not taken: it
+// needs their hos_ps5_direct_room, and lot 55 carries the in-place readback part alone)
 VkResult guarded_graphics(VkPipelineCache cache, const VkGraphicsPipelineCreateInfo* ci, VkPipeline* pl) {
+    PipelineKeyLog key_log(pl);
     install_driver_fault_guard();
     if (sigsetjmp(fault_jmp, 1) != 0) {
         *pl = VK_NULL_HANDLE;   // (whatever the driver wrote before it faulted is not a pipeline)
@@ -1978,6 +2183,7 @@ VkResult guarded_graphics(VkPipelineCache cache, const VkGraphicsPipelineCreateI
     return r;
 }
 VkResult guarded_compute(VkPipelineCache cache, const VkComputePipelineCreateInfo* ci, VkPipeline* pl) {
+    PipelineKeyLog key_log(pl);
     install_driver_fault_guard();
     if (sigsetjmp(fault_jmp, 1) != 0) {
         *pl = VK_NULL_HANDLE;   // (whatever the driver wrote before it faulted is not a pipeline)
@@ -2002,9 +2208,10 @@ bool gpl_libs_cached() {
 // the process. The same answer as those guards: that program is left out.
 #ifdef _WIN32
 __declspec(noinline) VkResult guarded_shader_module(const VkShaderModuleCreateInfo* ci, VkShaderModule* m) {
+    sys_mods_once();
     __try {
         return vkCreateShaderModule(dev.device, ci, nullptr, m);
-    } __except (1) {
+    } __except (driver_fault_filter(GetExceptionInformation(), "a shader module")) {
         *m = VK_NULL_HANDLE;   // (whatever the driver wrote before it faulted is not a module)
         note_driver_fault();
         logf("vk: the driver faulted creating a shader module (exception %#lx): that program is left out",
@@ -2461,6 +2668,7 @@ VkResult cached_compute(const VkComputePipelineCreateInfo* ci, VkPipeline* pl) {
 /// (longshot) What a compute program's pipeline is made from: its one stage, pinned to 32 lanes where the GPU can and the
 /// program needs it (compute_pin_needed), and its layout (ensure_layout first). noopt: RX_VK_NOOPT is followed, as play's builds follow it (the precompile's do not)
 VkComputePipelineCreateInfo compute_pipeline_info(const Program& q, bool noopt) {
+    pipeline_key_note(q.key);   // (LONGSHOT_RADV_SHADER_LOG: the pipeline made next is this program's)
     VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
     ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
@@ -3307,9 +3515,9 @@ void state_list_prepare(void (*progress)(size_t done, size_t total), bool open_s
             report_done();
         }
     };
-    std::vector<std::thread> threads;
+    std::vector<CompileThread> threads;   // (ps5: compile threads, vk_internal.h)
     for (unsigned i = 0; i < std::clamp(half_cpus(), 1u, 32u); i++) threads.emplace_back(worker);
-    for (std::thread& t : threads) t.join();
+    for (CompileThread& t : threads) t.join();
     // then each pipeline, noted as a draw would note it
     std::unordered_set<uint64_t> keys;
     for (const Want& w : want)
@@ -3363,7 +3571,7 @@ void state_list_prepare(void (*progress)(size_t done, size_t total), bool open_s
     };
     threads.clear();
     for (unsigned i = 0; i < std::clamp(half_cpus(), 1u, 32u); i++) threads.emplace_back(variant_worker);
-    for (std::thread& t : threads) t.join();
+    for (CompileThread& t : threads) t.join();
     std::unordered_map<uint64_t, const Program*> plain_of;   // (by program key: the variant nothing bound makes)
     for (size_t i = 0; i < variant_of.size(); i++)
         if (made_plain[i]) plain_of.emplace(want[rec_program[variant_of[i]]].key, made_plain[i]);
@@ -4163,6 +4371,7 @@ VkPipeline build_graphics(const Program& p, const NvnState& s, const Targets& at
     // (longshot) a quick build into no cache: an unoptimized pipeline saved would be what a later run's full build is answered with
     const VkPipelineCache cache = quick_build ? VK_NULL_HANDLE
                                   : lib_cached || (part < 0 && !driver_cache_only) ? pcache : driver_ask_cache;
+    pipeline_key_note(p.key);   // (LONGSHOT_RADV_SHADER_LOG)
     VkResult r = graphics_with(cache, &ci, &pl);
     // The AMD Windows compiler can reject ordinary graphics pipelines with its optimizer on. (A fault caught in it is kDriverFault
     // now, VK_ERROR_UNKNOWN before: the retry stays for both, under the gate)
@@ -4170,6 +4379,7 @@ VkPipeline build_graphics(const Program& p, const NvnState& s, const Targets& at
         (r == VK_ERROR_UNKNOWN || r == kDriverFault) && !(ci.flags & VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT)) {
         ci.flags |= VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT;
         pl = VK_NULL_HANDLE;
+        pipeline_key_note(p.key);
         r = graphics_with(cache, &ci, &pl);
         if (r == VK_SUCCESS)
             logf("vk: graphics pipeline for %016llx recovered with optimization disabled", (unsigned long long)p.key);
@@ -4409,6 +4619,9 @@ bool sampler_room() {
     while (b.made.size() >= keep && sampler_retire()) {}
     return true;
 }
+// (ps5, lot 70) RX_VK_RT_NO_ANISO's samplers: sampler_make leaves out the Anisotropic filtering row's anisotropy while this is
+// set (rt_no_aniso_sampler); the game's own stays
+thread_local bool make_no_aniso = false;
 VkSamplerAddressMode wrap(uint8_t w) {
     switch (w) {
     case NVN_WRAP_MODE_REPEAT: return VK_SAMPLER_ADDRESS_MODE_REPEAT;
@@ -5281,15 +5494,7 @@ VkDescriptorBufferInfo uniform_range(const NvnState& s, const Stage& st, uint32_
         FINE_N(FC_UBO_STREAM, 1);
         // (as the submission had it, not as the game has rewritten it since: the captures' pages. A range the GPU wrote that
         // can't be bound in place, unaligned or outside the pools, is copied all the same, without that write, as before)
-        static const int batch = snapshot ? ub_read_batch_mode() : 0;
-        if (dedup == 2) {
-            ub_snap_check(memo, hit, u.addr, cur->mapped + at, n);
-        } else {
-            if (batch != 1) memory_read_as_submitted(u.addr, cur->mapped + at, n);
-            if (batch != 0) ub_reads_pending().push_back({u.addr, cur->mapped + at, n});   // (read at the build's end: UbReadsScope)
-        }
-        if (memo && !hit)
-            memo->addr = u.addr, memo->n = n, memo->view = view, memo->epoch = cur->ub_snap_epoch, memo->at = at, memo->buf = cur->stream;
+        memory_read_as_submitted(u.addr, cur->mapped + at, n);
         static int64_t copied;
         if (++copied % 5000 == 1)
             logf("vk: uniform buffer %#llx +%#llx copied into the stream (%s; %lld so; after a GPU write in the submission: "
@@ -5429,7 +5634,12 @@ int desc_reuse_level() {
     if (start < 0) {
         const char* e = getenv("RX_VK_DESC_REUSE");
         env = e != nullptr;
+#ifdef __PROSPERO__   // (ps5, Grapnel: the reuse the console played with (1) unless RX_VK_DESC_REUSE says otherwise)
+        start = e && !strcmp(e, "never") ? 0 : e && *e && env_on("RX_VK_DESC_REUSE") ? 2 : 1;
+        env = true;
+#else
         start = e && !strcmp(e, "never") ? 0 : switch_env_on("RX_VK_DESC_REUSE", settings_start().descriptor_reuse) ? 2 : 1;
+#endif
         if (start == 2)
             logf("vk: descriptor slotgen ready: draws keep their descriptors through the registrations of slots they do not "
                  "sample (menu: Descriptor reuse)");
@@ -5640,13 +5850,235 @@ bool program_ubo_delta_safe(const Program& p) {
     return true;
 }
 
+// ---- (ps5, lot 67) RX_VK_TEX_LEAN: a stage's sampled textures resolved in one call (draw_lean.h says why) ----
+// On the market a draw samples ~5.5 textures, "textures" was 3.88 ms a frame (RX_VK_PROF_FINE, essai-lot66-AP), and each one paid,
+// before anything was decided: texture_view_of's call and frame, the thread's handle_hits map taken twice in it, desc_fp_note's call
+// (its flag a thread_local), the TLS guard of the handle table's scratch vector, and the dump, watch, trace and image-log checks
+// (calls). On the console each thread_local is a call into emulated TLS and from there into libkernel's pthread_getspecific (in
+// the lot 55s samples of the render thread, ~7 % of draw()'s: notes-agents/lot67-fil-de-rendu.md). Here a stage pays them once, and asks the
+// memory for the lines each texture reads first (its slot's version, its handle_hits entry, then its Texture) before it resolves the
+// first, so that a few misses wait together. Nothing is decided differently: the same handle, key and tests as the loop in
+// build_descriptors and texture_view_of, the same touch once a submission, texture_view_of itself on a miss.
+int64_t st_lean_stages, st_lean_textures, st_lean_original;   // (stages and textures the lean way; stages left to the loop)
+/// Whether a build's textures may go the lean way: none of the diagnostics the loop runs for each texture is on (a dump, the
+/// watched program, RX_VK_LOG_IMG for this program, RX_VK_TRACE_TEX, RX_VK_LOG_HITS)
+// ---- (ps5, lot 70) RX_VK_RT_NO_ANISO: no forced anisotropy on the single-level images the GPU drew ----
+// The pause menu's Equipment page lays Link's picture into the menu through the game's edge smoothing (program becef271, an FXAA:
+// a step along each edge, its samples in branches that differ from pixel to pixel). Its sampler asks for linear filtering between
+// mip levels and no anisotropy (min filter 5, aniso 1), so the Anisotropic filtering row (16 on the console) gives it 16x, on an
+// image of one level drawn the frame before. A sample's footprint comes from the derivatives of its coordinates, and in branches
+// that differ between the pixels of a 2x2 group Vulkan leaves them undefined: NVIDIA's GPUs give the right ones, the console's do
+// not, and the 16x footprint then reaches texels far away, the background among them. The console's dump of that frame (70-4) has
+// the pass before clean (135) and this one (157) with the dark dots along every contour of Link that the TV shows; the PC's is
+// clean (notes-agents/link-menu-3d.md). Without the row's anisotropy, a single-level image sampled linearly gives the same texels
+// whatever the derivatives. With the switch, the images the GPU drew that have one level are sampled without the row's anisotropy:
+// the game's own (here none); everything else as before. On NVIDIA's GPUs, those images read at their own size: the same picture.
+// Samplers only: no program, pipeline or cache changes. RX_VK_RT_NO_ANISO=1: every program; =<program key prefixes, hex,
+// comma-separated>: those (becef27180cc822f: the menu's alone); unset or 0: off, as before
+struct NoAnisoProgs {
+    bool all = false;
+    uint64_t v[16]{}, m[16]{};
+    int n = 0;
+};
+const NoAnisoProgs& rt_no_aniso_list() {
+    static const NoAnisoProgs l = [] {
+        NoAnisoProgs r;
+        const char* e = getenv("RX_VK_RT_NO_ANISO");
+        if (!e || !*e || !strcmp(e, "0")) return r;
+        if (!strcmp(e, "1")) {
+            r.all = true;
+        } else {
+            for (const char* q = e; *q && r.n < 16;) {
+                uint64_t v = 0;
+                int digits = 0;
+                bool ok = true;
+                for (; *q && *q != ','; q++) {
+                    const char c = *q;
+                    const int x = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+                    if (x < 0 || digits >= 16) ok = false;
+                    else v = v << 4 | (uint64_t)x, digits++;
+                }
+                if (*q == ',') q++;
+                if (!ok || !digits) continue;
+                r.v[r.n] = digits == 16 ? v : v << (4 * (16 - digits));
+                r.m[r.n] = digits == 16 ? ~0ull : ~(~0ull >> (4 * digits));
+                r.n++;
+            }
+        }
+        logf("vk: RX_VK_RT_NO_ANISO=%s: the single-level images the GPU drew are sampled without the Anisotropic filtering row's "
+             "anisotropy (%s; the row: %u) (lot 70, the menu's Link)", e, r.all ? "every program" : "the programs listed", aniso_override());
+        return r;
+    }();
+    return l;
+}
+bool rt_no_aniso_for(uint64_t key) {
+    const NoAnisoProgs& l = rt_no_aniso_list();
+    if (l.all) return true;
+    for (int i = 0; i < l.n; i++)
+        if ((key & l.m[i]) == l.v[i]) return true;
+    return false;
+}
+/// The sampler of id for texture tex: the twin without the row's anisotropy when tex is a single-level image the GPU drew
+/// (no_aniso: RX_VK_RT_NO_ANISO holds the draw's program), smp otherwise; the first ones said
+VkSampler rt_no_aniso_sampler(bool no_aniso, const Texture* tex, int id, VkSampler smp, uint64_t prog) {
+    if (!no_aniso || !tex || tex->levels != 1 || !tex->gpu_written || !aniso_override()) return smp;
+    make_no_aniso = true;
+    const VkSampler twin = sampler_make(id, false);
+    make_no_aniso = false;
+    static std::mutex told_mu;   // (each program, image and sampler said once, 16 at most: a draw takes them again every frame)
+    static std::unordered_set<uint64_t> told;
+    static std::atomic<bool> told_full{false};
+    bool say = false;
+    if (!told_full.load(std::memory_order_relaxed)) {
+        std::lock_guard lk(told_mu);
+        say = told.insert(prog ^ ((uint64_t)tex->id << 20) ^ ((uint64_t)(uint32_t)id << 44)).second;
+        if (told.size() >= 16) told_full.store(true, std::memory_order_relaxed);
+    }
+    if (say)
+        logf("vk: RX_VK_RT_NO_ANISO: program %016llx, image #%u %ux%u (vk format %d), sampler %d: without the row's anisotropy%s",
+             (unsigned long long)prog, tex->id, tex->width, tex->height, (int)tex->format, id, twin ? "" : " NOT MADE (as before)");
+    return twin ? twin : smp;
+}
+bool tex_lean_quiet(const Program& p) {
+    static const bool diag_env = getenv("RX_VK_TRACE_TEX") != nullptr || env_on("RX_VK_LOG_HITS");
+    return !diag_env && !dump_on() && !(watch_prog() && p.key == watch_prog()) && !log_img_wanted(p.key);
+}
+/// A stage whose textures are all plain: no handle table (an array whose handles its handle program reads per element, OoT's
+/// clustered lights' shadow maps), which the loop resolves with checks of its own
+bool tex_lean_plain(const Shader::Info& info) {
+    for (const auto& d : info.texture_descriptors)
+        if (d.handle_program != ~0U && d.count > 1) return false;
+    return true;
+}
+/// The stage's sampled textures (plain: tex_lean_plain) as build_descriptors' loop resolves them: their image infos appended to
+/// imgs in the order of the stage's descriptors and elements, the GPU-written ones to sampled, each handle to the descriptor reuse's
+/// fingerprint when note_fp. The handle: 0 where the word is a storage buffer's address (handle_is_storage_pointer, fragment stages
+/// unless RX_VK_HANDLE_POINTER_ALL), else handle_of. Its handle_hits entry stands as texture_view_of's does (the slot's version and
+/// the eviction generation), touched once a submission as there; a miss is texture_view_of itself. Then the GPU-written texture
+/// noted, the dummy where nothing resolves, the sampler (sampler_for), as the loop
+void textures_lean(const NvnState& s, const Stage& st, std::vector<VkDescriptorImageInfo>& imgs,
+                   std::vector<const Texture*>& sampled, bool note_fp, bool no_aniso = false, uint64_t prog = 0) {
+    const Shader::Info& info = st.info;
+    auto& hits = handle_hits();   // (once a stage: texture_view_of took it twice a texture)
+    bool& defer_ok = upload_defer_ok;
+    const bool defer = st.vk_stage != VK_SHADER_STAGE_COMPUTE_BIT;   // (a draw's: its new ASTC textures may wait a frame)
+    static const bool all_stages = env_on("RX_VK_HANDLE_POINTER_ALL");   // (build_descriptors' switch, read the same way)
+    const bool pointer_words = all_stages || st.vk_stage == VK_SHADER_STAGE_FRAGMENT_BIT;
+    auto handle_at = [&](const Shader::TextureDescriptor& d, uint32_t k) -> uint32_t {
+        return pointer_words && handle_is_storage_pointer(info, d, k) ? 0u : handle_of(s, st, d, k);
+    };
+    auto key_of = [](uint32_t handle, VkImageViewType vt) {
+        return draw_lean::hit_key(handle, (uint32_t)vt, (uint32_t)ViewUse::Sample, (uint32_t)VK_FORMAT_UNDEFINED);
+    };
+    uint32_t n = 0;
+    for (const auto& d : info.texture_descriptors) n += d.count;
+    // (the handles first, and the lines their resolution reads first asked of the memory: the slots' versions and the entries;
+    // then, the entries found, their textures. A version is read once ahead to bring its line in, the array being vk_bank.cpp's,
+    // whose text the shader stamp holds; the read that counts is the one below, where the loop reads it. A stage with more
+    // textures than the window: no asking ahead)
+    uint32_t handles[draw_lean::kPrefetchMost];
+    const bool ahead = n <= draw_lean::kPrefetchMost;
+    if (ahead) {
+        uint32_t i = 0;
+        for (const auto& d : info.texture_descriptors) {
+            const VkImageViewType vt = view_type(d.type);
+            for (uint32_t k = 0; k < d.count; k++, i++) {
+                const uint32_t h = handles[i] = handle_at(d, k);
+                if (!h) continue;
+                (void)texture_slot_version((int)(h & 0xFFFFF));
+                hits.prefetch(key_of(h, vt));
+            }
+        }
+        i = 0;
+        for (const auto& d : info.texture_descriptors) {
+            const VkImageViewType vt = view_type(d.type);
+            for (uint32_t k = 0; k < d.count; k++, i++)
+                if (handles[i])
+                    if (const auto* e = hits.find(key_of(handles[i], vt)); e && e->second.tex)
+                        __builtin_prefetch(&e->second.tex->gpu_written);
+        }
+    }
+    uint32_t i = 0;
+    for (const auto& d : info.texture_descriptors) {
+        const VkImageViewType vt = view_type(d.type);
+        for (uint32_t k = 0; k < d.count; k++, i++) {
+            const uint32_t handle = ahead ? handles[i] : handle_at(d, k);
+            if (note_fp) desc_fp_note(handle);   // (Descriptor reuse)
+            Texture* tex = nullptr;
+            VkImageView view = VK_NULL_HANDLE;
+            if (handle) {   // (texture_view_of's hit, read here; its miss, itself)
+                const uint32_t version = texture_slot_version((int)(handle & 0xFFFFF));
+                const uint64_t dgen = texture_destroy_generation();
+                auto* e = hits.find(key_of(handle, vt));
+                if (e && draw_lean::hit_stands(e->second.version, e->second.destroy_gen, version, dgen)) {
+                    HandleHit& h = e->second;
+                    if (h.tex && h.tex_epoch != texture_epoch()) {   // (once a submission: its age and contents)
+                        defer_ok = defer;
+                        if (!texture_touch_quick(h.tex, h.sampling)) {
+                            ParLock lk;
+                            texture_touch(h.tex, h.sampling);
+                        }
+                        defer_ok = false;
+                        h.tex_epoch = texture_epoch();
+                    }
+                    tex = h.tex, view = h.view;
+                } else {
+                    defer_ok = defer;
+                    view = texture_view_of(handle, vt, ViewUse::Sample, VK_FORMAT_UNDEFINED, &tex);
+                    defer_ok = false;
+                }
+            }
+            if (view && tex && tex->gpu_written) sampled.push_back(tex);
+            if (!view) view = dummies.view[(int)vt], st_dummy_textures += handle != 0;
+            VkSampler smp = sampler_for((int)(handle >> 20), d.is_depth);
+            if (no_aniso && view && !d.is_depth) smp = rt_no_aniso_sampler(true, tex, (int)(handle >> 20), smp, prog);   // (lot 70)
+            imgs.push_back({smp, view, VK_IMAGE_LAYOUT_GENERAL});
+        }
+    }
+    st_lean_textures += n;
+}
+/// RX_VK_TEX_LEAN=check (diagnostics, for the PC): the lean way over a stage's textures the loop has just resolved (their image infos
+/// from imgs[first], the GPU-written ones noted from sampled[sampled_first]), into a scratch, compared: the stages that differ counted,
+/// apart those where a texture went meanwhile (the eviction generation moved since gen0, read before the loop), and the first 20 said
+void tex_lean_check(const NvnState& s, const Stage& st, const Program& p, const std::vector<VkDescriptorImageInfo>& imgs, size_t first,
+                    const std::vector<const Texture*>& sampled, size_t sampled_first, uint64_t gen0) {
+    static thread_local std::vector<VkDescriptorImageInfo> mine;
+    static thread_local std::vector<const Texture*> mine_sampled;
+    mine.clear(), mine_sampled.clear();
+    textures_lean(s, st, mine, mine_sampled, false, rt_no_aniso_for(p.key), p.key);
+    const bool moved = texture_destroy_generation() != gen0;
+    bool same = mine.size() == imgs.size() - first && mine_sampled.size() == sampled.size() - sampled_first;
+    size_t at = 0;
+    for (; same && at < mine.size(); at++) {
+        const VkDescriptorImageInfo &a = imgs[first + at], &b = mine[at];
+        same = a.sampler == b.sampler && a.imageView == b.imageView && a.imageLayout == b.imageLayout;
+    }
+    for (size_t j = 0; same && j < mine_sampled.size(); j++) same = mine_sampled[j] == sampled[sampled_first + j];
+    static std::atomic<int64_t> stages{0}, textures{0}, differ{0}, differ_moved{0};
+    static std::atomic<int> told{0};
+    const int64_t nst = ++stages;
+    textures += (int64_t)mine.size();
+    if (!same) {
+        differ++;
+        if (moved) differ_moved++;
+        if (told++ < 20)
+            logf("vk: lean textures (check): program %016llx stage %d: %zu textures by the loop, %zu the lean way, first difference at "
+                 "%zu; %zu and %zu GPU-written%s", (unsigned long long)p.key, st.nvn_stage, imgs.size() - first, mine.size(),
+                 at ? at - 1 : 0, sampled.size() - sampled_first, mine_sampled.size(),
+                 moved ? " (a texture went meanwhile: the eviction generation moved)" : "");
+    }
+    if (nst % 20000 == 0)
+        logf("vk: lean textures (check, RX_VK_TEX_LEAN=check): %lld stages compared, %lld textures; %lld stages differ, %lld of them "
+             "with a texture gone meanwhile", (long long)nst, (long long)textures.load(), (long long)differ.load(),
+             (long long)differ_moved.load());
+}
+
 void build_descriptors(const NvnState& s, const Program& p) {
 #ifdef TRACY_ENABLE
     HT_SCOPE_DRAW("build_descriptors");
 #endif
     // (longshot) the thread's writer asked for once: each dw() is a thread-local lookup, a call in a shared library, and a
     // build made dozens of them
-    const UbReadsScope ub_reads;   // (the uniform copies' reads made together when the build is over: ub_read_batch_mode)
     DescWriter& out = dw();
     out.reset();
     out.prog = &p;
@@ -6348,6 +6780,7 @@ void build_descriptors(const NvnState& s, const Program& p) {
             w.pImageInfo = &out.imgs[first];
             out.writes.push_back(w);
         }
+        if (lean_check) tex_lean_check(s, st, p, out.imgs, lean_first, draw_sampled(), lean_sampled_first, lean_gen0);
         for (const auto& d : info.image_descriptors) {
             VkWriteDescriptorSet w = write(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, d.count);
             const size_t first = out.imgs.size();
@@ -7990,6 +8423,7 @@ void make_dummies() {
     const VkClearColorValue black{};
     for (int i = 0; i < 3; i++) {
         const VkImageSubresourceRange r{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, layers[i]};
+        gt_note(gt::CLEAR_NEW_COLOR, 2, 0, 0, 1, 1, layers[i]);   // (ps5: the GPU trail; the dummy images, made where there is no nullDescriptor)
         vkCmdClearColorImage(rec_cmd, img[i], VK_IMAGE_LAYOUT_GENERAL, &black, 1, &r);
     }
     for (int i = 0; i < 3; i++) {
@@ -8286,6 +8720,7 @@ void clear_color_target(VkCommandBuffer cmd, NvnState& s, int index, const float
         ca.colorAttachment = (uint32_t)index;
         std::memcpy(&ca.clearValue.color, rgba, 16);
         const VkClearRect cr{rect, 0, 1};
+        gt_note(gt::CLEAR_ATT_COLOR, 2, (uint32_t)at.color_format[index], 0, lw, lh, 1);
         vkCmdClearAttachments(cmd, 1, &ca, 1, &cr);
         pass().written |= (uint16_t)(1u << index);
         return;
@@ -8303,6 +8738,7 @@ void clear_color_target(VkCommandBuffer cmd, NvnState& s, int index, const float
     vkCmdSetViewport(cmd, 0, 1, &v);
     vkCmdSetScissor(cmd, 0, 1, &rect);
     vkCmdPushConstants(cmd, clear_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16, rgba);
+    gt_note(gt::CLEAR_MASKED, 2, (uint32_t)at.color_format[index], 0, lw, lh, 1);
     vkCmdDraw(cmd, 3, 1, 0, 0);
 }
 
@@ -8463,7 +8899,7 @@ void draw_begin_recording(int slot, VkCommandBuffer cmd, uint64_t value) {
             }
         }
     }
-    if (r.streams.empty()) stream_insert(r, 0, kStream);
+    if (r.streams.empty()) stream_insert(r, 0, stream_first());
     if (!r.streams.empty()) {
         const RecordingRes::Stream& s = r.streams[0];
         r.si = 0, r.stream = s.buffer, r.stream_alloc = s.alloc, r.mapped = s.mapped, r.size = s.size;
@@ -8491,8 +8927,6 @@ void draw_begin_recording(int slot, VkCommandBuffer cmd, uint64_t value) {
              descs_peak[4].load(), descs_peak[5].load());
     r.used = 0, r.before = 0;
     r.c1_at.reset();   // (its array kept: emptied at every recording's start, it fills again to about the same size)
-    static std::atomic<uint64_t> ub_snap_epochs{0};   // (every recording a number of its own: ub_snap_slot gives out only its copies)
-    r.ub_snap_epoch = ++ub_snap_epochs;   // (the uniform copies of the slot's last recording are no longer given out)
     cur = &r;
     pass() = Pass{};
     work_since_barrier = false;
@@ -10430,6 +10864,10 @@ bool fallback_buffers_of(const Program& p, FallbackBuffers*& out) {
             drop_records();
             return false;
         }
+        static std::atomic<int> told{0};
+        if (told++ < 8)
+            logf("vk: fallback: a payload buffer of %llu KB made (%u words a task workgroup, %u threads)", (unsigned long long)(payload >> 10),
+                 p.fallback_payload_words, (unsigned)threads);
     }
     sets.push_back(f);
     out = &sets.back();
@@ -10969,6 +11407,7 @@ bool fallback_record(VkCommandBuffer cmd, Program& p, const DrawArgs& d) {
         if (mesh_stage && p.fallback_task) {
             // (the mesh workgroups the task's started threads counted into the records' header, each its slot in the map:
             // direct or indirect, the CPU need not know the task count (DrawMeshTasksIndirect records none))
+            gt_dispatch(cmd, p.key, gt::K_FB_DISPATCH | gt::K_INDIRECT, 0, 0, 0);   // (its workgroups: the GPU's to read)
             vkCmdDispatchIndirect(cmd, f->records, (VkDeviceSize)Shader::Backend::SPIRV::MESH_FALLBACK_DISPATCH_WORD * 4);
         } else if (d.indirect) {
             if (!indirect) {
@@ -10976,12 +11415,14 @@ bool fallback_record(VkCommandBuffer cmd, Program& p, const DrawArgs& d) {
                 if (told++ < 2) logf("vk: fallback: an indirect mesh draw with no converted arguments is left out");
                 return false;
             }
+            gt_dispatch(cmd, p.key, gt::K_FB_DISPATCH | gt::K_INDIRECT, 0, 0, 0);   // (its workgroups: the GPU's to read)
             vkCmdDispatchIndirect(cmd, mesh_conv_buf, mesh_conv_off);
         } else {
             const uint32_t most{p.fallback_task ? (uint32_t)std::max(1u, capacity / std::max(1u, p.fallback_task_threads))
                                                 : groups};
             const uint32_t n{mesh_stage ? groups : std::min(groups, most)};
             if (!n) return true;
+            gt_dispatch(cmd, p.key, gt::K_FB_DISPATCH, n, 1, 1);
             vkCmdDispatch(cmd, n, 1, 1);
         }
         return true;
@@ -11072,6 +11513,7 @@ void bind_index(VkCommandBuffer cmd, VkBuffer buffer, VkDeviceSize offset, VkInd
     CmdBound& cb = bound();
     if (index_bind_same(b, (uint64_t)offset, (uint32_t)type, cb.ib.buffer, cb.ib.offset, cb.ib.type, cb.ib.on))
         return;
+    FINE_N(FC_IBIND_MADE, 1);   // (ps5, lot 67: what RX_VK_INDEX_FIRST saves, in the fine profile)
     vkCmdBindIndexBuffer(cmd, buffer, offset, type);
     cb.ib = {b, (uint64_t)offset, (uint32_t)type, true};
 }
@@ -11121,7 +11563,7 @@ static void skin_check(const NvnState& s, const Program& p, const DrawArgs& d, c
     k = SkinnedDraw{};
     if (d.mesh || !d.indexed || d.indirect || d.instances != 1 || !at.n || !at.color[0] || !at.depth ||
         !temporal_scene_size(at.width, at.height) || !temporal_scene_format(at.color_format[0]) || s.nvattr < 7 ||
-        (!temporal_wanted() && !temporal_fg_inputs()))   // (longshot: and for frame generation's inputs alone)
+        !temporal_wanted())
         return;
     const auto attr = [&](int i) { return *reinterpret_cast<const nvn_va_st*>(&s.vattr[i]); };
     const nvn_va_st pos = attr(0);
@@ -11816,7 +12258,18 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
     // Waiting on unknown translations preserves writes but can restore first-visit pauses (previously 0.2-3 s).
     // RX_VK_PIPE_SKIP=2 restores the old translation skip for persistent targets; after translation, memory-writing pipelines wait.
     static const bool always_wait = getenv("RX_VK_PIPE_SKIP") && atoi(getenv("RX_VK_PIPE_SKIP")) == 0;
+    // (ps5, merged with v2.2.0) the console keeps the rule it played with: a translation not ready, for a draw whose targets hold
+    // an earlier frame's picture, leaves the draw out of the frame (RX_VK_PIPE_SKIP=2's). Upstream's default since #1573 waits it
+    // out, which brings back first-visit pauses where a translation is slow, as the console's are. RX_VK_PIPE_SKIP set to
+    // anything: upstream's rule for that value (1: its default, 0: always wait, 2: this)
+#ifdef __PROSPERO__
+    static const bool legacy_translation_skip = !getenv("RX_VK_PIPE_SKIP") || atoi(getenv("RX_VK_PIPE_SKIP")) == 2;
+#else
     static const bool legacy_translation_skip = getenv("RX_VK_PIPE_SKIP") && atoi(getenv("RX_VK_PIPE_SKIP")) == 2;
+#endif
+    // (ps5, merged with longshot dbad7d12) RX_VK_PIPE_WAIT_MS is upstream's now (quick_pipe.h, below: a draw that may be left
+    // out waits that long a frame for its pipeline, then is left out). This branch's own (lot 19: every wait of a frame, programs
+    // and pipelines, bounded in all) is gone with it; the console's settings never set either
     auto wait_for = [&](const std::atomic<bool>& ready) {
         PROF_EXACT();
         const auto t0 = std::chrono::steady_clock::now();
@@ -12387,6 +12840,9 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
         FINE_SCOPE(FT_PUSHC);
         push_constants(cmd, p, &at);
     }
+    // (the GPU trail: the draw by its program, where the device-lost checkpoint is set: a mesh program run as mesh shaders, its
+    // fallback's vertex draw, or any other draw)
+    gt_draw(cmd, p.key, !d.mesh ? gt::K_DRAW : p.fallback ? gt::K_FALLBACK : gt::K_MESH);
     if (watched(p.key)) {   // (RX_VK_WATCH_PROG: the draw's state, 80 lines)
         static std::atomic<int> n{0};
         if (n++ < 80) {
@@ -12504,6 +12960,89 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
                     most = (uint32_t)std::min<uint64_t>(size, 0xFFFFFFFFu);
                     logf("vk: mesh draw prog %016llx frame %llu: groups %u %u %u, %u draws (max %d, stride %d), indirect %#llx count %#llx", (unsigned long long)p.key,
                          (unsigned long long)texture_frame_no(), w[0], w[1], w[2], draws, d.max, d.stride, (unsigned long long)d.indirect, (unsigned long long)d.count_addr);
+                }
+            }
+        }
+        {   // (ps5, 2026-11-10, a diagnosis) RX_VK_LOG_MESH_BIND=<program key, hex>: what that program's first 12 mesh draws bind
+            // (each buffer binding's place and length, and how far its buffer reaches). One group of such a draw stops the
+            // console's GPU and none does not, and the shader has no loop: a read outside what is bound is the suspect.
+            static const uint64_t want = getenv("RX_VK_LOG_MESH_BIND") ? strtoull(getenv("RX_VK_LOG_MESH_BIND"), nullptr, 16) : 0;
+            static std::atomic<int> told{0};
+            if (want && p.key == want && told < 12) {
+                told++;
+                logf("vk: mesh bind prog %016llx frame %llu: %zu writes, indirect %#llx max %d stride %d", (unsigned long long)p.key,
+                     (unsigned long long)texture_frame_no(), dw().writes.size(), (unsigned long long)d.indirect, d.max, d.stride);
+                for (const VkWriteDescriptorSet& w : dw().writes) {
+                    if (!w.pBufferInfo) {
+                        logf("vk: mesh bind   binding %u type %d x%u (not a buffer)", w.dstBinding, (int)w.descriptorType, w.descriptorCount);
+                        continue;
+                    }
+                    for (uint32_t k = 0; k < w.descriptorCount; k++) {
+                        const VkDescriptorBufferInfo& b = w.pBufferInfo[k];
+                        logf("vk: mesh bind   binding %u[%u] type %d: buffer %#llx offset %#llx range %#llx", w.dstBinding, k, (int)w.descriptorType,
+                             (unsigned long long)b.buffer, (unsigned long long)b.offset, (unsigned long long)b.range);
+                    }
+                }
+            }
+        }
+        {   // (ps5, 2026-11-10, a diagnosis) RX_VK_MESH_CAPTURE=<program key, hex> with RX_VK_MESH_CAPTURE_DIR=<folder>: what that
+            // program's stages read at its RX_VK_MESH_CAPTURE_AT-th mesh draw (default the 1st), as the CPU sees it: each constant
+            // bank through stage_cbuf_word (as the program reads it) and each storage buffer its banks name, from guest memory, 8 MB
+            // of one at most. Files <folder>/s<stage>_c<bank>.bin and s<stage>_sb<n>.bin, a log line for each: a probe on the PC
+            // or the console then draws the program with them.
+            static const uint64_t want = getenv("RX_VK_MESH_CAPTURE") ? strtoull(getenv("RX_VK_MESH_CAPTURE"), nullptr, 16) : 0;
+            static const int at = getenv("RX_VK_MESH_CAPTURE_AT") ? std::max(1, atoi(getenv("RX_VK_MESH_CAPTURE_AT"))) : 1;
+            static std::atomic<int> seen{0};
+            if (want && p.key == want && ++seen == at) {
+                const char* dir = getenv("RX_VK_MESH_CAPTURE_DIR") ? getenv("RX_VK_MESH_CAPTURE_DIR") : ".";
+                auto save = [&](const char* name, const void* data, size_t n) {
+                    char path[512];
+                    snprintf(path, sizeof path, "%s/%s", dir, name);
+                    FILE* f = fopen(path, "wb");
+                    const size_t done = f ? fwrite(data, 1, n, f) : 0;
+                    if (f) fclose(f);
+                    return done == n;
+                };
+                uint32_t rec[16]{};
+                if (d.indirect) host->gpu_read(d.indirect, rec, sizeof rec);
+                logf("vk: mesh capture prog %016llx frame %llu draw %d: indirect %#llx max %d stride %d, its words %u %u %u %u %u %u %u %u", (unsigned long long)p.key,
+                     (unsigned long long)texture_frame_no(), at, (unsigned long long)d.indirect, d.max, d.stride, rec[0], rec[1], rec[2], rec[3], rec[4], rec[5], rec[6], rec[7]);
+                std::vector<uint8_t> buf;
+                int sti = 0;
+                for (const Stage& st : p.stages) {
+                    char name[96];
+                    for (const auto& c : st.info.constant_buffer_descriptors)
+                        for (uint32_t k = 0; k < c.count; k++) {
+                            const uint32_t index = c.index + k;
+                            const uint32_t used = index < Shader::Info::MAX_CBUFS ? st.info.constant_buffer_used_sizes[index] : 0;
+                            const uint32_t n = std::clamp<uint32_t>((used + 15) & ~15u, 0x1000, 0x10000);
+                            buf.resize(n);
+                            for (uint32_t off = 0; off < n; off += 4) {
+                                const uint32_t w = stage_cbuf_word(s, st, index, off);
+                                std::memcpy(buf.data() + off, &w, 4);
+                            }
+                            snprintf(name, sizeof name, "s%d_c%u.bin", sti, index);
+                            const bool ok = save(name, buf.data(), n);
+                            logf("vk: mesh capture   stage %d (nvn %d) bank c%u: used %#x, %#x bytes %s", sti, st.nvn_stage, index, used, n, ok ? "written" : "NOT written");
+                        }
+                    int sb = 0;
+                    for (const auto& sd : st.info.storage_buffers_descriptors)
+                        for (uint32_t k = 0; k < sd.count; k++, sb++) {
+                            const uint32_t off = sd.cbuf_offset + k * 16;
+                            const uint64_t addr = stage_cbuf_word(s, st, sd.cbuf_index, off) | (uint64_t)stage_cbuf_word(s, st, sd.cbuf_index, off + 4) << 32;
+                            const uint64_t size = stage_cbuf_word(s, st, sd.cbuf_index, off + 8);
+                            uint64_t n = size ? size : 1ull << 20;
+                            if (const uint64_t end = addr && host->gpu_guest(addr) ? gpu_pool_end(addr) : 0; end > addr) n = std::min(n, end - addr);
+                            else n = 0;
+                            n = std::min<uint64_t>(n, 8ull << 20);
+                            buf.assign((size_t)n, 0);
+                            const int got = n ? host->gpu_read(addr, buf.data(), n) : -1;
+                            snprintf(name, sizeof name, "s%d_sb%d.bin", sti, sb);
+                            const bool ok = n && save(name, buf.data(), (size_t)n);
+                            logf("vk: mesh capture   stage %d storage %d (c%u+%#x, written %d): guest %#llx size %#llx, %#llx bytes read (%d) %s", sti, sb, sd.cbuf_index,
+                                 off, (int)sd.is_written, (unsigned long long)addr, (unsigned long long)size, (unsigned long long)n, got, ok ? "written" : "NOT written");
+                        }
+                    sti++;
                 }
             }
         }
@@ -12697,6 +13236,11 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
         const uint32_t unit = d.itype == 0 ? 1 : d.itype == 1 ? 2 : 4;
         uint32_t first_index = 0;
         BufferRef ib;
+        // (ps5, lot 67: RX_VK_INDEX_FIRST, draw_lean.h) the index buffer bound at its buffer's start and the offset given as the draw's
+        // firstIndex: the GPU reads the same indices (bound offset + firstIndex * size, and as far as the buffer's end either way),
+        // and the next draw whose indices are in the same pool finds it bound (bind_index). Not a whole number of indices, or past
+        // a 32-bit firstIndex: bound at the offset, as before
+        uint32_t first_index = 0;
         {
             FINE_SCOPE(FT_VERTEX);
             ib = gpu_buffer_bind(d.ibuf, (uint64_t)std::max(d.count, 1) * unit, false);
@@ -12791,6 +13335,7 @@ bool movie_upscale(VkCommandBuffer cmd, uint32_t in_handle, uint32_t out_handle,
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
     vkCmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 2, w);
     vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 8, size);
+    gt_note(gt::HOST_DISPATCH, 0, 0, 0, (size[0] + 7) / 8, (size[1] + 7) / 8, 1);
     vkCmdDispatch(cmd, (size[0] + 7) / 8, (size[1] + 7) / 8, 1);
     descriptors_disturbed();
     return true;
@@ -13027,6 +13572,7 @@ bool upscale_stub(VkCommandBuffer cmd, const NvnState& s, uint64_t key) {
     bl.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     bl.srcOffsets[1] = {(int32_t)src->width, (int32_t)src->height, 1};
     bl.dstOffsets[1] = {(int32_t)dst->width, (int32_t)dst->height, 1};
+    gt_note_tex(gt::BLIT_STUB, *dst);
     vkCmdBlitImage(cmd, src->image, VK_IMAGE_LAYOUT_GENERAL, dst->image, VK_IMAGE_LAYOUT_GENERAL, 1, &bl, VK_FILTER_LINEAR);
     full_barrier(cmd);
     texture_written(dst);
@@ -13285,6 +13831,7 @@ static bool typed_upscale(VkCommandBuffer cmd, VkImageView input_view, VkImageVi
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
     vkCmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 3, w);
     vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 12, size);
+    gt_note(gt::HOST_DISPATCH, 0, 0, 0, (size[0] + 7) / 8, (size[1] + 7) / 8, 1);
     vkCmdDispatch(cmd, (size[0] + 7) / 8, (size[1] + 7) / 8, 1);
     descriptors_disturbed();   // (the program's own pushes are gone from the bind point)
     if (temporal) probe_image(cmd, out, level, 0, key, 't');
@@ -13876,14 +14423,14 @@ bool warm_libraries(void (*progress)(size_t done, size_t total)) {
             done++;
         }
     };
-    std::vector<std::thread> threads;
+    std::vector<CompileThread> threads;   // (ps5: compile threads, vk_internal.h)
     for (unsigned i = 0; i < std::clamp(half_cpus(), 1u, 32u); i++) threads.emplace_back(worker);
     while (done.load() < total && !prepare_stopped()) {
         if (progress) progress(done.load(), total);
         Sleep(100);
         if (next.load() >= total + threads.size()) break;
     }
-    for (std::thread& t : threads) t.join();
+    for (CompileThread& t : threads) t.join();
     if (prepare_stopped()) {   // (what was built is in the driver's cache: the next start goes through those quickly)
         logf("vk: the stage libraries stopped at %zu of %zu programs (the window was closed): the next start makes them again",
              done.load(), total);
@@ -14165,7 +14712,7 @@ bool prepare_run(void (*progress)(size_t done, size_t total), bool background, b
             done++, work++, steps.step(i);
         }
     };
-    std::vector<std::thread> threads;
+    std::vector<CompileThread> threads;   // (ps5: compile threads, vk_internal.h)
     const unsigned cpus = usable_cpus();
     // (in play: a quarter of the CPUs, two to four, the game's own threads before them)
     // (device_policy.h program_workers_in_play; and never more than the process may use now)
@@ -14242,7 +14789,7 @@ void state_list_run() {
     state_list_prepare(nullptr, true);
 }
 void prepare_background() {
-    std::thread([] {
+    CompileThread([] {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_IDLE);
         Sleep(20000);   // (past the title screen's own loading)
         logf("vk: an update: the shaders not met yet are translated in play, behind the game");
@@ -14653,6 +15200,10 @@ void precompile_at_create(void (*progress)(size_t done, size_t total)) {
 /// noted pipeline in our cache and compiled none ("not written: nothing new since it was read"); a Radeon 780M, an RX 7600 and
 /// an Arc B580 the same
 bool notes_lost_by_driver() {
+#ifdef __PROSPERO__   // (ps5, Grapnel: not asked unless RX_VK_COLD_CHECK=1: no pipeline build before the title the console did not ask for)
+    static const bool cold_off = !(getenv("RX_VK_COLD_CHECK") && atoi(getenv("RX_VK_COLD_CHECK")) != 0);
+    if (cold_off) return false;
+#endif
     if (!dev.vk13.pipelineCreationCacheControl) return false;
     constexpr size_t kSample = 48;
     const std::vector<NoteRef> refs = start_note_refs(false);
@@ -14894,7 +15445,7 @@ void precompile_run(void (*progress)(size_t done, size_t total)) {
             pre->done++;
         }
     };
-    std::vector<std::thread> threads;
+    std::vector<CompileThread> threads;   // (ps5: compile threads, vk_internal.h)
     const unsigned cpus = usable_cpus();
     const unsigned workers = prepare_pipeline_threads(std::min(cpus, 64u), "the precompile");
     for (unsigned i = 0; i < workers; i++) threads.emplace_back(worker);
@@ -14938,9 +15489,9 @@ void precompile_run(void (*progress)(size_t done, size_t total)) {
     };
     if (gone_on) {
         compute_counts();   // (as far as they got: the stragglers go on)
-        for (std::thread& t : threads) t.detach();
+        for (CompileThread& t : threads) t.detach();
     } else {
-        for (std::thread& t : threads) t.join();
+        for (CompileThread& t : threads) t.join();
         compute_counts();
         // (the last count: the workers can finish between two polls of the loop above, and the next line the builder gets is the cache's save)
         if (progress && !prepare_stopped()) progress(pre->done.load(), total);
@@ -15237,7 +15788,7 @@ void predict_run(void (*progress)(size_t done, size_t total)) {
     };
     // (the driver's faults before this run's workers start: one in their first milliseconds counts as this run's, below)
     const int faults_before = driver_faults();
-    std::vector<std::thread> threads;
+    std::vector<CompileThread> threads;   // (ps5: compile threads, vk_internal.h)
     const unsigned cpus = usable_cpus();
     const unsigned workers = prepare_pipeline_threads(std::min(cpus, 64u), "the predicted pipelines");
     for (unsigned i = 0; i < workers; i++) threads.emplace_back(worker);
@@ -15271,9 +15822,9 @@ void predict_run(void (*progress)(size_t done, size_t total)) {
         }
     }
     if (gone_on) {
-        for (std::thread& t : threads) t.detach();
+        for (CompileThread& t : threads) t.detach();
     } else {
-        for (std::thread& t : threads) t.join();
+        for (CompileThread& t : threads) t.join();
     }
     if (progress) progress(gone_on ? predicted_n : done.load(), predicted_n);
     const double all_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -15561,6 +16112,809 @@ void predicted_check() {
              kept, asked, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(),
              asked && !kept ? ": none, so the predicted pipelines are compiled when first drawn on this driver" : "");
     }).detach();
+}
+
+/// (ps5, lot 69) The launch screen's check with the driver (vk_launcher.cpp: its Shaders page, when the player asks, never by
+/// itself, and before the game's first instruction): up to `want` of the pipelines play noted (longshot_pipelines.bin), spread
+/// evenly over the file, asked of the driver without a compile, as predicted_check asks its sample (an empty scratch pipeline
+/// cache: what is found is the driver's own disk cache's). Returns how many it had; *asked how many were asked; -1 when
+/// nothing can be asked (no notes of this build's stamp, or no pipelineCreationCacheControl, without which the ask would
+/// compile). Each program is borrowed from the program cache and let go after (program_cache_borrow); the pipelines made are
+/// destroyed at once. On the calling thread (driver_cache_only and driver_ask_cache are its own)
+int launcher_driver_check(int want, size_t* asked) {
+    *asked = 0;
+    if (!dev.vk13.pipelineCreationCacheControl || want <= 0) return -1;
+    std::vector<PipeNote> sample;
+    if (FILE* f = fopen(pipe_notes_path().c_str(), "rb")) {
+        uint64_t head[2]{};
+        if (fread(head, 8, 2, f) == 2 && head[0] == program_cache_stamp() && head[1] == sizeof(PipeNote)) {
+            _fseeki64(f, 0, SEEK_END);
+            const int64_t n = (_ftelli64(f) - 16) / (int64_t)sizeof(PipeNote);
+            const int64_t take = std::min<int64_t>(n, want);
+            for (int64_t i = 0; i < take; i++) {
+                PipeNote note;
+                _fseeki64(f, 16 + (i * n / take) * (int64_t)sizeof(PipeNote), SEEK_SET);
+                if (fread(&note, sizeof note, 1, f) == 1) sample.push_back(note);
+            }
+        }
+        fclose(f);
+    }
+    if (sample.empty()) return -1;
+    VkPipelineCacheCreateInfo ci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+    VkPipelineCache scratch = VK_NULL_HANDLE;
+    if (vkCreatePipelineCache(dev.device, &ci, nullptr, &scratch) != VK_SUCCESS) scratch = VK_NULL_HANDLE;
+    driver_cache_only = true, driver_ask_cache = scratch;
+    int kept = 0;
+    for (const PipeNote& n : sample)
+        program_cache_borrow(n.prog, [&](Program& p) {
+            if (p.variant != n.variant) return;
+            ensure_layout(p);
+            bool cold = false;
+            const VkPipeline pl = build_graphics(p, n.s, note_targets(n), pipeline_topology(p, (VkPrimitiveTopology)n.topo), -1, &cold);
+            (*asked)++;
+            if (pl) kept++, vkDestroyPipeline(dev.device, pl, nullptr);
+        });
+    driver_cache_only = false, driver_ask_cache = VK_NULL_HANDLE;
+    if (scratch) vkDestroyPipelineCache(dev.device, scratch, nullptr);
+    return kept;
+}
+
+// ---- (ps5, lot 82) The console's own shader preparation, before its first game: HOOKSHOT_PS5_PREPARE=1 in hookshot_env.txt, started
+// from the launch screen's Shaders page (vk_launcher.cpp). console_prepare.h has its rules and why; this is the work. The PC's
+// preparation (prepare_run, predict_run, precompile_run: upstream's "prepare", #2032, #2323) writes every translated program into
+// the program cache (6.9 GB on a PC), keeps the noted pipelines alive for play and the predicted notes in memory, on every CPU:
+// on a console title, whose heap gives nothing back, none of that. Here, for the driver's own disk cache alone (the PS5 driver's
+// radv-shader-cache in the title's folder), one item at a time on each of HOOKSHOT_PS5_PREPARE_WORKERS (6) compile threads:
+//   1. each mesh program of the census (hookshot_shaders.bin), translated as play translates it on the console (the compute
+//      fallback), its fallback's compute pipelines built through fallback_compute_pipelines (play's own path) and let go;
+//   2. each compute program of the census with its texture variants (seed_compute, up to 64), each pipeline built as a dispatch
+//      builds it (compute_pipeline_info, cached_compute) and let go;
+//   3. the pipelines of the state lists (the shipped list beside the game, HOOKSHOT_PS5_PREPARE_SHIPPED for another; with
+//      HOOKSHOT_PS5_PREPARE_OWN=1 the console's own list too), grouped by program: the program translated, each record's variant
+//      made (seed_variant_of, seed_plain_of), each pipeline built as a draw builds it (build_graphics for the driver's cache alone,
+//      with the program's topology for a mesh fallback, whose variant's compute pipelines are built too) and let go; the
+//      program and its variants let go.
+// Nothing into the program cache (RX_VK_NO_PROGRAM_CACHE=1 for this start: disk_init reads it once, so the preparation runs before
+// anything opens that cache), nothing into ours (pcache is not made before play on the console: cached_compute and build_graphics
+// then hand the driver no cache, and it keeps its pipelines on disk alone, holding weak references in memory). A program
+// RX_VK_SKIP_FILE names is left out, as play leaves it out. The free direct memory is read before each item (console_prep::gate);
+// the progress file (hookshot_prepare.txt in the driver's cache folder: a new folder is a new preparation) every 2 s; a stall of
+// HOOKSHOT_PS5_PREPARE_STALL_S (300; on a PC 900) with nothing finished stops it, the items under way struck. At the end the driver's files are
+// let settle (Mesa writes them behind), then the screen has the title started again with a heap of its own ----
+#if defined(__PROSPERO__)
+extern "C" int hos_ps5_memory_free(uint64_t* direct_mb, uint64_t* flexible_mb, uint64_t* largest_mb);
+#endif
+namespace {
+namespace CP = console_prep;
+constexpr uint64_t kPrepRecipe = 1;   // (what the items are: counted up when they change, so that a finished one is made again)
+struct ConsolePrep {
+    CP::Plan plan;
+    std::vector<uint32_t> mesh, compute;           // (census programs)
+    std::vector<StateRec> recs;                    // (the lists' records, grouped by program)
+    std::vector<std::pair<size_t, size_t>> groups; // (first record, count)
+    std::vector<double> weight;                    // (each item's, console_prep::weight)
+    double units = 0;                              // (their sum)
+    uint64_t stamp = 0;
+    size_t shipped = 0, own = 0, extra = 0, twice = 0;
+    size_t census_programs = 0, mesh_task = 0;
+    unsigned workers = 4;
+    std::string lists_said;
+};
+/// Per census program: 1 compute, 2 mesh, 6 a mesh program with a task stage, 0 the others; read from the stage heads alone (the
+/// census's layout: vk_shader.cpp seed_open). *bytes: the census's size, *head: a hash of its first 64 KiB
+std::vector<uint8_t> census_kinds(const std::string& path, uint64_t* bytes, uint64_t* head) {
+    std::vector<uint8_t> out;
+    FILE* f = fopen(path.c_str(), "rb");
+    if (!f) return out;
+    setvbuf(f, nullptr, _IOFBF, 512);   // (heads 20 bytes each, ~12 KB apart: small reads, not a buffer's worth each)
+    char magic[8];
+    uint32_t np = 0, ns = 0;
+    bool ok = fread(magic, 8, 1, f) == 1 && !memcmp(magic, "HKSEED01", 8) && fread(&np, 4, 1, f) == 1 && fread(&ns, 4, 1, f) == 1 &&
+              ns < (1u << 24) && np < (1u << 24);
+    std::vector<uint8_t> kind(ok ? ns : 0);
+    for (uint32_t i = 0; ok && i < ns; i++) {
+        uint8_t h[20];
+        uint32_t st = 0, cs = 0, by = 0;
+        ok = fread(h, 20, 1, f) == 1;
+        std::memcpy(&st, h + 8, 4), std::memcpy(&cs, h + 12, 4), std::memcpy(&by, h + 16, 4);
+        kind[i] = (uint8_t)(st & 7);
+        ok = ok && _fseeki64(f, (int64_t)cs + by, SEEK_CUR) == 0;
+    }
+    out.resize(ok ? np : 0);
+    std::vector<uint32_t> idx;
+    for (uint32_t i = 0; ok && i < np; i++) {
+        uint32_t n = 0;
+        ok = fread(&n, 4, 1, f) == 1 && n <= 64;
+        idx.resize(n);
+        ok = ok && (!n || fread(idx.data(), 4, n, f) == n);
+        uint8_t k = 0;
+        for (uint32_t j = 0; ok && j < n; j++) {
+            if (idx[j] >= ns) { ok = false; break; }
+            const uint8_t s = kind[idx[j]];
+            k |= s == 5 ? 1 : s == 7 ? 2 : s == 6 ? 4 : 0;
+        }
+        if (ok) out[i] = (k & 1) ? 1 : (k & 2) ? (uint8_t)(k & 6) : 0;
+    }
+    if (ok && bytes) {
+        _fseeki64(f, 0, SEEK_END);
+        *bytes = (uint64_t)_ftelli64(f);
+    }
+    if (ok && head) {
+        _fseeki64(f, 0, SEEK_SET);
+        std::vector<uint8_t> b(64 << 10);
+        const size_t n = fread(b.data(), 1, b.size(), f);
+        uint64_t h = 0xCBF29CE484222325ull;
+        for (size_t i = 0; i < n; i++) h = (h ^ b[i]) * 1099511628211ull;
+        *head = h;
+    }
+    fclose(f);
+    if (!ok) out.clear();
+    return out;
+}
+/// A file's bytes hashed eight at a time (a list: tens of MB), and its size; 0 when it is not there
+uint64_t file_hash(const std::string& path, uint64_t* size) {
+    *size = 0;
+    FILE* f = fopen(path.c_str(), "rb");
+    if (!f) return 0;
+    uint64_t h = 0x9E3779B185EBCA87ull;
+    std::vector<uint64_t> b(1 << 17);
+    for (size_t n; (n = fread(b.data(), 1, b.size() * 8, f)) > 0;) {
+        *size += n;
+        const size_t words = (n + 7) / 8;
+        if (n % 8) std::memset((char*)b.data() + n, 0, words * 8 - n);
+        for (size_t i = 0; i < words; i++) h = (h ^ b[i]) * 0xC2B2AE3D27D4EB4Full, h ^= h >> 29;
+    }
+    fclose(f);
+    return mix(h, *size);
+}
+/// The program a state record is translated as (state_list_prepare's grouping): its stages, mesh or not, colour and input types
+uint64_t prep_program_hash(const StateRec& r) {
+    uint64_t h = 0xCBF29CE484222325ull;
+    const auto add = [&h](const void* d, size_t n) {
+        for (size_t k = 0; k < n; k++) h = (h ^ ((const uint8_t*)d)[k]) * 1099511628211ull;
+    };
+    add(r.code, sizeof r.code), add(&r.mesh, 4), add(r.color_types, 8);
+    for (int k = 0; k < 16; k++) {
+        const uint8_t t = (uint8_t)attribute_type_of(r.vattr[k]);
+        add(&t, 1);
+    }
+    return h;
+}
+/// The draw state a record's pipeline is built with, as state_list_prepare makes it
+void prep_state_of(const StateRec& r, NvnState& s, Targets& at) {
+    s = NvnState{};
+    for (int k = 0; k < 16; k++) s.vattr[k] = r.vattr[k], s.vstream[k].stride = r.stride[k], s.vstream[k].divisor = r.divisor[k];
+    s.nvattr = (int)r.nvattr;
+    for (int k = 0; k < 8; k++) std::memcpy(&s.blend[k], &r.blend[k], 8);
+    s.color.blend_en = r.blend_en, s.chmask.mask = r.chmask, s.poly.mode = r.poly_mode;
+    s.depth_clamp = r.depth_clamp != 0, s.ms.a2c = (uint8_t)r.a2c;
+    at = Targets{};
+    at.n = (int)r.n, at.samples = (VkSampleCountFlagBits)r.samples, at.depth_format = (VkFormat)r.depth_format;
+    at.depth = r.has_depth ? (Texture*)1 : nullptr;   // (never read through: whether there is one)
+    for (int k = 0; k < 8; k++) at.color_format[k] = (VkFormat)r.color_format[k];
+}
+/// A program's Vulkan objects let go (its modules, its layouts): what is left of it is a few kilobytes of facts
+void prep_release(Program& p) {
+    for (Stage& st : p.stages)
+        if (st.module) vkDestroyShaderModule(dev.device, st.module, nullptr), st.module = VK_NULL_HANDLE;
+    if (p.layout) vkDestroyPipelineLayout(dev.device, p.layout, nullptr), p.layout = VK_NULL_HANDLE;
+    if (p.set_layout) vkDestroyDescriptorSetLayout(dev.device, p.set_layout, nullptr), p.set_layout = VK_NULL_HANDLE;
+    p.binding_types.clear();
+}
+/// Free direct memory now in MiB; on a PC (the Grapnel builder's preparation, RX_VK_CONSOLE_PREPARE_RUN=1), the memory the system
+/// can give without swapping (Linux's MemAvailable, Windows' available physical memory). -1: not known, the gate then lets every
+/// worker work
+int64_t prep_free_mb() {
+#if defined(__PROSPERO__)
+    uint64_t direct = 0, flexible = 0, largest = 0;
+    if (hos_ps5_memory_free(&direct, &flexible, &largest)) return (int64_t)direct;
+#elif defined(_WIN32)
+    MEMORYSTATUSEX m{sizeof m};
+    if (GlobalMemoryStatusEx(&m)) return (int64_t)(m.ullAvailPhys >> 20);
+#elif defined(__linux__)
+    if (FILE* f = fopen("/proc/meminfo", "r")) {
+        char line[160];
+        long long kb = -1;
+        while (fgets(line, sizeof line, f))
+            if (sscanf(line, "MemAvailable: %lld kB", &kb) == 1) break;
+        fclose(f);
+        if (kb >= 0) return kb >> 10;
+    }
+#endif
+    return -1;
+}
+/// The compile threads a preparation may have: the console's 8 at most (its six cores and a half for the title); a PC's builder
+/// gives every core (the gate keeps their memory)
+#if defined(__PROSPERO__)
+constexpr int64_t kPrepMaxWorkers = 8;
+#else
+constexpr int64_t kPrepMaxWorkers = 64;
+#endif
+int64_t env_int(const char* name, int64_t fallback) {
+    const char* e = getenv(name);
+    return e && *e ? atoll(e) : fallback;
+}
+/// The progress file: in the driver's cache folder (a new or emptied folder is a new preparation; a test console's folder named
+/// by MESA_SHADER_CACHE_DIR keeps its own), else beside the game
+std::string prep_progress_path() {
+    const char* dir = getenv("MESA_SHADER_CACHE_DIR");
+    if (dir && *dir) return std::string(dir) + "/hookshot_prepare.txt";
+    return cache_path("longshot_prepare_progress.txt");
+}
+CP::Progress prep_read() {
+    CP::Progress p;
+    std::string text;
+    if (FILE* f = fopen(prep_progress_path().c_str(), "rb")) {
+        char b[4096];
+        for (size_t n; (n = fread(b, 1, sizeof b, f)) > 0 && text.size() < (1u << 20);) text.append(b, n);
+        fclose(f);
+    }
+    if (!text.empty() && !CP::parse(text, &p)) p = CP::Progress{};
+    return p;
+}
+bool prep_write(const CP::Progress& p) {
+    const std::string path = prep_progress_path(), tmp = path + ".tmp", text = CP::format(p);
+    FILE* f = fopen(tmp.c_str(), "wb");
+    if (!f) return false;
+    const bool ok = fwrite(text.data(), 1, text.size(), f) == text.size() && fflush(f) == 0;
+    fclose(f);
+    if (!ok) return remove(tmp.c_str()), false;
+    remove(path.c_str());   // (rename over a file is not every system's: the console's /data took it, an old file goes first)
+    return rename(tmp.c_str(), path.c_str()) == 0;
+}
+/// The driver's part of the stamp: its pipeline cache UUID (the driver's build ID) and whether mesh programs take the fallback
+uint64_t prep_driver_id() {
+    uint64_t uuid[2]{};
+    std::memcpy(uuid, dev.props.pipelineCacheUUID, sizeof uuid);
+    return mix(mix(mix(0x51ED270B27C4E7F3ull, uuid[0]), uuid[1]), (uint64_t)dev.mesh_fallback | (uint64_t)dev.mesh_shader << 1) | 1;
+}
+std::string prep_shipped_path() {
+    const char* shipped = getenv("HOOKSHOT_PS5_PREPARE_SHIPPED");
+    return shipped && *shipped ? shipped : state_list_path("longshot_pipeline_states_shipped.bin");
+}
+/// The census, the lists, the progress file and the stamp of what a finished run made: the translator, the driver (its
+/// cache UUID is its build ID), the census, the lists, the mesh fallback, the recipe. Nothing translated of what a finished run made: the translator, the driver (its
+/// cache UUID is its build ID), the census, the lists, the mesh fallback, the recipe. Nothing translated
+bool prep_load(ConsolePrep& cp, std::string* why) {
+    uint64_t census_bytes = 0, census_head = 0;
+    const std::vector<uint8_t> kinds = census_kinds(seed_path(), &census_bytes, &census_head);
+    if (kinds.empty()) return *why = seed_path() + " is not there, or not a shader census (the builder makes it from the game)", false;
+    cp.census_programs = kinds.size();
+    for (uint32_t i = 0; i < (uint32_t)kinds.size(); i++) {
+        if (kinds[i] == 1) cp.compute.push_back(i);
+        else if (kinds[i] & 2) cp.mesh.push_back(i), cp.mesh_task += (kinds[i] & 4) != 0;
+    }
+    std::unordered_set<uint64_t> seen;
+    uint64_t lists = 0;
+    char said[512] = "";
+    const auto take = [&](const std::string& path, size_t* count, bool stamped) {
+        int version = 0;
+        const std::vector<StateRec> recs = state_list_read(path, &version);
+        uint64_t size = 0;
+        if (stamped) lists = mix(mix(lists, file_hash(path, &size)), (uint64_t)version);
+        for (const StateRec& r : recs)
+            if (seen.insert(state_hash(r)).second) cp.recs.push_back(r), (*count)++;
+            else cp.twice++;
+        const size_t at = strlen(said);
+        snprintf(said + at, sizeof said - at, "%s%s %zu (version %d)", at ? ", " : "", path.c_str(), recs.size(), version);
+    };
+    take(prep_shipped_path(), &cp.shipped, true);
+    if (const char* extra = getenv("HOOKSHOT_PS5_PREPARE_LISTS"))   // (a test's lists, comma separated)
+        for (const char* q = extra; *q;) {
+            const char* e = strchr(q, ',');
+            const std::string one = e ? std::string(q, e) : std::string(q);
+            if (!one.empty()) take(one, &cp.extra, true);
+            q = e ? e + 1 : q + strlen(q);
+        }
+    // (the console's own list grows at every play: in the stamp it would start a finished preparation again after each one. Off by
+    // default: what it names, play compiled already, into the same driver cache)
+    static const bool own = env_on("HOOKSHOT_PS5_PREPARE_OWN");
+    if (own)
+        for (const char* name : {"longshot_pipeline_states.bin", "longshot_pipeline_states_v1.bin"}) take(state_list_path(name), &cp.own, false);
+    cp.lists_said = said;
+    // (grouped by program, in the lists' order of first appearance: the tour's first, as the merge has it)
+    std::vector<std::pair<uint64_t, uint32_t>> order(cp.recs.size());
+    std::unordered_map<uint64_t, uint32_t> first_seen;
+    for (size_t i = 0; i < cp.recs.size(); i++) {
+        const uint64_t h = prep_program_hash(cp.recs[i]);
+        const auto it = first_seen.emplace(h, (uint32_t)first_seen.size()).first;
+        order[i] = {it->second, (uint32_t)i};
+    }
+    std::stable_sort(order.begin(), order.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    std::vector<StateRec> sorted(cp.recs.size());
+    for (size_t i = 0; i < order.size(); i++) {
+        sorted[i] = cp.recs[order[i].second];
+        if (!i || order[i].first != order[i - 1].first) cp.groups.push_back({i, 0});
+        cp.groups.back().second++;
+    }
+    cp.recs = std::move(sorted);
+    cp.plan.mesh = cp.mesh.size(), cp.plan.compute = cp.compute.size(), cp.plan.groups = cp.groups.size(), cp.plan.records = cp.recs.size();
+    cp.weight.resize(cp.plan.total());
+    for (size_t i = 0; i < cp.weight.size(); i++) {
+        const size_t g = i >= cp.plan.mesh + cp.plan.compute ? cp.groups[i - cp.plan.mesh - cp.plan.compute].second : 0;
+        cp.units += cp.weight[i] = CP::weight(cp.plan, i, g);
+    }
+    cp.workers = (unsigned)std::clamp<int64_t>(env_int("HOOKSHOT_PS5_PREPARE_WORKERS", 6), 1, kPrepMaxWorkers);
+    uint64_t h = mix(program_cache_stamp(), census_bytes);
+    h = mix(mix(h, census_head), mix((uint64_t)kinds.size(), lists));
+    h = mix(mix(h, prep_driver_id()), mix((uint64_t)own, kPrepRecipe));
+    cp.stamp = h | 1;   // (never 0: 0 is "none")
+    return true;
+}
+// (the run's state, shared with the screen: the view under view_mu)
+struct PrepRun {
+    ConsolePrep cp;
+    bool loaded = false;
+    std::mutex view_mu;
+    ConsolePrepView view;
+    std::atomic<bool> stop{false}, running{false};
+    CompileThread* boss = nullptr;
+};
+PrepRun& prep_run() {
+    static PrepRun* r = new PrepRun;   // (never freed: a stuck worker may still hold it when the title starts again)
+    return *r;
+}
+std::mutex prep_load_mu;
+bool prep_loaded(std::string* why) {
+    std::lock_guard lk(prep_load_mu);
+    PrepRun& r = prep_run();
+    if (!r.loaded) {
+        r.cp = ConsolePrep{};
+        if (!prep_load(r.cp, why)) return false;
+        r.loaded = true;
+    }
+    return true;
+}
+void prep_view_set(const std::function<void(ConsolePrepView&)>& fn) {
+    PrepRun& r = prep_run();
+    std::lock_guard lk(r.view_mu);
+    fn(r.view);
+}
+
+/// The preparation, on the boss thread: the workers, the saves, the end
+void prep_work(bool force) {
+    using clock = std::chrono::steady_clock;
+    PrepRun& run = prep_run();
+    ConsolePrep& cp = run.cp;
+    const auto t0 = clock::now();
+    prep_view_set([](ConsolePrepView& v) { v = ConsolePrepView{}, v.phase = 1; });
+    std::string why;
+    const bool loaded = prep_loaded(&why);
+    const double load_s = std::chrono::duration<double>(clock::now() - t0).count();
+    const size_t census = loaded ? seed_open() : 0;
+    const double open_s = std::chrono::duration<double>(clock::now() - t0).count() - load_s;
+    const size_t total = cp.plan.total();
+    if (!census || !total) {
+        logf("vk: prepare: %s: nothing prepared", !loaded ? why.c_str() : (seed_path() + ": the census did not open").c_str());
+        prep_view_set([](ConsolePrepView& v) { v.phase = 4, v.end = (int)CP::End::kNothing; });
+        run.running = false;
+        return;
+    }
+    const unsigned workers = cp.workers;
+    CP::Progress pf = prep_read();
+    const CP::Resume rs = CP::resume(pf, cp.stamp, total, workers, force);
+    for (size_t i : rs.newly_skipped) logf("vk: prepare: item %zu was being built when two starts in a row ended: left to play", i);
+    const size_t start = rs.from;
+    prep_write(pf);   // (at once: a start that ends before the first save still counts as one that got nowhere)
+    const double units_before = pf.units, seconds_before = pf.seconds;
+    // (the work done before this start, by the items' weights: the bar's part that is done already)
+    double units_done0 = 0;
+    for (size_t i = 0; i < total; i++)
+        if (i < start || CP::has(pf.skip, i)) units_done0 += cp.weight[i];
+    CP::Gate gate;
+    int stall_default_s = 300;
+#if !defined(__PROSPERO__)
+    // (a PC, the builder's preparation: one worker per 512 MiB above the floor (a heavy compute program's compile takes ~500,
+    // build/cache-pilote), at least one; nothing stops for memory, since a new start frees little on a PC, the memory being the
+    // system's and its other programs': what has no room waits for the others' end and is taken alone (CP::Gate::restart_frees).
+    // A floor of 1 GiB for the system. A player's PC with 3.5 GB available, 25/11/2026: under the console's 2 GiB floor and 3 GiB
+    // of mesh room, every start stopped at item 0 until the builder gave up (exit 13). And 15 minutes with nothing finished
+    // before a stall, not 5: a program taken alone on a PC short of memory may compile through the page file (the heaviest mesh
+    // program, ~2.7 GiB, takes ~12 s alone with room, notes-agents/preparation-premier-lancement.md))
+    gate.restart_frees = false;
+    gate.floor_mb = 1024;
+    stall_default_s = 900;
+#endif
+    gate.floor_mb = env_int("HOOKSHOT_PS5_PREPARE_MIN_FREE_MB", gate.floor_mb);
+    static const int slow_ms = (int)env_int("HOOKSHOT_PS5_PREPARE_SLOW_MS", 1000);
+    static const int stall_s = (int)env_int("HOOKSHOT_PS5_PREPARE_STALL_S", stall_default_s);
+    const int64_t free0 = prep_free_mb();
+    const double planned_s = CP::estimate_s(cp.plan, workers);
+    logf("vk: prepare: the console's own preparation (%s): %zu census programs (%zu mesh, %zu of them with a task stage; %zu compute), "
+         "%zu pipeline records in %zu programs (%zu shipped, %zu more lists, %zu of this console's play, %zu twice: %s); %zu items, "
+         "from item %zu (%s)%s; %u workers; %lld MiB free (%s %lld); the lists and the census's heads read in %.1f s, "
+         "the census in %.1f s; first estimate %s",
+         rs.fresh ? "from the start" : "going on", cp.census_programs, cp.mesh.size(), cp.mesh_task, cp.compute.size(), cp.recs.size(),
+         cp.groups.size(), cp.shipped, cp.extra, cp.own, cp.twice, cp.lists_said.c_str(), total, start, rs.why,
+         pf.skip.empty() ? "" : ", some left to play", workers, (long long)free0,
+         gate.restart_frees ? "nothing taken under" : "one at a time under", (long long)gate.floor_mb, load_s, open_s,
+         CP::duration_text(planned_s).c_str());
+    std::vector<std::atomic<uint8_t>> state(total);   // 0 to do, 1 being built, 2 made
+    for (size_t i = 0; i < total; i++) state[i].store(i < start || CP::has(pf.skip, i) ? 2 : 0);
+    std::mutex sched_mu;
+    size_t next = start;
+    unsigned busy = 0, busy_mesh = 0;
+    bool solo_busy = false;   // (an item struck at the last start's end is being built: alone, console_prep::gate)
+    std::atomic<bool> stop{false};
+    std::atomic<CP::End> end{CP::End::kNone};
+    std::atomic<size_t> made_units_x1000{0}, pipelines{0}, finished_items{0};
+    std::atomic<int64_t> last_finish_ms{0};
+    std::atomic<size_t> mesh_programs{0}, mesh_pipes{0}, mesh_failed{0}, cs_programs{0}, cs_variants{0}, cs_failed{0}, cs_capped{0};
+    std::atomic<size_t> g_made{0}, g_same{0}, g_no_variant{0}, g_not_in_census{0}, g_header{0}, g_failed{0}, g_fallback{0};
+    std::atomic<size_t> g_variants{0}, g_fb_pipes{0}, skip_listed{0};
+    std::atomic<int64_t> part_ns[3]{};
+    std::mutex listed_mu;
+    std::unordered_set<uint64_t> listed;
+    const auto steady_now_ms = [] {
+        return (int64_t)std::chrono::duration_cast<std::chrono::milliseconds>(clock::now().time_since_epoch()).count();
+    };
+    last_finish_ms = steady_now_ms();
+    const auto skip_listed_now = [&](uint64_t key) {   // (RX_VK_SKIP_FILE: what play leaves out is not built either)
+        if (!skip_live(key)) return false;
+        std::lock_guard lk(listed_mu);
+        if (listed.insert(key).second) {
+            skip_listed++;
+            if (listed.size() <= 16) logf("vk: prepare: %016llx left out: RX_VK_SKIP_FILE names it", (unsigned long long)key);
+        }
+        return true;
+    };
+    const auto slow = [&](const char* what, uint64_t key, const clock::time_point& since) {
+        const double ms = std::chrono::duration<double, std::milli>(clock::now() - since).count();
+        if (ms >= slow_ms) logf("vk: prepare: %s %016llx: %.0f ms", what, (unsigned long long)key, ms);
+    };
+    // (the progress file: every 2 s from the boss, and from a worker as it begins a struck item)
+    std::mutex save_mu;
+    std::atomic<size_t> low{start};   // (every item before it made or left to play: save's, read by the view)
+    bool stalled = false;
+    std::atomic<int64_t> last_save_ms{0};
+    const auto save = [&](bool final) {
+        std::lock_guard lk(save_mu);
+        last_save_ms = steady_now_ms();
+        size_t at = low.load();
+        while (at < total && state[at].load() == 2) at++;
+        low = at;
+        pf.done = at;
+        pf.inflight.clear();
+        for (size_t i = at; i < total; i++)
+            if (state[i].load() == 1) pf.inflight.push_back(i);
+        pf.finished = final && at >= total;
+        pf.units = units_before + made_units_x1000.load() / 1000.0;
+        pf.units_done = units_done0 + made_units_x1000.load() / 1000.0, pf.units_total = cp.units;
+        pf.translator = program_cache_stamp(), pf.driver = prep_driver_id();
+        pf.seconds = seconds_before + std::chrono::duration<double>(clock::now() - t0).count();
+        // (a stop of its own, for memory or the player, is not a start that got nowhere; a stall is: its items are struck)
+        if (final && (end.load() == CP::End::kMemory || end.load() == CP::End::kPlayer)) pf.started_at = (size_t)-1;
+        if (!prep_write(pf)) {
+            static int told = 0;
+            if (told++ < 3) logf("vk: prepare: the progress file %s could not be written", prep_progress_path().c_str());
+        }
+    };
+    // (one item: a mesh program, a compute program with its variants, or a program of the lists with its pipelines)
+    const auto make_mesh = [&](size_t i) {
+        std::unique_ptr<Program> p = seed_program(cp.mesh[i], 0);
+        if (!p) return;
+        if (!p->failed && p->fallback && !skip_listed_now(p->key)) {
+            ensure_layout(*p);
+            const auto tc = clock::now();
+            if (fallback_compute_pipelines(*p)) {
+                for (VkPipeline& pl : p->fallback_compute)
+                    if (pl) vkDestroyPipeline(dev.device, pl, nullptr), pl = VK_NULL_HANDLE, mesh_pipes++, pipelines++;
+                mesh_programs++;
+            } else {
+                mesh_failed++;
+            }
+            p->fallback_compute.clear();
+            slow("mesh fallback", p->key, tc);
+        }
+        prep_release(*p);
+    };
+    const auto make_compute = [&](size_t i) {
+        const SeedVariants v = seed_compute(cp.compute[i], 64, [&](Program& p) {
+            if (taau_key(p.key) || skip_listed_now(p.key)) return;   // (as a dispatch: the network stood in for, the skip list)
+            ensure_layout(p);
+            VkComputePipelineCreateInfo ci = compute_pipeline_info(p, true);   // (as a dispatch and a load ask for it)
+            VkPipeline pl = VK_NULL_HANDLE;
+            const auto tc = clock::now();
+            if (cached_compute(&ci, &pl) == VK_SUCCESS && pl) vkDestroyPipeline(dev.device, pl, nullptr), pipelines++;
+            else cs_failed++;
+            slow("compute", p.key, tc);
+            prep_release(p);
+        });
+        cs_programs += v.variants != 0, cs_variants += v.variants, cs_capped += v.capped && v.variants;
+    };
+    const auto make_group = [&](size_t g, NvnState& s) {
+        const auto [first, count] = cp.groups[g];
+        const StateRec& r0 = cp.recs[first];
+        if (r0.code[3]) { g_header += count; return; }   // (a header-only stage: not in the census, left to play)
+        uint64_t key = 0;
+        std::unique_ptr<Program> base = seed_program_of(r0.code, r0.mesh != 0, r0.vattr, r0.color_types, &key);
+        if (!key) { g_not_in_census += count; return; }
+        if (skip_listed_now(key)) { if (base) prep_release(*base); return; }
+        const auto plain = [](const StateRec& r) { return !r.variant && !r.nanswers && !r.nquestions; };
+        const Program* plain_made = nullptr;
+        bool plain_tried = false;
+        std::vector<Program*> variants;   // (made for this group: let go at its end)
+        std::unordered_set<uint64_t> built;
+        std::unordered_set<const Program*> fallback_built;
+        for (size_t k = first; k < first + count; k++) {
+            const StateRec& r = cp.recs[k];
+            const Program* use = nullptr;
+            if (base && !base->failed && portable_variant(*base) == r.variant) use = base.get();
+            else if (plain(r)) {
+                if (!plain_tried) {
+                    plain_tried = true;
+                    plain_made = seed_plain_of(r.code, r.mesh != 0, r.vattr, r.color_types);
+                    if (plain_made) variants.push_back(const_cast<Program*>(plain_made)), g_variants++;
+                }
+                use = plain_made;
+            } else {
+                std::vector<uint8_t> questions(r.questions, r.questions + r.nquestions);
+                std::vector<Program::Answer> answers(r.nanswers);
+                for (uint32_t a = 0; a < r.nanswers; a++)
+                    answers[a] = {(uint16_t)(r.answers[a] >> 28), (uint16_t)(r.answers[a] >> 12 & 0xFFFF), (uint8_t)(r.answers[a] & 0xFF),
+                                  (r.answers[a] >> 8 & 1) != 0};
+                use = seed_variant_of(r.code, r.mesh != 0, r.vattr, r.color_types, questions, answers);
+                if (use && std::find(variants.begin(), variants.end(), use) == variants.end())
+                    variants.push_back(const_cast<Program*>(use)), g_variants++;
+                if (use && portable_variant(*use) != r.variant) { g_no_variant++; continue; }
+            }
+            if (!use || use->failed) { g_failed++; continue; }
+            Program& p = const_cast<Program&>(*use);
+            if (!p.layout) ensure_layout(p);
+            Targets at;
+            prep_state_of(r, s, at);
+            const VkPrimitiveTopology topo = pipeline_topology(p, (VkPrimitiveTopology)r.topo);   // (the draw's: the fallback's own)
+            if (!built.insert(mix(pipeline_key(p, s, at, topo), (uint64_t)p.mesh | (uint64_t)p.fallback << 1)).second) { g_same++; continue; }
+            // (a mesh fallback variant's dispatches: its compute pipelines, as its first draw makes them)
+            if (p.fallback && fallback_built.insert(&p).second && fallback_compute_pipelines(p)) {
+                for (VkPipeline& pl : p.fallback_compute)
+                    if (pl) vkDestroyPipeline(dev.device, pl, nullptr), pl = VK_NULL_HANDLE, g_fb_pipes++, pipelines++;
+                p.fallback_compute.clear();
+            }
+            const auto tc = clock::now();
+            if (const VkPipeline pl = build_graphics(p, s, at, topo)) {
+                vkDestroyPipeline(dev.device, pl, nullptr), g_made++, pipelines++, g_fallback += p.fallback;
+            } else {
+                g_failed++;
+            }
+            slow("graphics", p.key, tc);
+        }
+        // (the variants made from the records' answers stay in the program table (seed_variant_made): their objects let go, and
+        // marked failed so that nothing finds them again; only the preparation's threads look there before the title starts again)
+        for (Program* v : variants) prep_release(*v), v->failed = true;
+        if (base) prep_release(*base);
+    };
+    const auto worker = [&](unsigned index) {
+        (void)index;
+        ub_thread_off();   // (a background thread: see ub_thread_off)
+        driver_cache_only = true;   // (build_graphics: the driver's cache, not ours)
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);   // (the screen draws meanwhile)
+        auto s = std::make_unique<NvnState>();
+        for (;;) {
+            size_t i = 0;
+            CP::Kind kind = CP::kMesh;
+            bool struck = false;
+            {
+                std::unique_lock lk(sched_mu);
+                for (;;) {
+                    if (stop.load() || run.stop.load()) return;
+                    while (next < total && state[next].load() == 2) next++;
+                    if (next >= total) return;
+                    kind = CP::kind_of(cp.plan, next);
+                    const int64_t free_mb = prep_free_mb();
+                    struck = CP::has(pf.strikes, next);
+                    const CP::Take t = CP::gate(gate, free_mb, kind, busy, busy_mesh, workers, struck, solo_busy);
+                    if (t == CP::Take::kGo) break;
+                    if (t == CP::Take::kStop) {
+                        if (!stop.exchange(true)) {
+                            end = CP::End::kMemory;
+                            logf("vk: prepare: %lld MiB free at item %zu (%s): stopping here, the next start goes on with a heap of its "
+                                 "own (HOOKSHOT_PS5_PREPARE_MIN_FREE_MB %lld)", (long long)free_mb, next,
+                                 kind == CP::kMesh ? "a mesh program, which wants room" : "under the floor", (long long)gate.floor_mb);
+                        }
+                        return;
+                    }
+                    lk.unlock();
+                    Sleep(50);
+                    lk.lock();
+                }
+                i = next++;
+                busy++, busy_mesh += kind == CP::kMesh, solo_busy = struck;
+                state[i].store(1);
+            }
+            if (struck) {   // (on disk before it is built: should it end this start too, the file names it alone)
+                logf("vk: prepare: item %zu was being built when the last start ended: built alone now", i);
+                save(false);
+            } else if (steady_now_ms() - last_save_ms.load() >= 500) {
+                // (and at most twice a second as items begin: an item that ends the title soon after it began is in the file)
+                save(false);
+            }
+            const auto ti = clock::now();
+            if (kind == CP::kMesh) make_mesh(i);
+            else if (kind == CP::kCompute) make_compute(i - cp.plan.mesh);
+            else make_group(i - cp.plan.mesh - cp.plan.compute, *s);
+            part_ns[kind] += std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now() - ti).count();
+            made_units_x1000 += (size_t)(cp.weight[i] * 1000);
+            state[i].store(2);
+            finished_items++;
+            last_finish_ms = steady_now_ms();
+            std::lock_guard lk(sched_mu);
+            busy--, busy_mesh -= kind == CP::kMesh;
+            if (struck) solo_busy = false;
+        }
+    };
+    std::vector<CompileThread> threads;
+    for (unsigned w = 0; w < workers; w++) threads.emplace_back([&worker, w] { worker(w); });
+    // (this thread: the progress file every 2 s, the screen's view, a log line every 10 s, the stall's watch)
+    auto last_save = clock::now(), last_log = clock::now();
+    const auto view_now = [&](int phase) {
+        const double units_done = units_done0 + made_units_x1000.load() / 1000.0;
+        const double secs = seconds_before + std::chrono::duration<double>(clock::now() - t0).count();
+        const double worked = units_before + made_units_x1000.load() / 1000.0, units_left = std::max(0.0, cp.units - units_done);
+        // (the rate: the work of every start over their time; the estimate scaled to what is left before there is one)
+        const double left = CP::eta_s(worked, secs, units_left, planned_s * units_left / std::max(1e-9, cp.units));
+        size_t done_items = 0;
+        for (size_t i = 0; i < total; i += 1) done_items += state[i].load() == 2;
+        unsigned busy_now;
+        {
+            std::lock_guard lk(sched_mu);
+            busy_now = busy;
+        }
+        const int64_t free_mb = prep_free_mb();
+        prep_view_set([&](ConsolePrepView& v) {
+            v.phase = phase, v.kind = (int)CP::kind_of(cp.plan, std::min(low.load(), total - 1)), v.done = done_items, v.total = total;
+            v.pipelines = pipelines.load(), v.percent = CP::percent(units_done, cp.units, phase == 4 && low.load() >= total);
+            v.left_s = left, v.seconds = secs, v.free_mb = free_mb, v.busy = busy_now, v.workers = workers;
+            v.stopping = run.stop.load() || stop.load();
+        });
+        return std::make_pair(units_done, left);
+    };
+    for (;;) {
+        const auto now = clock::now();
+        view_now(2);
+        if (now - last_save >= std::chrono::seconds(2)) save(false), last_save = now;
+        if (now - last_log >= std::chrono::seconds(10)) {
+            last_log = now;
+            const auto [ud, left] = view_now(2);
+            logf("vk: prepare: %.0f s: %s, item %zu of %zu (%d%% of the work, %s left); %zu pipelines built; %lld MiB free",
+                 std::chrono::duration<double>(now - t0).count(),
+                 CP::kind_of(cp.plan, std::min(low.load(), total - 1)) == CP::kMesh ? "step 1 of 3, the mesh programs"
+                 : CP::kind_of(cp.plan, std::min(low.load(), total - 1)) == CP::kCompute ? "step 2 of 3, the compute programs"
+                                                                                         : "step 3 of 3, the lists' pipelines",
+                 low.load(), total, CP::percent(ud, cp.units, false), CP::duration_text(left).c_str(), pipelines.load(),
+                 (long long)prep_free_mb());
+        }
+        bool all_out;
+        {
+            std::lock_guard lk(sched_mu);
+            all_out = (next >= total || stop.load() || run.stop.load()) && busy == 0;
+        }
+        if (all_out) break;
+        if (stall_s > 0 && steady_now_ms() - last_finish_ms.load() > (int64_t)stall_s * 1000) {
+            stalled = true;
+            stop = true;
+            end = CP::End::kStall;
+            logf("vk: prepare: nothing finished for %d s (items under way struck: built again once, then left to play): stopping",
+                 stall_s);
+            break;
+        }
+        Sleep(100);
+    }
+    if (run.stop.load() && end.load() == CP::End::kNone) end = CP::End::kPlayer;
+    if (stalled) {
+        for (CompileThread& t : threads) t.detach();   // (stuck in the driver: the title starts again around them)
+    } else {
+        for (CompileThread& t : threads) t.join();
+    }
+    save(true);
+    if (pf.finished) end = CP::End::kFinished;
+    else if (end.load() == CP::End::kNone) end = CP::End::kPlayer;
+    // (the driver writes its disk cache behind, on Mesa's own threads: before the title starts again, its files settle)
+    prep_view_set([](ConsolePrepView& v) { v.phase = 3; });
+    {
+        std::string where;
+        uint64_t last = driver_cache_bytes(&where);
+        int same = 0;
+        const auto s0 = clock::now();
+        while (same < 3 && clock::now() - s0 < std::chrono::seconds(30)) {
+            Sleep(500);
+            where.clear();
+            const uint64_t now = driver_cache_bytes(&where);
+            same = now == last ? same + 1 : 0;
+            last = now;
+        }
+        logf("vk: prepare: the driver's cache settled at %llu MB in %.1f s (%s)", (unsigned long long)(last >> 20),
+             std::chrono::duration<double>(clock::now() - s0).count(), where.c_str());
+    }
+    if (!stalled && !env_on("RX_VK_SEED_CHECK")) seed_close();
+    const double secs = std::chrono::duration<double>(clock::now() - t0).count();
+    static const char* const ends[] = {"", "done", "stopped by the player", "stopped for memory", "stopped: a stall", "nothing"};
+    logf("vk: prepare: %s in %.1f s (this start; %.0f s in all; census %.1f s; worker time: mesh %.1f s, compute %.1f s, pipelines %.1f s): "
+         "mesh fallback %zu programs, %zu pipelines (%zu failed); compute %zu programs, %zu variants built (%zu failed, %zu at the 64-variant "
+         "limit); lists %zu pipelines built (%zu mesh fallback, %zu of their fallback compute pipelines), %zu the same pipeline as another, "
+         "%zu whose program variant was not made, %zu with stages not in the census, %zu with a header stage, %zu failed; %zu texture "
+         "variants made and let go; %zu programs left out by RX_VK_SKIP_FILE; %zu items left to play; item %zu of %zu; %lld MiB free",
+         ends[(int)end.load()], secs, pf.seconds, open_s, part_ns[CP::kMesh].load() / 1e9, part_ns[CP::kCompute].load() / 1e9,
+         part_ns[CP::kGraphics].load() / 1e9, mesh_programs.load(), mesh_pipes.load(), mesh_failed.load(), cs_programs.load(),
+         cs_variants.load(), cs_failed.load(), cs_capped.load(), g_made.load(), g_fallback.load(), g_fb_pipes.load(), g_same.load(),
+         g_no_variant.load(), g_not_in_census.load(), g_header.load(), g_failed.load(), g_variants.load(), skip_listed.load(),
+         pf.skip.size(), pf.done, total, (long long)prep_free_mb());
+    view_now(4);
+    const bool goes_on = CP::goes_on_by_itself(end.load() == CP::End::kStall ? CP::End::kMemory : end.load(), start, pf.done);
+    prep_view_set([&](ConsolePrepView& v) { v.phase = 4, v.end = (int)end.load(), v.goes_on = goes_on; });
+    run.running = false;
+    // (a stall left workers inside the driver, on this function's state: it is never left, the title starts again around it)
+    if (stalled)
+        for (;;) Sleep(1000);
+}
+} // namespace
+
+ConsolePrepFacts console_prepare_quick() {
+    ConsolePrepFacts f;
+    f.workers = (unsigned)std::clamp<int64_t>(env_int("HOOKSHOT_PS5_PREPARE_WORKERS", 6), 1, kPrepMaxWorkers);
+    if (FILE* x = fopen(seed_path().c_str(), "rb")) {
+        char head[16]{};
+        f.census = fread(head, 1, 16, x) == 16 && !memcmp(head, "HKSEED01", 8);
+        if (f.census) std::memcpy(&f.census_programs, head + 8, 4);
+        fclose(x);
+    }
+    uint64_t list_bytes = 0;
+    if (FILE* x = fopen(prep_shipped_path().c_str(), "rb")) {
+        _fseeki64(x, 0, SEEK_END);
+        list_bytes = (uint64_t)std::max<int64_t>(0, _ftelli64(x));
+        fclose(x);
+    }
+    if (FILE* x = fopen(prep_progress_path().c_str(), "rb")) {
+        f.record = true;
+        fclose(x);
+    }
+    const CP::Progress p = prep_read();
+    f.same = f.record && p.stamp && p.translator == program_cache_stamp() && p.driver == prep_driver_id();
+    f.finished = f.same && p.finished, f.done = f.same ? p.done : 0, f.total = f.same ? p.total : 0;
+    f.percent = f.same ? CP::percent(p.units_done, p.units_total, p.finished) : 0;
+    // (the first estimate: the record's, when it has one, else the files' sizes)
+    const double whole = CP::estimate_s(CP::plan_from_sizes(f.census_programs, list_bytes), f.workers);
+    f.planned_s = f.same && p.units_total > 0 ? p.units_total / CP::workers_speed(f.workers) : whole;   // (the record's: the whole)
+    const double units_left = f.same ? std::max(0.0, p.units_total - p.units_done) : 0;
+    f.left_s = f.finished ? 0 : f.same ? CP::eta_s(p.units, p.seconds, units_left, f.planned_s * units_left / std::max(1e-9, p.units_total))
+                                       : f.planned_s;
+    char b[320];
+    snprintf(b, sizeof b, "census %s (%u programs), shipped list %llu KB, %s", f.census ? "there" : "missing", f.census_programs,
+             (unsigned long long)(list_bytes >> 10),
+             !f.record ? "no preparation yet" : !f.same ? "a preparation for another translator or driver"
+             : f.finished ? "prepared" : "begun");
+    f.why = b;
+    if (f.same && !f.finished) f.why += " (" + std::to_string(p.done) + " of " + std::to_string(p.total) + " items, " + std::to_string(f.percent) + "%)";
+    return f;
+}
+
+bool console_prepare_start(bool force, std::string* why) {
+    PrepRun& r = prep_run();
+    if (r.running.load()) return *why = "under way already", true;
+    if (program_cache_opened()) return *why = "the program cache is open in this process: the title has to start again first", false;
+    if (FILE* f = fopen(seed_path().c_str(), "rb")) fclose(f);
+    else return *why = seed_path() + " is not there (the builder makes it from the game)", false;
+#ifdef _WIN32
+    _putenv("RX_VK_NO_PROGRAM_CACHE=1");
+#else
+    setenv("RX_VK_NO_PROGRAM_CACHE", "1", 1);   // (disk_init reads it once: nothing of this start goes into the program cache)
+#endif
+    r.stop = false;
+    r.running = true;
+    prep_view_set([](ConsolePrepView& v) { v = ConsolePrepView{}, v.phase = 1; });
+    if (r.boss) r.boss->detach(), delete r.boss;
+    r.boss = new CompileThread([force] { prep_work(force); });
+    *why = "started";
+    return true;
+}
+ConsolePrepView console_prepare_view() {
+    PrepRun& r = prep_run();
+    std::lock_guard lk(r.view_mu);
+    return r.view;
+}
+void console_prepare_stop() {
+    PrepRun& r = prep_run();
+    if (r.running.load() && !r.stop.exchange(true)) logf("vk: prepare: stop asked: the items under way finish first");
 }
 
 /// (longshot) Intel's one-at-a-time compute builds (serial_builds_on): a dispatch's pipeline is made first without the optimizer
@@ -16024,8 +17378,10 @@ void dispatch(VkCommandBuffer cmd, NvnState& s, uint32_t x, uint32_t y, uint32_t
                          (unsigned long long)indirect);
                 dump_buffer(cmd, args.buffer, args.offset, 12, what);
             }
+            gt_dispatch(cmd, p.key, gt::K_DISPATCH | gt::K_INDIRECT, s.grid[0], s.grid[1], s.grid[2]);   // (as guest memory had them just now)
             vkCmdDispatchIndirect(cmd, args.buffer, args.offset);
         } else {
+            gt_dispatch(cmd, p.key, gt::K_DISPATCH, x, y, z);
             vkCmdDispatch(cmd, x, y, z);
         }
     }
@@ -16368,7 +17724,7 @@ bool pipeline_keep_ready(uint64_t key, VkPipeline pl) {
 }
 std::string load_fallback_path() {
     const std::string notes = pipe_notes_path();
-    return notes.substr(0, notes.find_last_of("\\/") + 1) + "longshot_load_start.txt";
+    return notes.substr(0, notes.find_last_of("\\/") + 1) + console_name("longshot_load_start.txt");   // (ps5: hookshot_load_start.txt)
 }
 void program_layout(Program& p) { ensure_layout(p); }
 std::vector<std::pair<uint64_t, uint64_t>> compute_variants_learned() { return compute_variants_read(); }
@@ -16413,7 +17769,7 @@ void pipeline_cache_save(bool force) {
     const bool between = pcache_save_between;
     if (!pcache) pcache_save_outcome.what = Outcome::kNoCache;
     else if (pcache_no_save) pcache_save_outcome.what = Outcome::kOff;
-    if (!pcache || (!force && !between && pcache_built_since_save < 32)) return;
+    if (!pcache || pcache_no_save || (!force && !between && pcache_built_since_save < 32)) return;
     const int64_t built = pcache_built_since_save.exchange(0);
     // (on a thread of its own unless forced, at exit: ~100 MB fetched and written took the replay thread 100+ ms at
     // each scene change; the cache is internally synchronized, pipelines go on being built meanwhile)
@@ -16443,7 +17799,7 @@ void pipeline_cache_save(bool force) {
             had = lock.held();
             return had && vkGetPipelineCacheData(dev.device, pcache, n, data) == VK_SUCCESS;
         };
-        if (!pcache_no_save) try {
+        try {
             size_t n = 0;
             // (the size last read or written: nothing new, not fetched nor written again; see pcache_saved_size)
             // (in play only once it has grown by a good deal: what play makes is in the play files, and the little pcache still

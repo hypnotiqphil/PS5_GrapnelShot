@@ -300,12 +300,6 @@ struct State {
     int reason_repeats = 0;
     const TemporalEngine* told_first = nullptr;
     bool told_camera = false;
-    // (longshot) frame generation's inputs with no engine drawing (fg_inputs, temporal_fg_inputs): their own camera history,
-    // apart from the engine's, so neither takes the other's frame before for its own
-    float fg_last_vp[16]{};
-    float fg_last_jitter[2]{};
-    uint64_t fg_last_frame = 0;
-    bool fg_told = false;
     // (actor motion: the skinned draws into the scene since the last upscale; the poses the engine last drew, by draw: the
     // frame before's, where they were copied to in one of the two pose buffers (each frame's poses go to the other one))
     struct Skin {
@@ -746,10 +740,9 @@ constexpr uint64_t kPoseBytes = 4 << 20;   // (a pose buffer: 280 bones of 48 by
 /// image over the camera's motion. Each one's pose (bones and origin), as its draw read it (temporal_note_skinned_draw),
 /// else copied on the GPU from where the game has it, goes into this frame's pose buffer, for this frame and the next.
 /// before: the frame before's camera without its jitter. history:
-/// the engine has the frame before. last: the frame the poses to pair with were kept at (the engine's last frame, or frame
-/// generation's inputs' last: fg_inputs), a pose of any other frame not paired. Returns the draws drawn
+/// the engine has the frame before. Returns the draws drawn
 int actor_motion(VkCommandBuffer cmd, const Camera& cam, const float* before, uint32_t rw, uint32_t rh, VkImageView dview,
-                 bool history, uint64_t last) {
+                 bool history) {
     State& s = st();
     struct Timed {
         State& s;
@@ -886,7 +879,7 @@ int actor_motion(VkCommandBuffer cmd, const Camera& cam, const float* before, ui
         } else if (paired[i]) {
             it = old.find(pair_key[i]);
         }
-        if (!history || it == old.end() || it->second.frame != last || it->second.nbones != k.nbones) {
+        if (!history || it == old.end() || it->second.frame != s.last_frame || it->second.nbones != k.nbones) {
             s.actor_skipped++;
             continue;
         }

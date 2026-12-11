@@ -25,6 +25,7 @@
 #endif
 
 #include "vk_internal.h"
+#include "vk_paths.h"   // (console_name: the console's file names)
 #include "vk_draw.h"
 #include "vk_new.h"   // (NewNothrow)
 #include "vk_shader.h"
@@ -514,7 +515,7 @@ void programs_index(std::vector<NoteRef> notes, const std::unordered_set<uint64_
         if (!workers_started) {
             workers_started = true;
             const int n = workers_cap(true);
-            for (int i = 0; i < n; i++) std::thread(load_worker, i).detach();
+            for (int i = 0; i < n; i++) CompileThread([i] { load_worker(i); }).detach();   // (ps5: they build pipelines: compile threads)
         }
     }
     logf("vk: programs: load at create: %zu notes of %zu programs indexed, %zu type signatures, %zu compute programs listed, in "
@@ -542,6 +543,9 @@ void module_id_learned(uint64_t key, uint64_t variant, VkShaderModule module) {
     if (ids.add(key, variant, got.identifier, got.identifierSize)) ids_learned++;
 }
 void module_ids_on() {
+#ifdef __PROSPERO__   // (ps5, Grapnel: off unless RX_VK_MODULE_IDS=1: the console loads its programs before the title)
+    if (getenv("RX_VK_MODULE_IDS") && atoi(getenv("RX_VK_MODULE_IDS")))
+#endif
     ids_on.store(true, std::memory_order_release);
 }
 

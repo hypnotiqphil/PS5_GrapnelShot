@@ -102,7 +102,12 @@ typedef struct { LONG cx, cy; } SIZE;
 #define _fileno fileno
 #define _chsize_s(fd, size) ftruncate((fd), (off_t)(size))
 #define _atoi64 atoll
+#ifdef __PROSPERO__   /* (the console's libc exports no timegm: host/posix/ps5_platform.c) */
+time_t hos_ps5_timegm(struct tm *tm);
+#define _mkgmtime hos_ps5_timegm
+#else
 #define _mkgmtime timegm
+#endif
 /* (MSVC's argument order: the result first; 0 on success) */
 static inline int gmtime_s(struct tm *out, const time_t *t) { return gmtime_r(t, out) ? 0 : EINVAL; }
 static inline int localtime_s(struct tm *out, const time_t *t) { return localtime_r(t, out) ? 0 : EINVAL; }
@@ -152,6 +157,50 @@ void SetLastError(DWORD e);
 
 /* ---- locks: SRW locks are POSIX rwlocks (zero-initialised is valid, as on Windows); condition variables a futex
    word, so they wait with either an SRW lock or a critical section ---- */
+#ifdef __PROSPERO__
+/* (ps5, 2026-11-10, the twelfth run: a read-write lock is an object of the console's thread library, made by
+   pthread_rwlock_init and kept until destroyed, and a process holds only so many: host/nn_os_sync.c gives every nn::os
+   object of the game one (197,214 by the first 3D scene), the 197,215th and 7,380 more were refused (ENOMEM), and the next
+   std::mutex anywhere could not be made: VMA's lock threw or never came back (runs 7 to 12; EglantinePS5 met the same,
+   its headless/striped_wait.h). So here an SRW lock is one word and a futex, as Windows' is one pointer: nothing to make,
+   nothing to destroy, any thread may release it. Bit 31: held exclusively; bit 30: someone waits; the rest: the readers.
+   Readers are let in while a writer waits (as a recursive shared acquire needs). host/posix/win32_posix.c has the waits. */
+typedef struct { volatile uint32_t state; } SRWLOCK, *PSRWLOCK;
+#define SRWLOCK_INIT {0}
+#define HOS_SRW_WRITER 0x80000000u
+#define HOS_SRW_WAIT 0x40000000u
+void hos_srw_lock_slow(SRWLOCK *l, int shared);
+void hos_srw_wake(SRWLOCK *l);
+static inline void InitializeSRWLock(SRWLOCK *l) { l->state = 0; }
+static inline BOOL TryAcquireSRWLockExclusive(SRWLOCK *l) {
+    uint32_t free_ = 0;
+    return __atomic_compare_exchange_n(&l->state, &free_, HOS_SRW_WRITER, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
+}
+static inline BOOL TryAcquireSRWLockShared(SRWLOCK *l) {
+    uint32_t s = __atomic_load_n(&l->state, __ATOMIC_RELAXED);
+    while (!(s & HOS_SRW_WRITER))
+        if (__atomic_compare_exchange_n(&l->state, &s, s + 1, 1, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return TRUE;
+    return FALSE;
+}
+static inline void AcquireSRWLockExclusive(SRWLOCK *l) { if (!TryAcquireSRWLockExclusive(l)) hos_srw_lock_slow(l, 0); }
+static inline void AcquireSRWLockShared(SRWLOCK *l) { if (!TryAcquireSRWLockShared(l)) hos_srw_lock_slow(l, 1); }
+/* (either release: what the lock is held as says which, as pthread_rwlock_unlock did for both) */
+static inline void hos_srw_unlock(SRWLOCK *l) {
+    uint32_t s = __atomic_load_n(&l->state, __ATOMIC_RELAXED);
+    if (s & HOS_SRW_WRITER) {
+        s = __atomic_exchange_n(&l->state, 0, __ATOMIC_RELEASE);
+        if (s & HOS_SRW_WAIT) hos_srw_wake(l);
+    } else {
+        s = __atomic_sub_fetch(&l->state, 1, __ATOMIC_RELEASE);
+        if (s == HOS_SRW_WAIT) {   /* (the last reader out, and someone waits) */
+            __atomic_and_fetch(&l->state, ~HOS_SRW_WAIT, __ATOMIC_RELEASE);
+            hos_srw_wake(l);
+        }
+    }
+}
+static inline void ReleaseSRWLockExclusive(SRWLOCK *l) { hos_srw_unlock(l); }
+static inline void ReleaseSRWLockShared(SRWLOCK *l) { hos_srw_unlock(l); }
+#else
 typedef pthread_rwlock_t SRWLOCK, *PSRWLOCK;
 #define SRWLOCK_INIT PTHREAD_RWLOCK_INITIALIZER
 typedef struct { volatile uint32_t seq, waiters; } CONDITION_VARIABLE, *PCONDITION_VARIABLE;
@@ -165,6 +214,11 @@ static inline void AcquireSRWLockShared(SRWLOCK *l) { pthread_rwlock_rdlock(l); 
 static inline void ReleaseSRWLockShared(SRWLOCK *l) { pthread_rwlock_unlock(l); }
 static inline BOOL TryAcquireSRWLockExclusive(SRWLOCK *l) { return pthread_rwlock_trywrlock(l) == 0; }
 static inline BOOL TryAcquireSRWLockShared(SRWLOCK *l) { return pthread_rwlock_tryrdlock(l) == 0; }
+#endif
+typedef struct { volatile uint32_t seq; } CONDITION_VARIABLE, *PCONDITION_VARIABLE;
+#define CONDITION_VARIABLE_INIT {0}
+#define CONDITION_VARIABLE_LOCKMODE_SHARED 0x1
+typedef pthread_mutex_t CRITICAL_SECTION, *LPCRITICAL_SECTION;
 void InitializeCriticalSection(CRITICAL_SECTION *cs);
 static inline BOOL InitializeCriticalSectionAndSpinCount(CRITICAL_SECTION *cs, DWORD n) { (void)n; InitializeCriticalSection(cs); return TRUE; }
 static inline void EnterCriticalSection(CRITICAL_SECTION *cs) { pthread_mutex_lock(cs); }
@@ -187,12 +241,31 @@ void WakeByAddressAll(void *addr);
 
 /* ---- time ---- */
 static inline BOOL QueryPerformanceFrequency(LARGE_INTEGER *f) { f->QuadPart = 1000000000LL; return TRUE; }
+#ifdef __PROSPERO__
+/* (ps5, lot 62) HOS_TSC_CLOCK=1: the time stamp counter, in ns (host/posix/tsc_clock.h: why, and what stays on the system
+   clock). hos_tsc_qpc is set once, when the settings are loaded (host/posix/ps5_platform.c hos_ps5_tsc_clock_start, after
+   hos_tsc_clk); until then, and off, CLOCK_MONOTONIC as before */
+#include "tsc_clock.h"
+extern volatile int hos_tsc_qpc;
+extern HosTscClock hos_tsc_clk;
+static inline BOOL QueryPerformanceCounter(LARGE_INTEGER *c) {
+    if (__atomic_load_n(&hos_tsc_qpc, __ATOMIC_ACQUIRE)) {
+        c->QuadPart = hos_tsc_clock_ns(&hos_tsc_clk, __builtin_ia32_rdtsc());
+        return TRUE;
+    }
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    c->QuadPart = (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+    return TRUE;
+}
+#else
 static inline BOOL QueryPerformanceCounter(LARGE_INTEGER *c) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     c->QuadPart = (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
     return TRUE;
 }
+#endif
 static inline ULONGLONG GetTickCount64(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);

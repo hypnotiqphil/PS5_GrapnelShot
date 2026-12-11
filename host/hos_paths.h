@@ -6,6 +6,17 @@
 #pragma once
 #include <string.h>
 #include <wchar.h>
+
+/* (ps5) The console's files keep the names they have had since the port began, in the game folder itself (/data/grapnel):
+   hookshot_env.txt, hookshot_options.ini, hookshot_log.txt, the caches' hookshot_programs.bin and the rest. Longshot's rename
+   (e2a4d453) changed every name to longshot_*, and #321 moved the caches and logs into cache/ and logs/: none of that is done
+   on the console, so a merged eboot reads and writes the files the console has. Both prefixes are 8 characters: a buffer sized
+   for one fits the other. gpu/vk/vk_paths.h console_name does the same for the renderer's files */
+#ifdef __PROSPERO__
+#define HOS_NAME_PREFIX "hookshot"
+#else
+#define HOS_NAME_PREFIX "longshot"
+#endif
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX

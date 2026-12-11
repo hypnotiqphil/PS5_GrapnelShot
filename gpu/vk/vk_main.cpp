@@ -14,7 +14,6 @@
 #include <ctime>
 #include <cwchar>
 #include <mutex>
-#include <new>
 #include <string>
 #include <thread>
 #include <vector>
@@ -50,6 +49,7 @@
 #include "pcie_link.h"   // (pcie_link_probe: the link measured once the device is made)
 #include "vk_rt.h"   // (the scene part's device extensions)
 #include "vk_progress.h"
+#include "vk_launcher.h"   // (lot 69: the launch screen, started_up)
 #include "vk_programs.h"
 #include "vk_progcache.h"   // (program_cache_publish: the prepare run's end)
 #include "mesh_mode.h"
@@ -68,6 +68,11 @@
 extern char** environ;
 #endif
 
+#if defined(__PROSPERO__)
+// (PS5) RADV is linked into the title (PS5_Vulkan's release archive), and its ICD entry point answers every command
+extern "C" VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vk_icdGetInstanceProcAddr(VkInstance instance, const char* name);
+#endif
+
 namespace vkx {
 #define VKX_DEFINE(f) PFN_##f f;
 VKX_GLOBAL(VKX_DEFINE)
@@ -80,6 +85,10 @@ VKX_DEVICE3(VKX_DEFINE)
 static PFN_vkGetInstanceProcAddr get_instance_proc;
 
 bool load_global() {
+#if defined(__PROSPERO__)
+    // (PS5, Grapnel) no loader to open: a title cannot load a module (dlopen is refused), so the driver is the title's own
+    get_instance_proc = vk_icdGetInstanceProcAddr;
+#else
     // (longshot: NVIDIA DLSS Frame Generation through Streamline, vk_dlssg.cpp) NVIDIA Streamline's loader in place of
     // vulkan-1.dll's when the rows as saved ask DLSS FG for frames and it started: it hooks the instance, the device, the
     // swapchain and the present, and gives vulkan-1.dll's own for the rest. Null in a build without it
@@ -100,6 +109,7 @@ bool load_global() {
     HMODULE m = LoadLibraryA("vulkan-1.dll");   // (linux: libvulkan.so.1, host/posix/win32_posix.c)
     if (!m) return false;
     get_instance_proc = (PFN_vkGetInstanceProcAddr)(void*)GetProcAddress(m, "vkGetInstanceProcAddr");
+#endif
 #endif
     if (!get_instance_proc) return false;
 #define VKX_LOAD(f) f = (PFN_##f)get_instance_proc(nullptr, #f);
@@ -157,7 +167,7 @@ std::string options_path() {
         const char* p = host->options_path();
         return p ? p : "";
     }
-    return game_folder_path() + "longshot_options.ini";
+    return game_folder_path() + console_name("longshot_options.ini");   // (ps5: console_name, vk_paths.h)
 }
 int64_t prof_ns[PROF_COUNT];
 Device dev;
@@ -285,8 +295,24 @@ bool create_instance() {
         logf("vk: the Vulkan loader is %u.%u: 1.3 is needed", VK_VERSION_MAJOR(version), VK_VERSION_MINOR(version));
         return false;
     }
-#ifdef _WIN32
+#if defined(_WIN32) && defined(HOOKSHOT_CACHE_BUILD)
+    // (grapnel, Windows: the shader preparation's driver, the console's on its PC model, has no window system, as Linux's has
+    // none: the surface extensions it has, as on Linux, so that the instance is made the same)
+    const char* exts[2] = {VK_KHR_SURFACE_EXTENSION_NAME};
+    uint32_t n_exts = 1;
+    {
+        uint32_t n = 0;
+        vkEnumerateInstanceExtensionProperties(nullptr, &n, nullptr);
+        std::vector<VkExtensionProperties> all(n);
+        vkEnumerateInstanceExtensionProperties(nullptr, &n, all.data());
+        if (has_extension(all, VK_KHR_WIN32_SURFACE_EXTENSION_NAME)) exts[n_exts++] = VK_KHR_WIN32_SURFACE_EXTENSION_NAME;
+    }
+#elif defined(_WIN32)
     const char* exts[] = {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_WIN32_SURFACE_EXTENSION_NAME};
+    const uint32_t n_exts = 2;
+#elif defined(__PROSPERO__)
+    // (PS5: the console's display through VK_KHR_display over VideoOut; there is no window system)
+    const char* exts[] = {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_DISPLAY_EXTENSION_NAME};
     const uint32_t n_exts = 2;
 #else
     // (linux: every window system's surface the loader has, for whichever one SDL's window is on: X11 or Wayland)
@@ -631,11 +657,9 @@ bool create_device() {
     const bool want_present_wait = has_extension(exts, VK_KHR_PRESENT_ID_EXTENSION_NAME) &&
                                    has_extension(exts, VK_KHR_PRESENT_WAIT_EXTENSION_NAME);
     if (want_present_wait)
-        for (const char* name : { VK_KHR_PRESENT_ID_EXTENSION_NAME, VK_KHR_PRESENT_WAIT_EXTENSION_NAME }) {
+        for (const char* name : {VK_KHR_PRESENT_ID_EXTENSION_NAME, VK_KHR_PRESENT_WAIT_EXTENSION_NAME}) {
             bool listed = false;
-            for (const char* w : want) {
-                if (!strcmp(w, name)) { listed = true; break; }
-            }
+            for (const char* w : want) listed |= !strcmp(w, name);
             if (!listed) want.push_back(name);
         }
 
@@ -2134,6 +2158,9 @@ bool started_up() {
         }
         return true;
     }
+    // (ps5, lot 69) the launch screen, on the TV before the game's first instruction (vk_launcher.cpp): HOOKSHOT_PS5_LAUNCHER=0
+    // leaves it out; off the console only with RX_VK_LAUNCHER=1. It returns when the game is to start, all it took let go
+    launcher_run();
     if (FILE* f = fopen(skipped_path().c_str(), "rb")) {
         fclose(f);
         logf("vk: the shaders' preparation was skipped at the build: left to when each is first drawn");
@@ -2184,6 +2211,10 @@ bool started_up() {
             WriteFile(console, line, (DWORD)n, &wrote, nullptr);
         };
         const bool update = prepare_is_update();   // (an update: what the notes name now, the rest in play)
+#if defined(__PROSPERO__)
+        // (ps5: the precompile's start, for the stage trail (host/rx_backend.c host_log); its end is precompile_run's own line)
+        logf("vk: precompile: starting (the shaders' preparation%s, then the noted pipelines)", update ? " skipped: an update" : "");
+#endif
         if (!update && (prepare_run(progress, false) || predict_pending()) && compile_all()) predict_run(progress);
         if (update) state_list_run();
         precompile_run(progress);
@@ -2283,6 +2314,18 @@ void auto_profile() {
     const long pages = sysconf(_SC_PHYS_PAGES), page = sysconf(_SC_PAGE_SIZE);
     if (pages > 0 && page > 0) hw.ram_mb = (uint32_t)(((uint64_t)pages * (uint64_t)page) >> 20);
     const MkwVkWindow* w = (const MkwVkWindow*)main_window;
+#ifdef __PROSPERO__
+    // (ps5: start() may be given the console's MkwVkDisplay, 16 bytes whose first word is a tag (MKWVK_DISPLAY_VERSION, vk_api.h),
+    // not a MkwVkWindow's version. Read as one, the tag is past 3, so desktop_size was taken 40 bytes into the structure and
+    // called: the merged eboot's first run with a renderer ended here, signal 11 at an address in .rodata, 0.07 s after the
+    // device line (logs/udp/20261116-235834.log). The screen is the mode the host asked for, 0 x 0 when it left the choice to
+    // the display (vk_ps5.cpp picks it after this). tests/test_ps5_display_not_a_window.py)
+    if (w && w->version == MKWVK_DISPLAY_VERSION) {
+        const MkwVkDisplay* d = (const MkwVkDisplay*)main_window;
+        hw.screen_w = (int)d->width, hw.screen_h = (int)d->height;
+        w = nullptr;
+    }
+#endif
     if (w && w->version >= 3 && w->desktop_size) w->desktop_size(w->window, &hw.screen_w, &hw.screen_h);
 #endif
     if (main_window || !hw.refresh_hz) hw.refresh_hz = (display_refresh_mhz() + 500) / 1000;
@@ -2351,6 +2394,30 @@ int start(void* hwnd) {
     // on every attempt — a window already closing gets no chain.
     if (!create_startup_swapchain((uint32_t)(r.right - r.left), (uint32_t)(r.bottom - r.top))) return 0;
 #else
+#if defined(__PROSPERO__)
+    // (PS5) hwnd is the host's MkwVkWindow, as on Linux (host/posix/display_sdl.c: its create_surface makes the surface on
+    // the console's display), or an MkwVkDisplay (vk_api.h), and then the back end makes it: a VK_KHR_display plane over
+    // VideoOut on one of the display's modes (vk_ps5.cpp). Their first words tell them apart (MKWVK_DISPLAY_VERSION)
+    if (*(const uint32_t*)hwnd == MKWVK_DISPLAY_VERSION) {
+        VkExtent2D extent{};
+        if (!ps5_display_surface((const MkwVkDisplay*)hwnd, &extent)) return 0;
+        VkBool32 ok = VK_FALSE;
+        const VkResult present = vkGetPhysicalDeviceSurfaceSupportKHR(dev.physical, dev.queue_family, dev.surface, &ok);
+        if (present != VK_SUCCESS || !ok) {
+            logf("vk: queue-family present support failed (VkResult %d, supported %u)", (int)present, ok);
+            return 0;
+        }
+        if (!create_swapchain(extent.width, extent.height)) {
+            logf("vk: swapchain creation failed for the display's %ux%u", extent.width, extent.height);
+            return 0;
+        }
+        if (!started_up()) {
+            logf("vk: renderer startup failed after display and swapchain initialization");
+            return 0;
+        }
+        return 1;
+    }
+#endif
     const MkwVkWindow* w = (const MkwVkWindow*)hwnd;
     prep_window = w;
     if (w->version < 1 || w->version > MKWVK_WINDOW_VERSION) {   // (1: no refresh_mhz)
@@ -2575,6 +2642,15 @@ static const MkwVkRenderer* init_body(const MkwVkHost* h) {
         logf("vk: create_device failed");
         return nullptr;
     }
+#if defined(__PROSPERO__)
+    {   // (PS5) the stacks the back end's threads get: a compile thread must have what RADV's compiler needs (vk_internal.h)
+        size_t compile = 0, plain = 0;
+        CompileThread([&compile] { compile = ps5_thread_stack_bytes(); }).join();
+        std::thread([&plain] { plain = ps5_thread_stack_bytes(); }).join();
+        logf("vk: PS5 thread stacks: compile threads %zu KiB%s, other threads %zu KiB", compile >> 10,
+             compile < kCompileStack ? " (less than asked for)" : "", plain >> 10);
+    }
+#endif
     logf("vk: %s, Vulkan %u.%u, driver %#x; mesh shaders %s, host memory import %s, pipeline libraries %s, "
          "maintenance5 %s",
          dev.props.deviceName, VK_VERSION_MAJOR(dev.props.apiVersion), VK_VERSION_MINOR(dev.props.apiVersion),
@@ -2602,7 +2678,7 @@ static const MkwVkRenderer* init_body(const MkwVkHost* h) {
         }).detach();
 #endif
     }
-    table.version = h->version;
+    table.version = MKWVK_API_VERSION;
     table.start = start;
     table.resize = resize;
     table.describe = describe;
@@ -2638,6 +2714,15 @@ int display_refresh_mhz() {
                                                     : (int)dm.dmDisplayFrequency * 1000;
 #else
     const MkwVkWindow* w = (const MkwVkWindow*)main_window;
+#ifdef __PROSPERO__
+    // (ps5: the console's MkwVkDisplay is not a MkwVkWindow, as in auto_profile: its refresh is the one the host asked for,
+    // and 59.94 Hz when it asked for none, the mode vk_ps5.cpp then takes)
+    if (w && w->version == MKWVK_DISPLAY_VERSION) {
+        const MkwVkDisplay* d = (const MkwVkDisplay*)main_window;
+        mhz = d->refresh_mhz ? (int)d->refresh_mhz : 59940;
+        w = nullptr;
+    }
+#endif
     if (w && w->version >= 2 && w->refresh_mhz) mhz = w->refresh_mhz(w->window);
 #endif
     cached.store(mhz, std::memory_order_relaxed);

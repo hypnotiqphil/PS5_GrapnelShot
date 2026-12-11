@@ -1,6 +1,51 @@
 // Vulkan Memory Allocator (v3.3.0, from Eglantine's CPM cache: builder/crates/build-compile adds its include path): images and
 // device buffers are sub-allocated from large blocks (NVIDIA allows ~4096 allocations, and the imported pools
 // already take about 2400 of them). Its Vulkan functions come from vkGetInstanceProcAddr / vkGetDeviceProcAddr.
+#ifdef __PROSPERO__
+// (ps5, 2026-11-10: at the first 3D scene a VMA mutex's lock threw (runs 8 to 10: an abort) or never came back (runs 7 and
+// 11's end: the presentation thread asleep for good), in VmaBlockVector::CommitAllocationRequest. VMA's mutex here is a
+// pthread mutex made when its object is (not at its first lock, as std::mutex's is on this libc), with a mark beside it:
+// a lock that fails or waits 10 s says so in the stage trail, with the mutex's address, the console's own word for it and
+// whether the mark is still there (an object freed or written over), then goes on as a plain lock would)
+#include <pthread.h>
+#include <time.h>
+#include <cstdint>
+extern "C" void hos_ps5_trail(const char* fmt, ...);
+extern "C" void hos_ps5_pthread_counts(char* buf, size_t cap);
+extern "C" long hos_ps5_pthread_room(long most);
+class Ps5VmaMutex {
+public:
+    Ps5VmaMutex() { made_ = pthread_mutex_init(&m_, nullptr); }
+    ~Ps5VmaMutex() { pthread_mutex_destroy(&m_); mark_ = 0xdeadULL; }
+    Ps5VmaMutex(const Ps5VmaMutex&) = delete;
+    Ps5VmaMutex& operator=(const Ps5VmaMutex&) = delete;
+    void Lock() {
+        timespec until;
+        clock_gettime(CLOCK_REALTIME, &until);
+        until.tv_sec += 10;
+        int r = pthread_mutex_timedlock(&m_, &until);
+        if (!r) return;
+        static int told;
+        if (told++ < 12)
+            hos_ps5_trail("vma: mutex %p: lock answered %d (%s); the console's handle %p, made with %d, mark %#llx (0x564d41: intact)%s",
+                          (void*)this, r, r == 110 || r == 60 ? "10 s without it" : "an error", *(void**)&m_, made_,
+                          (unsigned long long)mark_, r == 60 || r == 110 ? "; waiting on" : "; going on WITHOUT the lock");
+        if (told <= 2) {
+            char po[900];
+            hos_ps5_pthread_counts(po, sizeof po);
+            hos_ps5_trail("vma: the thread library gives %ld more mutexes now (of 4096 asked); %s", hos_ps5_pthread_room(4096), po);
+        }
+        if (r == 60 || r == 110) pthread_mutex_lock(&m_);   // (ETIMEDOUT: FreeBSD's 60)
+    }
+    void Unlock() { pthread_mutex_unlock(&m_); }
+    bool TryLock() { return pthread_mutex_trylock(&m_) == 0; }
+private:
+    pthread_mutex_t m_;
+    int made_ = 0;
+    uint64_t mark_ = 0x564d41ULL;
+};
+#define VMA_MUTEX Ps5VmaMutex
+#endif
 #define VMA_IMPLEMENTATION
 #define VMA_STATIC_VULKAN_FUNCTIONS 0
 #define VMA_DYNAMIC_VULKAN_FUNCTIONS 1
@@ -27,6 +72,51 @@
 #include "memory_priority.h"
 #include "target_pool.h"
 #include "settings/settings.h"   // (settings_start: image_block_mb, image_prealloc_blocks)
+#ifdef __PROSPERO__
+// (ps5, 2026-11-10: runs 8 to 10 ended in an abort at the first 3D scene: std::mutex::lock threw inside VMA's
+// CommitAllocationRequest (texture_get -> create_image -> vmaCreateImage) and nobody caught it. What the exception says
+// did not reach standard error's pipe, so the terminate handler writes it to the stage trail itself, with the error's number)
+#include <exception>
+#include <new>
+#include <system_error>
+#include <cerrno>
+extern "C" void hos_ps5_trail(const char* fmt, ...);
+// (2026-11-11, host/posix/ps5_platform.c) an uncaught std::bad_alloc ended the run of 11/11 at 20:04 with 304 MiB of direct memory
+// free in pieces of 15 MiB at most: the floor guard's "STOPPING THE TITLE" line, with the heap's last refusal and the memory now,
+// comes first (HOOKSHOT_PS5_HEAP_STOP=0: not written). Weak: a link without the console's host layer writes the crash line only
+extern "C" void hos_ps5_heap_stop_line(const char* what) __attribute__((weak));
+namespace {
+[[noreturn]] void ps5_terminate() {
+    static std::atomic<int> once{0};
+    if (!once++) {
+        if (std::exception_ptr e = std::current_exception()) {
+            try {
+                std::rethrow_exception(e);
+            } catch (const std::system_error& x) {
+                {
+                    char po[900];
+                    hos_ps5_pthread_counts(po, sizeof po);
+                    hos_ps5_trail("crash: the thread library gives %ld more mutexes now (of 4096 asked); %s", hos_ps5_pthread_room(4096), po);
+                }
+                hos_ps5_trail("crash: uncaught std::system_error: code %d (category %s): %s (EPERM %d EDEADLK %d EINVAL %d EAGAIN %d ENOMEM %d EBUSY %d)",
+                              x.code().value(), x.code().category().name(), x.what(), EPERM, EDEADLK, EINVAL, EAGAIN, ENOMEM, EBUSY);
+            } catch (const std::bad_alloc& x) {
+                if (hos_ps5_heap_stop_line) hos_ps5_heap_stop_line(x.what());
+                hos_ps5_trail("crash: uncaught C++ exception: %s", x.what());
+            } catch (const std::exception& x) {
+                hos_ps5_trail("crash: uncaught C++ exception: %s", x.what());
+            } catch (...) {
+                hos_ps5_trail("crash: uncaught C++ exception of an unknown type");
+            }
+        } else {
+            hos_ps5_trail("crash: std::terminate called with no exception");
+        }
+    }
+    abort();
+}
+const std::terminate_handler ps5_previous_terminate = std::set_terminate(ps5_terminate);
+}   // namespace
+#endif
 #include "vk_work.h"   // (last: RX_VK_RECORDER=defer drains before the destructions and the invalidate below)
 
 namespace mkwvk {
@@ -70,8 +160,13 @@ bool vma_init(PFN_vkGetInstanceProcAddr gipa) {
     ci.instance = dev.instance;
     ci.vulkanApiVersion = VK_API_VERSION_1_3;
     ci.pVulkanFunctions = &f;
-    // (64 MB blocks on > 8 GB cards; 32 MB on <= 8 GB cards to halve fragmentation in default heap 0 blocks)
-    ci.preferredLargeHeapBlockSize = device_local_heap_bytes() <= vram_compact::GLOBAL_MIN_GRAPHICS_REQ ? (32ull << 20) : (64ull << 20);
+    ci.preferredLargeHeapBlockSize = 64ull << 20;   // (64 MB blocks: Eglantine found 256 MB ones wasted VRAM)
+    // (ps5, 2026-11-10) RX_VK_VMA_BLOCK_MB=<n>, 4 to 256: the blocks' size. On the console a block is direct memory from the moment
+    // it is made, whatever it holds: 75 blocks of 2574 MB held 2023 MB of allocations where the title stopped at its memory floor
+    if (const char* e = getenv("RX_VK_VMA_BLOCK_MB")) {
+        ci.preferredLargeHeapBlockSize = (uint64_t)std::clamp(atoi(e), 4, 256) << 20;
+        logf("vk: RX_VK_VMA_BLOCK_MB: blocks of %llu MB", (unsigned long long)(ci.preferredLargeHeapBlockSize >> 20));
+    }
     return vmaCreateAllocator(&ci, &vma) == VK_SUCCESS;
 }
 
@@ -124,7 +219,7 @@ VmaPool target_images_pool() {
     pi.blockSize = block_size;
     pi.priority = memory_tiers().targets;
     if (vmaCreatePool(vma, &pi, &target_image_pool) != VK_SUCCESS) target_image_pool = VK_NULL_HANDLE;
-    logf("vk: render targets' images from blocks of their own (%llu MB, memory type %u)%s", (unsigned long long)(block_size >> 20),
+    logf("vk: render targets' images from blocks of their own (%llu MB, memory type %u)%s", (unsigned long long)(image_block() >> 20),
          type, target_image_pool ? "" : ": not made");
     return target_image_pool;
 }
@@ -137,8 +232,12 @@ VmaPool target_images_pool() {
 static size_t blocks_at_start(bool holds_textures) {
     if (!holds_textures) return 0;
     if (const int set = settings_start().image_prealloc_blocks; set > 0) return (size_t)(set - 1);
+#ifdef __PROSPERO__   // (ps5, Grapnel: none unless asked: a block is direct memory from the moment it is made)
+    return 0;
+#endif
     return (size_t)vram_compact::blocks_at_start(device_local_heap_bytes(), image_block(), holds_textures,
                                                  dev.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU);
+#endif
 }
 /// The pool with n blocks made now, or empty when there is no room for them (its blocks made as needed); the blocks made
 static size_t make_pool(VmaPoolCreateInfo pi, size_t n, VmaPool& pool) {
@@ -358,6 +457,7 @@ bool create_image(const VkImageCreateInfo& ci, VkImage& image, VmaAllocation& al
     ai.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
     ai.priority = memory_priority::image(memory_tiers(), target, textures);   // (a memory object of its own; a pool's block has its pool's)
     if (dev.memory_budget) ai.flags = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
+    if (!dedicated && image_dedicated_from() && image_bytes_about(ci) >= image_dedicated_from()) dedicated = true;   // (ps5: above)
     if (dedicated) {   // (a memory object of its own, which freeing gives back whole: a pool's block is kept by VMA when it empties)
         VmaAllocationCreateInfo dai = ai;
         dai.flags |= VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
@@ -1060,6 +1160,24 @@ void vma_log_heaps() {
     logf("%s", line);
     vma_log_default_blocks();
 }
+#ifdef __PROSPERO__
+/// (ps5, 2026-11-10: the memory watch's line, host/hos_thread.c: what VMA holds in each heap, for the moment the title ends
+/// itself. From any thread; nothing before the allocator is made)
+extern "C" void rx_ps5_vk_memory_note(char* buf, size_t cap) {
+    if (!cap) return;
+    buf[0] = 0;
+    if (!vma) return;
+    VmaBudget b[VK_MAX_MEMORY_HEAPS]{};
+    vmaGetHeapBudgets(vma, b);
+    int n = 0;
+    for (uint32_t h = 0; h < dev.memory.memoryHeapCount && n < (int)cap - 120; h++)
+        n += snprintf(buf + n, cap - n, " heap %u%s: VMA %u blocks %llu MB holding %u allocations %llu MB, the driver counts %llu of %llu MB;", h,
+                      (dev.memory.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) ? " (device)" : " (system)",
+                      b[h].statistics.blockCount, (unsigned long long)(b[h].statistics.blockBytes >> 20),
+                      b[h].statistics.allocationCount, (unsigned long long)(b[h].statistics.allocationBytes >> 20),
+                      (unsigned long long)(b[h].usage >> 20), (unsigned long long)(b[h].budget >> 20));
+}
+#endif
 bool vram_usage(uint64_t* used, uint64_t* budget, uint64_t* block_free) {
     VmaBudget b[VK_MAX_MEMORY_HEAPS]{};
     vmaGetHeapBudgets(vma, b);
@@ -1107,7 +1225,12 @@ bool vram_usage(uint64_t* used, uint64_t* budget, uint64_t* block_free) {
     // is, the count is within it: room in the blocks keeps the 97% squeeze waiting and the hold's line rises with the count, while
     // the driver pages: frames of seconds. vram_compact::past_allowance makes it a tenth under the count, so every rule sees the
     // count past it and gives back until the driver reports an allowance over the count again
+#ifdef __PROSPERO__   // (ps5, Grapnel: off unless RX_VK_ALLOWED_AT_COUNT=1: the console's texture rules read the driver as before #1091)
+    static const bool at_count_rule = getenv("RX_VK_ALLOWED_AT_COUNT") && atoi(getenv("RX_VK_ALLOWED_AT_COUNT")) != 0;
+    if (at_count_rule) {
+#else
     {
+#endif
         const uint64_t was = t;
         t = vram_compact::past_allowance(u, t);
         static std::atomic<int> told{0};

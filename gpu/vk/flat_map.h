@@ -26,6 +26,11 @@ public:
         }
     }
     Slot* end() const { return nullptr; }
+    /// (ps5, lot 67: RX_VK_TEX_LEAN) The line find(key) reads first, asked of the memory now: a lookup made a little later finds it
+    /// there. Nothing is read or changed
+    void prefetch(K key) const {
+        if (count_) __builtin_prefetch(&slots_[index(key)]);
+    }
 
     V& operator[](K key) {
         if (Slot* s = find(key)) return s->second;

@@ -725,8 +725,14 @@ int hos_display_init(void) {
     if (hos_sdl_load() == 2) hos_sdl_hint("SDL_VIDEO_WAYLAND_PREFER_LIBDECOR", "1");
     if (!hos_sdl_init(HOS_SDL_VIDEO | HOS_SDL_EVENTS)) {
         hos_log("display: SDL_Init: %s: no window", hos_sdl_error());
+#ifdef __PROSPERO__
+        /* (ps5) always so on the console: hos_sdl_ps5.c makes no SDL window, the renderer makes its own surface on the
+           console's display (display_run). 0, no window: the game goes on, as before upstream's main stopped at -1 */
+        return 0;
+#else
         fprintf(stderr, "display: SDL_Init: %s: no window\n", hos_sdl_error());
         return -1;
+#endif
     }
     int w = 0, h = 0;
     if (hos_sdl_desktop_size(&w, &h)) hos_posix_window[1] = w, hos_posix_window[2] = h;
@@ -773,9 +779,37 @@ static void headless_renderer_start(void) {
     WaitForSingleObject(t, INFINITE);
     CloseHandle(t);
 }
+#ifdef __PROSPERO__
+/* (ps5) The console has no window system: with no SDL window (host/posix/hos_sdl_ps5.c), the renderer makes its surface on the
+   TV itself, a VK_KHR_display plane over VideoOut (gpu/vk/vk_ps5.cpp, MkwVkDisplay). HOOKSHOT_PS5_DISPLAY=<w>x<h>[@<hz>]: the
+   mode (default: the largest the display offers, at 59.94 Hz; 3840x2160, 2560x1440 or 1920x1080, @120 for 119.88 Hz, which
+   param.json's high frame rate bit allows). The TV is always the window in front: the controllers and the Insert menu count
+   (nn_hid.c, vk_menu.cpp ask GetForegroundWindow). 1 when the renderer started on it */
+static int ps5_display_start(void) {
+    static MkwVkDisplay display = {MKWVK_DISPLAY_VERSION, 0, 0, 0};
+    const char *e = getenv("HOOKSHOT_PS5_DISPLAY");
+    unsigned w = 0, h = 0, hz = 0;
+    if (e && sscanf(e, "%ux%u@%u", &w, &h, &hz) >= 2) display.width = w, display.height = h;
+    if (hz) display.refresh_mhz = hz >= 100 ? 119880 : 59940;
+    hos_log("display: the console's display (VK_KHR_display over VideoOut), %ux%u at %s", display.width, display.height,
+            display.refresh_mhz == 119880 ? "119.88 Hz" : "59.94 Hz");
+    if (!rx_start(&display)) return 0;
+    hos_posix_window[0] = 1, hos_posix_window[1] = 3840, hos_posix_window[2] = 2160, hos_posix_window[3] = 1;
+    return 1;
+}
+#endif
 
 /* the game's thread, when NVN is up (hos_main.c): the window is made on the main thread, which waits for this */
 void hos_display_start(void) {
+#ifdef __PROSPERO__
+    /* (ps5) always the console's display, whether host/posix/hos_sdl_ps5.c says SDL is there (its controllers and sound) or
+       not: there is no window to make, and the renderer makes its own surface. As the window's renderer_main: not started
+       again offscreen when it fails, which would make a second Vulkan instance */
+    if (!env_on("HOS_HEADLESS")) {
+        if (!ps5_display_start()) hos_log("display: the renderer did not start on the console's display: nothing is shown");
+        return;
+    }
+#endif
     if (env_on("HOS_HEADLESS") || !sdl_ready) {   /* no window: the renderer still draws, offscreen (screenshots) */
         headless_renderer_start();
         return;
@@ -1162,6 +1196,16 @@ void hos_display_loop(void) {
     if (!sdl_ready) {
         for (;;) Sleep(1000);
     }
+#ifdef __PROSPERO__
+    /* (ps5) no window (the renderer is on the TV: hos_display_start): the controllers polled here, as the window's loop does
+       (host/pad_sdl.c leaves them to this thread when hos_display_owns_sdl), and the events read and let go: the shell ends
+       the title, nothing else comes */
+    for (;;) {
+        HosSdlEvent e;
+        hos_sdl_pads_pump();
+        hos_sdl_wait_event(&e, 4);
+    }
+#endif
     HosSdlEvent e;
     while (!__atomic_load_n(&start_asked, __ATOMIC_ACQUIRE)) hos_sdl_wait_event(&e, 10);   /* (nothing to show yet) */
     extern float hos_aspect_ratio;

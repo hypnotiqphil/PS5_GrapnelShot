@@ -163,6 +163,14 @@ static int ini_text(const char *key, char *out, size_t size) {
 static int handheld(void) {
     static int v = -1;
     if (v < 0) v = HOS_SETTING_START(handheld_profile, 0) != 0;   /* (HOS_HANDHELD=1 sets it for a run) */
+#ifdef __PROSPERO__
+    /* (ps5, lot 74) HOOKSHOT_PS5_MENU_CONSOLE=1: the console's profile, handheld (the game's 1536 x 864), whatever the options
+       file says (gpu/vk/launcher_logic.h kConsolePinned). HOS_HANDHELD still goes over it */
+    if (!v && !getenv("HOS_HANDHELD") && env_on("HOOKSHOT_PS5_MENU_CONSOLE")) {
+        hos_log("oe: handheld_profile=0 in the options file: the console's handheld profile all the same (HOOKSHOT_PS5_MENU_CONSOLE)");
+        v = 1;
+    }
+#endif
     return v;
 }
 /* (longshot) The Insert menu's Output resolution (output_res=, the run's LONGSHOT_SET over it), docked only: a size, "<width>x<height>",

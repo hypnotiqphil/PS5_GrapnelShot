@@ -15,12 +15,18 @@
 
 namespace vram_compact {
 
-/// Global minimum graphics memory requirement for the game (~8 GB, matching Switch 2 UMA footprint).
-inline constexpr uint64_t GLOBAL_MIN_GRAPHICS_REQ = 8192ull << 20;
-
 /// Whether the textures are compacted, by RX_VK_COMPACT as the environment has it: on when it is not set, off for 0 (or empty).
 /// It was opt-in (RX_VK_COMPACT=1) while its hold could let go of textures in use; that is what hold_keeps and hold_met are for
-inline bool enabled(const char* env) { return !env || atoi(env) != 0; }
+/// (ps5) On the console it stays opt-in (RX_VK_COMPACT=1): its own pool for the textures, VMA's moves with copies on the GPU and
+/// the hold's rules were never run there, where the images have memory objects of their own (RX_VK_IMAGE_DEDICATED_KB) and the
+/// budget is RX_VK_VRAM_MB's
+inline bool enabled(const char* env) {
+#ifdef __PROSPERO__
+    return env && atoi(env) != 0;
+#else
+    return !env || atoi(env) != 0;
+#endif
+}
 
 /// The driver's count over 90% of what it allows: a run starts for less free space, and the next one sooner
 inline bool pressed(uint64_t used, uint64_t allowed) { return allowed && used > allowed / 10 * 9; }
@@ -45,9 +51,7 @@ inline uint64_t run_from(uint64_t min_free, bool is_pressed) { return is_pressed
 /// down to them (kept_only) kept the 97% rule waiting, and at 6.6 GB of the 6.5 the driver allowed a 1119 x 1119 depth image
 /// was not made and the device was lost (the Deku Tree's last cutscene)
 inline uint64_t blocks_at_start(uint64_t heap, uint64_t block, bool holds_textures, bool integrated) {
-    if (!holds_textures || !block || integrated) return 0;
-    if (heap < GLOBAL_MIN_GRAPHICS_REQ) return std::clamp<uint64_t>(heap / 100 * 8 / block, 2, 12);
-    return std::clamp<uint64_t>(heap / 100 * 15 / block, 2, 24);
+    return holds_textures && block && !integrated ? std::clamp<uint64_t>(heap / 100 * 15 / block, 2, 24) : 0;
 }
 
 /// The free space of the textures' pool a run can give back: not what the blocks made at the start hold (kept), which VMA
@@ -174,7 +178,7 @@ inline uint64_t held_budget(uint64_t budget, uint64_t total, uint64_t used, uint
 /// leaves the scene's textures no room under it, and then every texture out of view for a second went and came back when the
 /// camera turned: with the count held under a 7 GB allowance, a turning camera in Hyrule Field at DLAA let go of 2.3-2.6 GB of live
 /// textures every 600 presents and uploaded 6.8 GB in 50 seconds, against 1.4 GB with the compaction off
-inline constexpr uint64_t kHoldUnused = 180;
+inline constexpr uint64_t kHoldUnused = 600;
 
 /// Whether the hold's pass keeps a texture no render target has drawn over: one used in the last kHoldUnused presents
 inline bool hold_keeps(uint64_t unused) { return unused < kHoldUnused; }

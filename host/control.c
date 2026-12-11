@@ -49,6 +49,17 @@
 #include <time.h>
 #include <unistd.h>
 #endif
+#ifdef __PROSPERO__
+/* (ps5) The control bridge is a PC's tool (a local socket or pipe a test, a script or an agent drives the game through); on
+   the console it is not built: the calls answer as when HOS_CONTROL is unset, and nothing of the server (accept4, the
+   peer's credentials, the debug tools of hos_main.c it drives, which are Windows' and Linux's only) is linked */
+volatile int hos_control_on;
+void hos_control_start(const char *version) { (void)version; }
+int hos_control_input(uint64_t *buttons, int32_t stick[4]) { (void)buttons, (void)stick; return 0; }
+void hos_control_log(const char *line) { (void)line; }
+int hos_control_mem_level(const char *v) { return v && *v ? -1 : 0; }
+int hos_control_serve(const char *path, const HosControlGame *game) { (void)path, (void)game; return 0; }
+#else
 
 #define CTL_LINE_MAX 65536            /* a request longer than this is refused (too_long) */
 #define CTL_OUT_MAX (8u << 20)        /* a client that reads nothing while this much waits for it is let go */
@@ -2711,3 +2722,4 @@ void hos_control_start(const char *version) {
     else hos_log("control: off (HOS_CONTROL=%s could not be served)", path);
 }
 #endif
+#endif   /* (ps5: the bridge, above) */

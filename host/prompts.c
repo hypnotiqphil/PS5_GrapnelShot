@@ -76,6 +76,22 @@ static int game_dir(char *out, size_t cap) {   /* the game folder, with its sepa
     return 1;
 }
 
+/* (hookshot-ps5, lot 72) The prompts on the console: HOOKSHOT_PS5_PROMPTS=1 in hookshot_env.txt, a test switch. Off (unset,
+   the default) as before: nothing looked for, nothing written, no line said, the game's own icons (setup finds none before
+   any file call). On, as on the PC: the inputs from the game folder's prompts/ (the data root: /data/grapnel/prompts/,
+   nx2/prompt_assets.py's output made on the PC from the player's RomFS), the files served made in its cache/prompts/
+   (/data/grapnel/cache/prompts/, the one folder made on the console; writes of 16 KiB or more go through the storage
+   broker, host/posix/ps5_stdio.c). Off the console: on, as upstream */
+static int ps5_prompts(void) {
+#ifdef __PROSPERO__
+    static int on = -1;
+    if (on < 0) on = env_on("HOOKSHOT_PS5_PROMPTS");
+    return on;
+#else
+    return 1;
+#endif
+}
+
 /* the game folder's cache/prompts/, made, with its separator: what this player's face and controls make goes there. 0 when it
    cannot be made: then nothing is written (not into the current folder) and the game keeps its own icons */
 static int asset_dir(char *out, size_t cap) {
@@ -88,6 +104,7 @@ static int asset_dir(char *out, size_t cap) {
 }
 
 static int made_dir(char *out, size_t cap) {
+    if (!ps5_prompts()) return 0;   /* (ps5, the switch off: no cache/ folder on the console, the game's own icons) */
     char game[MAX_PATH];
     if (!game_dir(game, sizeof game)) return 0;
     if (snprintf(out, cap, "%scache", game) >= (int)cap) return 0;
@@ -293,6 +310,51 @@ static int sizes(const char *key, const char *mod, char *out, size_t cap) {
 
 static volatile LONG setup_state;   /* setup's: 0 not looked, 1 looking, 2 prompts, 3 none */
 
+#ifdef __PROSPERO__
+/* (lot 72, the switch on) the inputs nx2/prompt_assets.py writes, looked at once (have: prompts/ is there), each one missing
+   said. Without the font (every icon in texts) or the size table that lets it in (larger than the game's: the game would drop
+   it), none is served: the game's own icons. 1 with both */
+static int ps5_inputs(const char *dir, int have) {
+    static const char *const need[] = {"External.bfotf", "rsizetable.zs"};
+    static const char *const parts[][2] = {{"Common.bntx", "textures"}, {"Common.blarc", "Talk ring and the ocarina hint"},
+                                           {"ring.bin", "Talk ring's places"}};
+    char path[MAX_PATH];
+    if (!have) {
+        hos_log("prompts: HOOKSHOT_PS5_PROMPTS is on, but %sprompts/ is not there (nx2/prompt_assets.py's files, made on the PC "
+                "from the player's RomFS): the game's own icons", dir);
+        return 0;
+    }
+    int ok = 1;
+    for (size_t i = 0; i < sizeof need / sizeof *need; i++) {
+        snprintf(path, sizeof path, "%sprompts/%s", dir, need[i]);
+        if (GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES) {
+            hos_log("prompts: HOOKSHOT_PS5_PROMPTS is on, but %s is not there: the game's own icons", path);
+            ok = 0;
+        }
+    }
+    for (size_t i = 0; ok && i < sizeof parts / sizeof *parts; i++) {
+        snprintf(path, sizeof path, "%sprompts/%s", dir, parts[i][0]);
+        if (GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES) hos_log("prompts: no %s: the %s keep the game's own", path, parts[i][1]);
+    }
+    if (ok)
+        hos_log("prompts: on (HOOKSHOT_PS5_PROMPTS): the inputs from %sprompts/, the files served made in %scache/prompts/", dir,
+                dir);
+    return ok;
+}
+
+/* (lot 72) the face chosen: its own files, said when missing (that part keeps the game's own) */
+static void ps5_face_parts(const char *dir, int face) {
+    static const char *const files[] = {"textures.bin", "hint.bin"};
+    char path[MAX_PATH];
+    for (int i = 0; i < 2; i++) {   /* (the keyboard face's textures: the Switch's, texture_face) */
+        snprintf(path, sizeof path, "%sprompts/%s/%s", dir, faces[!i && face == HOS_PROMPT_KEYBOARD ? HOS_PROMPT_SWITCH : face],
+                 files[i]);
+        if (GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES)
+            hos_log("prompts: no %s: the %s keep the game's own", path, i ? "ocarina hint's places" : "textures");
+    }
+}
+#endif
+
 /* the game folder and the face, found once; 0 when the folder has no prompts/ (built before them: the game's own icons) */
 static int setup(char *dir, size_t cap, int *face) {
     static char d[MAX_PATH];
@@ -304,7 +366,13 @@ static int setup(char *dir, size_t cap, int *face) {
             snprintf(path, sizeof path, "%sprompts", d);
             ok = GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES;
         }
+#ifdef __PROSPERO__
+        if (ps5_prompts()) ok = ps5_inputs(d, ok);
+#endif
         if (ok) f = choose_face(d);
+#ifdef __PROSPERO__
+        if (ok) ps5_face_parts(d, f);
+#endif
         InterlockedExchange(&setup_state, ok ? 2 : 3);
     }
     while (setup_state == 1) Sleep(1);

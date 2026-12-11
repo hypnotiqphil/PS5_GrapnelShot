@@ -19,7 +19,6 @@
 #undef max
 #include <cstdlib>
 #include <cstring>
-#include <filesystem>
 #include <string>
 
 namespace mkwvk {
@@ -62,10 +61,25 @@ inline std::string game_folder_path() {
     const std::string path = game_module_string();
     return path.substr(0, path.find_last_of("\\/") + 1);
 }
+/// (ps5, Grapnel) A file's name as the console has it: longshot_* is hookshot_* there; elsewhere the name as given
+inline std::string console_name(const char* name) {
+#ifdef __PROSPERO__
+    if (!std::strncmp(name, "longshot_", 9)) return std::string("hookshot_") + (name + 9);
+#endif
+    return name;
+}
 inline bool organized_game() { return GetFileAttributesA((game_folder_path() + "data/image.bin").c_str()) != INVALID_FILE_ATTRIBUTES; }
 inline std::string data_file(const char* name) { return game_folder_path() + (organized_game() ? "data/" : "") + name; }
 /// <game folder>/<sub>/<name>, the folder made when it is not there (the host makes it at its start; a tool may not have)
 inline std::string game_sub_path(const char* sub, const char* name) {
+#ifdef __PROSPERO__   // (ps5, Grapnel: <game folder>/<name> under its console name: no cache/ nor logs/ on the console)
+    (void)sub;
+    return game_folder_path() + console_name(name);
+#endif
+#ifdef __PROSPERO__
+    (void)sub;
+    return game_folder_path() + console_name(name);
+#endif
     const std::string dir = game_folder_path() + sub;
     if (GetFileAttributesA(dir.c_str()) == INVALID_FILE_ATTRIBUTES) CreateDirectoryA(dir.c_str(), nullptr);
     return dir + "/" + name;

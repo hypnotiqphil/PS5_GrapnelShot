@@ -1553,13 +1553,7 @@ static int au_device_channels(void) {
             if (SUCCEEDED(d->lpVtbl->Activate(d, &iid_audio_client, CLSCTX_ALL, NULL, (void **)&a)) && a) {
                 WAVEFORMATEX *mix = NULL;
                 if (SUCCEEDED(a->lpVtbl->GetMixFormat(a, &mix)) && mix) {
-                    const int extensible = mix->wFormatTag == WAVE_FORMAT_EXTENSIBLE &&
-                                           (size_t)mix->cbSize >= sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX);
-                    const unsigned long mask = extensible ? (unsigned long)((WAVEFORMATEXTENSIBLE *)mix)->dwChannelMask : 0;
-                    n = au_layout_channels(mix->nChannels, extensible, mask);
-                    if (n != mix->nChannels)
-                        hos_log("audio: the default output has %d channels but not 5.1 speakers (channel mask %#lx): "
-                                "counted as stereo", mix->nChannels, mask);
+                    n = mix->nChannels;
                     CoTaskMemFree(mix);
                 }
                 a->lpVtbl->Release(a);
@@ -2256,7 +2250,9 @@ static DWORD WINAPI renderer_main(void *p) {
             gain_frames = 0;
             continue;
         }
+#ifndef __PROSPERO__   /* (ps5: the console lists no output, so no preference can change: not looked at every 5 ms, #1001) */
         output_route_update();
+#endif
         au_lock();
         if (ncmds && hos_now_ns() - last_update_ns > 50000000) commit();   /* (no update came: see "parameter updates") */
         render_frame(pcm, out_channels);

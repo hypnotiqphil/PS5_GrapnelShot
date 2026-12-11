@@ -74,7 +74,26 @@ int hos_prompts_live_parts(void);   /* prompts.c */
 void hos_mark_written(const void *p, size_t n);
 #endif
 
-static void host_log(const char *line) { hos_log("%s", line); }
+#ifdef __PROSPERO__
+#include "ps5.h"   /* (host/posix/ps5.h: the stage trail, hookshot_stages.txt) */
+/* (ps5) the renderer's lines that mark the steps of its start go to the stage trail too (host/posix/ps5_early.c): the device,
+   the display, the program cache, the precompile's start and end */
+static void trail_renderer_line(const char *line) {
+    static const char *const marks[] = {"vk: PlayStation", "vk: the console's display", "vk: swapchain", "vk: program cache ",
+                                        "vk: precompile", "vk: prepared ", "vk: the last start", "vk: the last two starts"};
+    for (size_t i = 0; i < sizeof marks / sizeof *marks; i++)
+        if (!strncmp(line, marks[i], strlen(marks[i]))) {
+            hos_ps5_trail("renderer: %s", line);
+            return;
+        }
+}
+#endif
+static void host_log(const char *line) {
+    hos_log("%s", line);
+#ifdef __PROSPERO__
+    trail_renderer_line(line);
+#endif
+}
 #if defined(A64_WRITE_TRACK) && !defined(__EMSCRIPTEN__)
 int hos_gpu_guest_ranges(uint64_t (*out)[2], int max);
 /* The soft write watch's marks (rt/a64.h A64_MARK, hos_mark_written) over the GPU-visible ranges, read and cleared:
@@ -805,7 +824,6 @@ int rx_start(void *hwnd) {
     }
     if (r) hos_log("rx: the Vulkan back end could not start on the window: nothing is drawn");
     const int ok = wgr_start(hwnd);
-    if (ok) hos_log("report: renderer WebGPU (no usable Vulkan device)");
     flush_early();
     return ok;
 }
@@ -878,6 +896,31 @@ void rx_wait_writebacks_reading(const void *p, uint64_t n) {
     vk ? vk->wait_writebacks_reading(p, n) : wgr_wait_writebacks_reading(p, n);
 }
 void rx_nvn_finish(void) { vk ? vk->nvn_finish() : wgr_nvn_finish(); }
+#ifdef __PROSPERO__
+unsigned long rx_ps5_presents;   /* (the scheduling report's frame count: host/hos_thread.c) */
+unsigned long rx_ps5_mesh_draws;   /* (mesh draws recorded so far: gpu/vk/vk_replay.cpp) */
+#endif
+#ifdef __PROSPERO__
+/* (ps5) "; the window: ..." for a trail line: what the guest window backs, what the renderer's imports pinned of it and
+   backed that nothing had (a 16 MiB chunk past what the game uses), and the decommits that met pinned units (zeroed and
+   kept: each one a unit that would have gone from under the GPU before host/posix/ps5_window.c's pins) */
+static const char *window_note(char *buf, size_t cap) {
+    struct hos_ps5_guest_stats w;
+    hos_ps5_guest_stats(&w);
+    snprintf(buf, cap, "; the window: %llu MiB backed (peak %llu), %llu MiB pinned by %llu imports (%llu MiB of it backed by them, "
+             "%llu refused), %llu pinned units kept through %llu decommits, %llu units given back, %llu commits failed (last error %#x); "
+             "shared zeros (mode %d): %llu MiB behind them now, %llu units mapped, %llu given memory since, %llu refused; zero units "
+             "put back (mode %d): %llu in %llu passes, %llu given memory again",
+             (unsigned long long)(w.backed_bytes >> 20), (unsigned long long)(w.peak_backed_bytes >> 20),
+             (unsigned long long)(w.pinned_bytes >> 20), (unsigned long long)w.pins, (unsigned long long)(w.pin_backed_bytes >> 20),
+             (unsigned long long)w.pin_failures, (unsigned long long)w.pinned_kept_units, (unsigned long long)w.pinned_kept_calls,
+             (unsigned long long)w.decommit_units, (unsigned long long)(w.commit_failures + w.fault_failures), (unsigned)w.last_error,
+             w.zero_mode, (unsigned long long)(w.zero_bytes >> 20), (unsigned long long)w.zero_maps, (unsigned long long)w.zero_upgrades,
+             (unsigned long long)w.zero_failures, w.reclaim_mode, (unsigned long long)w.reclaim_units, (unsigned long long)w.reclaim_passes,
+             (unsigned long long)w.reclaim_rebacked);
+    return buf;
+}
+#endif
 static volatile LONG presents;   /* (the frames shown, for the camera jitter below) */
 static uint64_t control_picture;
 
@@ -964,6 +1007,21 @@ int rx_control_picture(HosControlPicture *out) {
 
 static void nvn_present_with_generation(const nvn_tex *t, const int crop[4], uint64_t generation) {
     InterlockedIncrement(&presents);
+#ifdef __PROSPERO__
+    HOS_CPU_MARK(0);   /* (lot 40: the presenting thread publishes its CPU time once a frame, HOOKSHOT_PS5_THREAD_TIMES; off, a load) */
+    /* (ps5) the stage trail: the first present asked and done, then every 60th up to the 600th */
+    const unsigned long n = __atomic_add_fetch(&rx_ps5_presents, 1, __ATOMIC_RELAXED);
+    if (n == 1) hos_ps5_trail("frames: the first present: asked (rx_nvn_present, %s)", vk ? "Vulkan" : "WebGPU");
+#endif
+#ifdef __PROSPERO__
+    /* (the presents once mesh draws are recorded, the game's 3D scenes: each of the first 20 asked and done, then every 30th
+       up to the 3000th, with the memory. The 13th run's console went down there with nothing written) */
+    static unsigned long scene;
+    const unsigned long md = __atomic_load_n(&rx_ps5_mesh_draws, __ATOMIC_RELAXED);
+    const unsigned long sn = md ? ++scene : 0;
+    const int crumb = sn && (sn <= 20 || (sn % 30 == 0 && sn <= 3000));
+    if (crumb) hos_ps5_trail("gpu: present %lu of the 3D scene asked (%lu mesh draws recorded so far, frame %lu)", sn, md, n);
+#endif
     hos_slow_frame_present();   /* (HOS_SLOW_FRAMES: a late frame's samples written out, host/slow_frames.c) */
     hos_ab_present();   /* (longshot) HOS_AB: the frame counted for its side (host/hos_ab.c) */
     if (hos_control_on) control_picture_note(t, crop);
@@ -976,6 +1034,28 @@ static void nvn_present_with_generation(const nvn_tex *t, const int crop[4], uin
     if (vk && generation && vk->nvn_present_trial) vk->nvn_present_trial(t, crop, generation);
     else if (vk) vk->nvn_present(t, crop);
     else wgr_nvn_present(t, crop);
+#ifdef __PROSPERO__
+    if (crumb) {
+        char mem[200], win[640];
+        /* (the window's counters on the first, the 20th and every 30th: the other lines stay short) */
+        hos_ps5_trail("gpu: present %lu of the 3D scene done%s%s", sn, hos_ps5_trail_memory(mem, sizeof mem),
+                      sn == 1 || sn >= 20 ? window_note(win, sizeof win) : "");
+    }
+    /* (and every 1800th present, 30 s, from the start: the 13th run's trail had the memory up to the 600th present, 5.4 GiB
+       of direct memory free, and nothing after; the driver's heap budgets in the log say about 2.2 GiB were left by the end of
+       the intro, before the scene's own textures and pools) */
+    if (n % 1800 == 0) {
+        char mem[200], win[640];
+        hos_ps5_trail("frames: %lu presented%s%s", n, hos_ps5_trail_memory(mem, sizeof mem), window_note(win, sizeof win));
+    }
+    /* (the memory on the first and every 300th: what the renderer and the game took of flexible memory, which param.json's
+       kernel.flexibleMemorySize is sized from: nx2/toolchain_ps5.py flexible_mb) */
+    if (n == 1 || (n % 60 == 0 && n <= 600)) {
+        char mem[200];
+        if (n == 1) hos_ps5_trail("frames: the first present: done%s", hos_ps5_trail_memory(mem, sizeof mem));
+        else hos_ps5_trail("frames: %lu presented%s", n, n % 300 == 0 ? hos_ps5_trail_memory(mem, sizeof mem) : "");
+    }
+#endif
 }
 
 void rx_nvn_present(const nvn_tex *t, const int crop[4]) { nvn_present_with_generation(t, crop, 0); }
@@ -990,6 +1070,7 @@ void rx_nvn_present_trial(const nvn_tex *t, const int crop[4], uint64_t generati
    the camera's uniform buffer (gpu/vk/vk_temporal.cpp), so this only has to pick sub-pixel offsets that cover a pixel evenly:
    the Halton (2, 3) sequence, over as many frames as the upscaler's scale wants (HOS_OPT_DLSS_JITTER_PHASES: gpu/vk/dlss_math.h
    dlss_jitter_phases, 8 for DLAA up to 64). */
+int rx_option(int id, int otherwise);   /* (below; the console build refuses an undeclared call) */
 int hos_dlss_jitter_clip(uint64_t projection, float out[2]) {
     static SRWLOCK lock = SRWLOCK_INIT;
     static LONG at = -1;

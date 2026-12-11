@@ -65,14 +65,6 @@ bool prepare(VkCommandBuffer cmd, Texture* in, VkImageView in_view, Frame& out);
 /// (or it is older than the frame before), so a present never interpolates with another frame's depth and motion
 bool take(Frame& out);
 
-/// (longshot) The temporal chain's motion for this frame (vk_temporal.cpp: an engine's, or temporal_fg_inputs' with none), the
-/// skinned draws' own in it, copied over the camera's alone that prepare made: the same units (render pixels toward the frame
-/// before, the jitter taken off) from the same camera, so only the actors change. Taken only for the frame prepare made at
-/// this dispatch, at the same size, with a frame before (false otherwise, and the camera's motion stays)
-bool take_motion(VkCommandBuffer cmd, VkImage motion, uint32_t width, uint32_t height);
-/// How many frames took the chain's motion so far (take_motion), for the log
-uint64_t motions_taken();
-
 /// FSR 3.1's upscaler drew this frame, rw x rh into dw x dh: the host's jitter follows FSR (jitter_size)
 void upscaled(uint32_t rw, uint32_t rh, uint32_t dw, uint32_t dh);
 

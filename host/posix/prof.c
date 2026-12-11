@@ -1,5 +1,5 @@
 /* (linux) host/mkw_glue.c's profilers, with the same variables and the same lines in the log and files:
-   HOS_PROFILE_EVERY=<seconds> (the busiest threads), HOS_THREAD_TIMES=<seconds> (threads over 5% of a core), HOS_SAMPLE=<thread
+   HOS_PROFILE=<seconds> (the busiest threads), HOS_THREAD_TIMES=<seconds> (threads over 5% of a core), HOS_SAMPLE=<thread
    name> + HOS_SAMPLE_FILE (one thread's stacks every millisecond), HOS_SAMPLE_ALL=<path> (every guest thread and the
    renderer's at once, every 2 ms, while <path>.go exists) and HOS_WATCH=<file> (data breakpoints on guest addresses).
    Windows reads other threads with SuspendThread + GetThreadContext + RtlVirtualUnwind and sets debug registers; here:
@@ -95,7 +95,7 @@ static int tasks(Task *out, int max) {
     return n;
 }
 
-/* HOS_PROFILE_EVERY=<seconds>: every interval, the busiest threads and their share of a core */
+/* HOS_PROFILE=<seconds>: every interval, the busiest threads and their share of a core */
 static DWORD WINAPI prof_thread(void *p) {
     const DWORD ms = (DWORD)(uintptr_t)p * 1000;
     enum { MAXT = 512 };
@@ -362,12 +362,12 @@ static uintptr_t exe_base(void) {
     return base;
 }
 
-/* HOS_SAMPLE=<thread name> (with HOS_PROFILE_EVERY=<seconds>): that thread sampled every millisecond; every interval its
+/* HOS_SAMPLE=<thread name> (with HOS_PROFILE=<seconds>): that thread sampled every millisecond; every interval its
    most frequent places, as module+offset of the leaf and of the first frame in the runtime under it. HOS_SAMPLE_FILE:
    every sample's whole stack too, a line of frames leaf first (scripts/perf.py stacks) */
 static DWORD WINAPI sample_thread(void *p) {
     const char *want = (const char *)p;
-    const DWORD ms = (DWORD)atoi(getenv("HOS_PROFILE_EVERY")) * 1000;
+    const DWORD ms = (DWORD)atoi(getenv("HOS_PROFILE")) * 1000;
     sampling_init();
     int tid = 0;
     while (!tid) {   /* (the renderer's threads start late) */
@@ -479,8 +479,7 @@ static DWORD WINAPI sample_all_thread(void *p) {
             Sleep(200);
             continue;
         }
-        int opened = 0;
-        if (!ring && !out) {
+        if (!out) {
             out = fopen(path, "a");
             if (!out) { Sleep(1000); continue; }
             opened = 1;
@@ -516,7 +515,7 @@ static DWORD WINAPI sample_all_thread(void *p) {
             uintptr_t pcs[16];
             const int n = sample_one(th[i], pcs, 16);
             if (n < 0) continue;
-            if (at && !ring) fprintf(out, "# at %lld\n", (long long)hos_now_ns());
+            if (at) fprintf(out, "# at %lld\n", (long long)hos_now_ns());
             char line[1024];
             int len = snprintf(line, sizeof line, "%ld %s|", ms, tn[i]);
             for (int depth = 0; depth < n && len < (int)sizeof line - 96; depth++) {
@@ -525,10 +524,8 @@ static DWORD WINAPI sample_all_thread(void *p) {
                 len += snprintf(line + len, sizeof line - len, "%s%s+%llx", depth ? ";" : "", mi < 0 ? "?" : mods[mi].name,
                                 (unsigned long long)(pcs[depth] - base));
             }
-            if (ring) hos_slow_sample(sweep_ns, strchr(line, ' ') + 1);
-            else hos_sample_write(out, line);   /* (packed with HOS_SAMPLE_PACKED: host/profiling.c) */
+            fprintf(out, "%s\n", line);
         }
-        if (ring) hos_slow_sweep_done();
     }
     return 0;
 }
@@ -652,15 +649,12 @@ static DWORD WINAPI watch_thread(void *p) {
 void hos_prof_start(void) {
     const char *tt = getenv("HOS_THREAD_TIMES");
     if (tt && atoi(tt) > 0) CreateThread(NULL, 0, thread_times_thread, (void *)(uintptr_t)atoi(tt), 0, NULL);
-    const char *e = getenv("HOS_PROFILE_EVERY");
+    const char *e = getenv("HOS_PROFILE");
     if (e && atoi(e) > 0) CreateThread(NULL, 0, prof_thread, (void *)(uintptr_t)atoi(e), 0, NULL);
     const char *s = getenv("HOS_SAMPLE");
     if (e && atoi(e) > 0 && s && *s) CreateThread(NULL, 0, sample_thread, (void *)s, 0, NULL);
     const char *all = getenv("HOS_SAMPLE_ALL");
     if (all && *all) CreateThread(NULL, 0, sample_all_thread, (void *)all, 0, NULL);
-    const char *slow = hos_slow_frames_path();   /* (longshot: the slow-frame recorder, host/slow_frames.c) */
-    if (slow) CreateThread(NULL, 0, sample_all_thread, (void *)slow, 0, NULL);
     const char *watch = getenv("HOS_WATCH");
     if (watch && *watch) CreateThread(NULL, 0, watch_thread, (void *)watch, 0, NULL);
-    hos_profiling_start();   /* (longshot: HOS_PROFILE=1, the profiling mode: host/profiling.c) */
 }

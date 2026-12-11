@@ -3,8 +3,9 @@
      save:     <user>/save-work/<uid> (MountSaveData; committed files in <user>/save/<uid>)
      cache:    <user>/cache/<index>  (MountCacheStorage)
      temp:     <user>/temp           (MountTemporaryStorage)
-   hos_romfs_dir and hos_user_dir are set by hos_main.c. Reads are positional (ReadFile with an offset), so any number
-   of guest threads can read one file at once. Results: switchbrew "Error codes" (module 2 = fs). */
+   hos_romfs_dir and hos_user_dir are set by hos_main.c. Reads are positional (ReadFile with an offset; pread on the
+   package's one descriptor), so any number of guest threads can read one file at once. Mods' files (mods.c) and
+   HOS_FS_OVERLAY's are host files over either. Results: switchbrew "Error codes" (module 2 = fs). */
 #include "hos.h"
 #include "romfs.h"
 #include "romfs_index.h"
@@ -15,6 +16,9 @@
 #include <string.h>
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#ifdef __PROSPERO__
+#include "ps5.h"   /* (host/posix: hos_ps5_guest_commit, for the package's reads into guest memory) */
+#endif
 #ifndef LONGSHOT_ENV_H   /* (env_on: the switches' one rule) */
 #include "../gpu/vk/compat/longshot_env.h"
 #endif
@@ -197,7 +201,7 @@ static int mount_entry(const char *name, const char *root, int writable, Save *s
     mounts[i].save = save;
     ReleaseSRWLockExclusive(&mount_lock);
     if (writable) CreateDirectoryA(root, NULL);
-    hos_log("fs: mounted %s: -> %s", name, root);
+    hos_log("fs: mounted %s: -> %s%s", name, root, nup ? " (the package's RomFS)" : "");
     return 1;
 }
 
@@ -268,12 +272,13 @@ static int host_path(const char *guest_mem, char *out, size_t cap, int *writable
         }
     }
     ReleaseSRWLockShared(&mount_lock);
-    for (char *p = out; ok && *p; p++) if (*p == '/') *p = '\\';
+    for (char *p = out; ok == 1 && *p; p++) if (*p == '/') *p = '\\';
     return ok;
 }
 
-/* For other OS layer parts that open game files themselves (videos): "mount:/a/b" -> host path, 0 if unknown. */
-int hos_fs_host_path(const char *guest, char *out, size_t cap) { return host_path(guest, out, cap, NULL); }
+/* For other OS layer parts that open game files themselves (videos): "mount:/a/b" -> host path, 0 if unknown (or in the
+   package: no host file has it then; nothing in this tree calls this now). */
+int hos_fs_host_path(const char *guest, char *out, size_t cap) { return host_path(guest, out, cap, NULL) == 1; }
 
 /* (longshot) a guest string: "" unless it lies in guest memory and ends within FS_PATH_MAX bytes */
 static const char *gstr(uint64_t a) {
@@ -974,13 +979,13 @@ static int save_publish(Save *s) {
 /* ---- mounts --------------------------------------------------------------------------------------------------- */
 HLE(_ZN2nn2fs22QueryMountRomCacheSizeEPm) { G64(ARG(0)) = 0x10000; RET(0); }
 HLE(_ZN2nn2fs8MountRomEPKcPvm) {
-    if (!hos_romfs_dir) hos_fatal(c, "fs: MountRom but no RomFS folder given (--romfs)");
+    if (!hos_romfs_dir) hos_fatal(c, "fs: MountRom but no RomFS folder given (--romfs, or --nup)");
     RET(mount(gstr(ARG(0)), hos_romfs_dir, 0) ? 0 : R_NOT_MOUNTED);
 }
 /* (longshot) MountRom(char const* name): the cacheless overload the game uses (SDK 22). Left to the SDK it opens the
    file-system proxy over IPC and aborts on the empty reply. */
 HLE(_ZN2nn2fs8MountRomEPKc) {
-    if (!hos_romfs_dir) hos_fatal(c, "fs: MountRom but no RomFS folder given (--romfs)");
+    if (!hos_romfs_dir) hos_fatal(c, "fs: MountRom but no RomFS folder given (--romfs, or --nup)");
     RET(mount(gstr(ARG(0)), hos_romfs_dir, 0) ? 0 : R_NOT_MOUNTED);
 }
 
@@ -1319,7 +1324,7 @@ HLE(_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci) {
     }
     { int hos_ultrawide_redirect(const char *guest, char *out, size_t cap);   /* (totk_ultrawide_ui.c: the HUD) */
       char alt[HOS_FS_PATH];
-      if (!want_write && hos_ultrawide_redirect(g, alt, sizeof alt)) snprintf(path, sizeof path, "%s", alt); }
+      if (!want_write && hos_ultrawide_redirect(g, alt, sizeof alt)) snprintf(path, sizeof path, "%s", alt), kind = 1; }
     if (!want_write && hos_blank_cached_icon(g, path)) { if (away) hos_vcore_back(); RET(R_PATH_NOT_FOUND); return; }
     if (!want_write) fs_overlay_path(g, path, sizeof path);
     { int hos_stand_in_damaged(const char *guest, char *path, size_t cap);   /* (game-core's fixes/damaged_files.rs: an incomplete dump) */
@@ -1432,6 +1437,8 @@ static uint64_t read_at(Ctx *c, uint64_t id, int64_t off, uint64_t buf, uint64_t
         if (fs_trace()) hos_log("fs: read %s at %lld, %llu bytes", fh->path, (long long)off, (unsigned long long)size);
         hos_sleep_ns(delay_ns);
     }
+#ifndef __PROSPERO__   /* (ps5: not on the console, as Grapnel: host/posix's reads back their guest buffer themselves; hos_commit
+                          there would back up to HOOKSHOT_PS5_EAGER_MB of it at once) */
     /* (the kernel's ReadFile does not fault pages in: a heap page nothing touched yet (hos_mem.c, committed on touch) is
        committed for it first, or the read fails with ERROR_NOACCESS. Refused (the commit limit, logged with the out-of-memory
        notice): nothing is read, and the caller reports an error rather than a short read) */
@@ -1441,7 +1448,11 @@ static uint64_t read_at(Ctx *c, uint64_t id, int64_t off, uint64_t buf, uint64_t
         *oom = 1;
         return 0;
     }
+#endif
     if (fh->rom) {   /* (longshot) from the RomFS (romfs.h), at the file's offset: a positional read, no lock */
+#ifdef __PROSPERO__   /* (the kernel writes into guest memory with no fault to back it on: as win32_posix.c's ReadFile) */
+        if (size && hos_ps5_in_guest(GP(buf), (size_t)size)) hos_ps5_guest_commit(GP(buf), (size_t)size);
+#endif
         const int64_t got = hos_romfs_file_read(fh->rom, (uint64_t)off, GP(buf), size);
         done = got > 0 ? (uint64_t)got : 0;
     }
@@ -1489,6 +1500,7 @@ HLE(_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvmRKNS0_10ReadOptionE) {
 }
 /* GetFileSize(long*, FileHandle) */
 HLE(_ZN2nn2fs11GetFileSizeEPlNS0_10FileHandleE) {
+    Handle *fh = get_handle(c, ARG(1));
     LARGE_INTEGER sz = {0};   /* (longshot: a folder's handle has no size: 0, not the host stack's bytes) */
     const int away = hos_vcore_away();
     AcquireSRWLockShared(&file_call_lock);
@@ -1510,6 +1522,7 @@ static void fs_write_file(Ctx *c, Handle *fh) {
     fh->written = 1;
     /* (longshot) from guest memory only, and the whole size: a DWORD cut wrote less than asked and said so */
     if (ARG(3) <= 0xFFFFFFFFu && hos_guest_range(ARG(2), ARG(3))) {
+#ifndef __PROSPERO__   /* (ps5: host/posix's WriteFile backs its guest buffer itself, as before) */
         if (ARG(3) && !hos_commit(ARG(2), ARG(3))) {   /* (as the read: refused, an error, not a short write) */
             fh->spoiled = 1;
             if (fh->save) { SaveNote *n = save_note(fh->save, fh->relative, 'F'); if (n) n->failed = 1; }
@@ -1738,7 +1751,7 @@ static const char *rom_rel(const char *guest) {   /* the path inside the RomFS m
     int rom = 0;
     for (int i = 0; i < nmounts; i++)
         if (strlen(mounts[i].name) == (size_t)(colon - guest) && !strncmp(mounts[i].name, guest, (size_t)(colon - guest)))
-            rom = !mounts[i].writable && !strcmp(mounts[i].root, hos_romfs_dir);
+            rom = !mounts[i].writable && (mounts[i].nup || !strcmp(mounts[i].root, hos_romfs_dir));
     ReleaseSRWLockShared(&mount_lock);
     if (!rom) return NULL;
     const char *rest = colon + 1;
@@ -1755,7 +1768,8 @@ static int is_mod_dir(const char *guest) {
 /* GetEntryType(DirectoryEntryType*, char const*): 0 directory, 1 file */
 HLE(_ZN2nn2fs12GetEntryTypeEPNS0_18DirectoryEntryTypeEPKc) {
     char path[HOS_FS_PATH];
-    if (!host_path(gstr(ARG(1)), path, sizeof path, NULL)) { RET(R_PATH_NOT_FOUND); return; }
+    const int kind = host_path(gstr(ARG(1)), path, sizeof path, NULL);
+    if (!kind) { RET(R_PATH_NOT_FOUND); return; }
     hos_blank_cached_icon(gstr(ARG(1)), path);
     const int in_romfs = romfs_rel(path) ? hos_romfs_stat(romfs_rel(path), NULL) : -1;
     DWORD at = in_romfs < 0 ? GetFileAttributesA(path)
@@ -1779,7 +1793,8 @@ static void add_extra(void *arg, const char *name, int is_dir, uint64_t size) {
 }
 HLE(_ZN2nn2fs13OpenDirectoryEPNS0_15DirectoryHandleEPKci) {
     char path[HOS_FS_PATH], pat[HOS_FS_PATH];
-    if (!host_path(gstr(ARG(1)), path, sizeof path, NULL)) { RET(R_PATH_NOT_FOUND); return; }
+    const int kind = host_path(gstr(ARG(1)), path, sizeof path, NULL);
+    if (!kind) { RET(R_PATH_NOT_FOUND); return; }
     snprintf(pat, sizeof pat, "%s\\*", path);
     Handle *dh = (Handle *)calloc(1, sizeof *dh);
     dh->is_dir = (int)ARG(2);   /* mode: 1 directories, 2 files, 3 both */
@@ -1808,7 +1823,19 @@ HLE(_ZN2nn2fs13ReadDirectoryEPlPNS0_14DirectoryEntryENS0_15DirectoryHandleEl) {
     AcquireSRWLockExclusive(&dir_lock);
     Handle *dh = get_handle(c, ARG(2));
     int64_t n = 0, max = (int64_t)ARG(3);
-    while (n < max && !dh->find_done) {
+    while (dh->in_nup && n < max && !dh->find_done) {   /* (the package's RomFS) */
+        const uint32_t e = nup_child(hos_romfs_nup, dh->node, dh->next++);
+        if (e == NUP_NONE) { dh->find_done = 1; break; }
+        const int isdir = nup_is_dir(hos_romfs_nup, e);
+        if (!((isdir && (dh->is_dir & 1)) || (!isdir && (dh->is_dir & 2)))) continue;
+        uint64_t at = ARG(1) + 0x310 * n;
+        memset(GP(at), 0, 0x310);
+        nup_name_copy(hos_romfs_nup, e, (char *)GP(at), 0x301);
+        *(uint8_t *)GP(at + 0x304) = isdir ? 0 : 1;
+        G64(at + 0x308) = nup_size(hos_romfs_nup, e);
+        n++;
+    }
+    while (!dh->in_nup && n < max && !dh->find_done) {
         WIN32_FIND_DATAA *fd = &dh->fd;
         int isdir = (fd->dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
         int want = (isdir && (dh->is_dir & 1)) || (!isdir && (dh->is_dir & 2));
@@ -1842,7 +1869,12 @@ HLE(_ZN2nn2fs22GetDirectoryEntryCountEPlNS0_15DirectoryHandleE) {
     Handle *dh = get_handle(c, ARG(1));
     int64_t n = 0;
     WIN32_FIND_DATAA fd;
-    HANDLE f = dh->path[0] ? FindFirstFileA(dh->path, &fd) : INVALID_HANDLE_VALUE;
+    if (dh->in_nup && dh->find != INVALID_HANDLE_VALUE)   /* (the package's RomFS) */
+        for (uint32_t i = 0, k = nup_child_count(hos_romfs_nup, dh->node); i < k; i++) {
+            const int isdir = nup_is_dir(hos_romfs_nup, nup_child(hos_romfs_nup, dh->node, i));
+            n += (isdir && (dh->is_dir & 1)) || (!isdir && (dh->is_dir & 2));
+        }
+    HANDLE f = !dh->in_nup && dh->path[0] ? FindFirstFileA(dh->path, &fd) : INVALID_HANDLE_VALUE;
     if (f != INVALID_HANDLE_VALUE) {
         do {
             int isdir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;

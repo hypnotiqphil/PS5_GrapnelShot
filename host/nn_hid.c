@@ -111,9 +111,8 @@ extern const char *hos_user_dir;
 static void mouse_sens_save(void) {
     char path[512];
     snprintf(path, sizeof path, "%s/mouse_sens.txt", hos_user_dir ? hos_user_dir : "user");
-    char text[32];
-    const int n = snprintf(text, sizeof text, "%.3f\n", hos_mouse_sens);
-    if (n > 0) hos_atomic_write(path, text, (size_t)n);
+    FILE *f = fopen(path, "w");
+    if (f) { fprintf(f, "%.3f\n", hos_mouse_sens); fclose(f); }
 }
 
 /* The game keeps the sensitivity (system/controls' mouse_sensitivity, in percent), read with each read; - and = set it
@@ -744,7 +743,26 @@ static uint64_t bound_pad_buttons(uint64_t raw) {
 static volatile LONG pad_raw_now;   /* the gamepads' inputs at the last read, 1 << HOS_PAD_* */
 static uint64_t pad_after_menu;     /* (the pads' inputs the Insert menu had, 1 << HOS_PAD_*: each waits until let go) */
 static uint64_t pad_raw_game;       /* (pads_read: the last read's inputs without the menu's Back+Start chord) */
-uint32_t hos_pad_raw(void) { return (uint32_t)pad_raw_now; }
+static volatile LONG pads_read_once;   /* (lot 69: pads_read has run, the game reads its controllers) */
+static volatile LONG pad_menu_now;    /* (lot 79: pad_raw_now with, on the console, the left stick past 60% as the D-pad: the menus' own) */
+uint32_t hos_pad_raw(void) { return (uint32_t)pad_menu_now; }   /* (the Insert menu and the launch screen read this; the game
+                                                                    and pad_after_menu keep pad_raw_now) */
+/* (ps5, lot 69) The controllers for the launch screen (gpu/vk/vk_launcher.cpp), before the game's first instruction: nothing
+   calls pads_read yet, so they are read here, SDL's as they are (the first call starts them, as the game's first read would),
+   with the left stick pushed past 60% as the D-pad, for the screen's lists. Once the game reads them, its last read, as
+   hos_pad_raw */
+uint32_t hos_pad_raw_early(void) {
+    if (pads_read_once) return (uint32_t)pad_menu_now;
+    int hos_sdl_pads(uint64_t *buttons, int32_t stick[4]);
+    uint64_t raw = 0;
+    int32_t s[4] = {0};
+    hos_sdl_pads(&raw, s);
+    if (s[0] < -19660) raw |= 1ULL << HOS_PAD_LEFT;
+    if (s[0] > 19660) raw |= 1ULL << HOS_PAD_RIGHT;
+    if (s[1] > 19660) raw |= 1ULL << HOS_PAD_UP;   /* (up is positive: pad_sdl.c turns SDL's axes the Switch's way) */
+    if (s[1] < -19660) raw |= 1ULL << HOS_PAD_DOWN;
+    return (uint32_t)raw;
+}
 
 /* Apply the Insert menu's Stick dead zone to each stick as a pair, for XInput and SDL.
    Keep both components outside the circle so the filter does not snap toward an axis. */
@@ -1037,7 +1055,26 @@ static void pads_read(uint64_t *buttons, int32_t stick[4], int *deck_builtin_inp
     __atomic_store_n(&pad_count_now, (LONG)controlled, __ATOMIC_RELEASE);
     /* Back and Start together open the Insert menu (gpu/vk/settings/, for pads whose Home button the system
        keeps): they reach the game only one at a time */
+    {   /* (ps5, lot 79) the menus answer the left stick as the D-pad, past 60% as the launch screen does (a menu should follow
+           the stick too, not the D-pad alone); only the menus' copy: the game reads the stick as a stick */
+        uint64_t menu = raw;
+#ifdef __PROSPERO__
+        if (s[0] < -19660) menu |= 1ULL << HOS_PAD_LEFT;
+        if (s[0] > 19660) menu |= 1ULL << HOS_PAD_RIGHT;
+        if (s[1] > 19660) menu |= 1ULL << HOS_PAD_UP;   /* (up is positive: pad_sdl.c turns SDL's axes the Switch's way) */
+        if (s[1] < -19660) menu |= 1ULL << HOS_PAD_DOWN;
+#endif
+        InterlockedExchange(&pad_menu_now, (LONG)menu);
+    }
+    InterlockedExchange(&pads_read_once, 1);
+    /* Back and Start together open the Insert menu (gpu/vk/vk_menu.cpp, for pads whose Home button the system
+       keeps): they reach the game only one at a time. (ps5, lot 79) On the console the touchpad's click and R1: Options is
+       the game's pause, which the chord would also open, so R1 takes Start's place in it */
+#ifdef __PROSPERO__
+    const uint64_t chord = 1ULL << HOS_PAD_BACK | 1ULL << HOS_PAD_RSHOULDER;
+#else
     const uint64_t chord = 1ULL << HOS_PAD_BACK | 1ULL << HOS_PAD_START;
+#endif
     if ((raw & chord) == chord) raw &= ~chord;
     pad_raw_game = raw;
     memcpy(cached_stick, s, sizeof s);

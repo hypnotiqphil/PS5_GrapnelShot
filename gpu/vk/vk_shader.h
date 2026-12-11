@@ -18,10 +18,18 @@
 
 namespace mkwvk {
 
+struct PackedSpirv;   // (ps5, lot 87, vk_progcache.cpp: a stage's SPIR-V kept packed, lazy shader modules)
+
 struct Stage {
     int nvn_stage = 0;   // 0 vertex, 1 fragment, 5 compute (what its banks are read for)
     VkShaderStageFlagBits vk_stage = VK_SHADER_STAGE_VERTEX_BIT;
     VkShaderModule module = VK_NULL_HANDLE;
+    // (ps5, lot 87, after Longshot Oberon: the driver's copies of the SPIR-V of the programs read from the program cache, one
+    // VkShaderModule each, kept for the session) A stage read from the cache keeps its SPIR-V here, zstd-packed, and module is a
+    // tagged stand-in (vk_progcache.cpp lazy_pack): the pipeline functions make a real module of it for the moment of a build and
+    // destroy it after (lazy_modules_install). Null: module is the driver's own, as before. Here and not in Program, whose size
+    // is part of the translator's stamp
+    std::shared_ptr<const PackedSpirv> packed;
     Shader::Info info;
     std::vector<uint8_t> c1;   // its c1 constants (the code area's tail)
     // (longshot) its SPIR-V's OpPhi instructions (fallback_size_policy.h), noted where the SPIR-V is written to or read from the
@@ -232,9 +240,6 @@ void shader_stats(int64_t* translated, int64_t* failed);
 /// (longshot) After the preparation's "N failed": a line for each "not translated" line's programs, all of them (those lines stop at 30)
 void shader_fail_lines();
 double shader_translate_ms();
-/// (longshot) The time draws waited for a translation (program_pick's, in place; shader_translate_ms: every translation's,
-/// the jobs' behind the game included)
-double shader_translate_wait_ms();
 void program_released(const nvn_prog* p);
 /// (longshot) A guest program as the game makes it (nvnProgramSetShaders), before any draw (vk_programs.cpp): its stages' code keys
 /// as Program::codes has them (vertex or mesh, fragment, task, the header-only stage; a compute program's stage in codes[0]),

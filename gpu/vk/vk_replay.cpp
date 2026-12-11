@@ -76,6 +76,9 @@
 #include "vk_programs.h"
 #include "readback_late.h"
 #include "cxx_escape.h"   // (the replay's threads: their exceptions said, a start that fails at the commit limit stops as out of memory)
+#ifdef __PROSPERO__
+extern "C" volatile uint64_t hos_ps5_replay_cpus;   // (ps5, lot 66: host/posix/win32_posix.c, HOOKSHOT_PS5_HELPERS_SHARED)
+#endif
 #include "hold_gpu.h"   // (longshot: sync_watch's rule for queues stopped past hold_ms)
 #include "frame_overlap.h"   // (longshot: when the game's frame wait is answered, and where the presents are made)
 #include "part_adaptive_fast.h"
@@ -91,6 +94,14 @@
 #include "present_depth.h"
 #include "present_pace.h"   // (the present pacer without frame generation: presenter_loop)
 #include "vk_work.h"   // (after the others: counts the commands that do GPU work, for full_barrier)
+#ifdef __PROSPERO__
+extern "C" unsigned long rx_ps5_mesh_draws;   // (host/rx_backend.c: mesh draws recorded, for the stage trail's lines)
+extern "C" void hos_ps5_trail(const char* fmt, ...);
+// (lot 57: the PS5 driver's waits between draws and their switches, mesa-work/game-sync radv_ps5_waits.h; weak: null with a
+// driver that has none)
+extern "C" unsigned radv_ps5_waits_stats(uint64_t* out, unsigned slots) __attribute__((weak));
+extern "C" const char* radv_ps5_waits_settings(void) __attribute__((weak));
+#endif
 
 namespace mkwvk {
 extern std::recursive_mutex settings_mu;
@@ -301,8 +312,12 @@ std::map<uint64_t, uint64_t> value_rec;     // submission value (or a recording'
 uint64_t rec_part_next = 0;                 // (the recordings begun so far; replay_mu)
 std::map<uint64_t, uint64_t> part_rec;      // (rec_map_mu)
 std::condition_variable rec_map_cv;         // (a part has been submitted: wait_recorded_part)
-std::unordered_map<uint64_t, uint64_t> q_last;   // queue -> its last submission's value (sync_order_mu)
-std::map<uint64_t, uint64_t> value_queue;   // a submission's value -> its queue (sync_order_mu)
+// (ps5-overlap) q_last and value_queue have a lock of their own, taken inside sync_order_mu by the submit that writes them:
+// sync_order_mu is held for a whole replay (16-20 ms a frame on PS5), and a game thread's nvnQueueFenceSync (fence_q) waited
+// behind it only to read one entry
+std::mutex qmap_mu;
+std::unordered_map<uint64_t, uint64_t> q_last;   // queue -> its last submission's value (qmap_mu)
+std::map<uint64_t, uint64_t> value_queue;   // a submission's value -> its queue (qmap_mu)
 std::atomic<uint64_t> pushed{0};
 std::atomic<uint64_t> q_values{0};   // the fence values handed out (a submit or a present takes one each)
 ::mkwvk::rec::DrainingMutex replay_mu;   // one replay at a time (the game submits from several threads; RX_VK_RECORDER=defer: what
@@ -449,11 +464,13 @@ void recording_wait(Recording& r) {
         wi.semaphoreCount = 1;
         wi.pSemaphores = &batch_tl;
         wi.pValues = &r.batch;
+        GtWait watched("a recording slot's batch", r.batch);
         vkWaitSemaphores(dev.device, &wi, UINT64_MAX);
         r.batch = 0;
         r.submitted = false;
         return;
     }
+    GtWait watched("a recording slot's own fence, submission value", r.value);
     vkWaitForFences(dev.device, 1, &r.fence, VK_TRUE, UINT64_MAX);
     vkResetFences(dev.device, 1, &r.fence);
     r.submitted = false;
@@ -487,6 +504,7 @@ struct SlotBegin {
 uint64_t completed() {
     uint64_t v = 0;
     vkGetSemaphoreCounterValue(dev.device, timeline, &v);
+    gt_seen_value(v);
     return v;
 }
 // ---- (test) batch_submits=On: the replay's submits held and sent as one vkQueueSubmit2 ----
@@ -515,6 +533,11 @@ bool batch_on() {
     return on && batch_tl != VK_NULL_HANDLE;
 }
 } // namespace
+/// (ps5, 2026-11-12) The GPU's progress on the replay's timeline as it is now: the staging arenas of submissions done since
+/// the present (vk_texture.cpp, RX_VK_STAGING_RECHECK)
+uint64_t gpu_completed_now() {
+    return completed();
+}
 void queue_flush_locked() {   // (dev.present_mu held)
     if (pend.cbs.empty()) return;
     VkSemaphoreSubmitInfo sig[3]{{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO}, {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO},
@@ -563,6 +586,7 @@ void device_wait_idle_locked() {   // (dev.present_mu held)
     std::lock_guard pq(dev.present_queue_mu);
     present_gate_release_locked();   // (the present gate's held submits let go: the presenter cannot signal while this lock is held)
     std::lock_guard pr(dev.presenter_queue_mu);   // (the presenter thread's queue too: every queue is idle-waited)
+    GtWait watched("the device to be idle, batch", batch_flushed);
     vkDeviceWaitIdle(dev.device);
 }
 bool device_idle_for_probe_locked() {   // (same locks, but retirement needs to know the wait succeeded)
@@ -618,6 +642,7 @@ void wait_value(uint64_t v) {
     wi.semaphoreCount = 1;
     wi.pSemaphores = &timeline;
     wi.pValues = &v;
+    GtWait watched("submission value", v);
     vkWaitSemaphores(dev.device, &wi, UINT64_MAX);
 }
 bool wait_recorded(uint64_t f, uint64_t timeout_ns, int* ok);
@@ -833,6 +858,12 @@ bool occ_queries_on() {
     static const bool on = [] {
         const char* e = getenv("RX_VK_OCC_QUERIES");
         if (e && atoi(e) == 0) return false;
+#ifdef __PROSPERO__
+        // (ps5) Off on the console unless RX_VK_OCC_QUERIES=1: the game's samples-passed reports read 4096 (occ_fixed), every
+        // query visible, as the console line always had them. On, the game leaves out what is hidden (fewer draws), at the cost of
+        // a pool of 65,536 queries, a query around each counted draw and the results read back: new GPU work, a lot to try alone
+        if (!e) return false;
+#endif
         if (getenv("RX_VK_OCC_FIXED")) {   // (a fixed value asked for: that value, as before, whatever RX_VK_OCC_QUERIES says)
             if (e) logf("vk: RX_VK_OCC_QUERIES: off, RX_VK_OCC_FIXED is set");
             return false;
@@ -1147,7 +1178,7 @@ void occ_take(NvnState& s, DrawArgs& da) {
 Recording& begin_recording(uint64_t value) {
     occ_collect();
     Recording& r = recordings[recording_index];
-    recording_index = (recording_index + 1) % kRecordings;
+    recording_index = (recording_index + 1) % recordings_n();
     if (r.value) {
         PROF(PROF_SLOTWAIT);
         const auto t0 = std::chrono::steady_clock::now();
@@ -1542,7 +1573,11 @@ thread_local const uint8_t* met_resumed_at = nullptr;     // (the wait a resume 
 int64_t st_met_stops;
 bool async_on();
 bool met_wait_capture_on() {
+#ifdef __PROSPERO__   // (ps5, Grapnel: off unless RX_VK_MET_WAIT_CAPTURE=1: a stop and a capture more where the console's line had none)
+    static const bool v = getenv("RX_VK_MET_WAIT_CAPTURE") && atoi(getenv("RX_VK_MET_WAIT_CAPTURE")) != 0 && !async_on();
+#else
     static const bool v = !async_on();
+#endif
     return v;
 }
 /// Whether the CPU's last signal of this event came after the newest capture was begun: what the game wrote before that
@@ -1554,6 +1589,7 @@ bool cpu_signal_uncaptured(uint64_t gpu) {
     return it != ev_cpu_captures.end() && it->second >= begun;
 }
 uint64_t ts_anchor_ns = 0;   // (the last present's time: counter timestamps are scaled from it)
+int64_t ts_anchor_tsc = 0;   // (ps5, lot 59, RX_VK_REPORT_TSC: prof_now() at that present, 0 before the first: cheap_clock::report_ns)
 
 /// (longshot) The binding of up to n bytes of guest memory from gpu that one import holds, n cut to its length: all of it when an
 /// import can hold it; else the part in the game pool holding gpu (a range across two pools has no import: pool_lookup), or,
@@ -1620,7 +1656,7 @@ bool gpu_fill(VkCommandBuffer cmd, uint64_t gpu, uint64_t n, uint32_t value, boo
         if (put) {
             uint32_t w;
             std::memcpy(&w, pattern + ((done + head) & 3), 4);
-            if (mid) vkCmdFillBuffer(cmd, b.buffer, b.offset + head, mid, w);
+            if (mid) gt_note_num(gt::FILL_BUF, mid), vkCmdFillBuffer(cmd, b.buffer, b.offset + head, mid, w);   // (ps5: the GPU trail)
             VkBufferCopy r[2];
             uint32_t nr = 0;
             if (head) r[nr++] = {s.offset, b.offset, head};
@@ -2157,7 +2193,11 @@ void replay(VkCommandBuffer& cmd, NvnState& s, const uint8_t* p, const TurfActor
             static const double ts_scale = settings_start().timestamp_scale_milli > 0 ? (settings_start().timestamp_scale_milli - 1) / 1000.0 : 0.1;
             static const bool ts_global = env_on("RX_VK_TS_GLOBAL");
             static uint64_t ts_base = 0;
-            uint64_t ns = host->ticks() * 32;
+            // (ps5, lot 59) RX_VK_REPORT_TSC=1: the present's host tick plus the TSC since it, not a host tick read here (a system
+            // call on the console, 0.886 us, and ~1,800 reports a frame in the crowded market: cheap_clock.h)
+            static const bool report_tsc = cheap_clock::reports_on();
+            uint64_t ns = cheap_clock::report_ns(report_tsc, ts_anchor_ns, ts_anchor_tsc, report_tsc ? prof_now() : 0,
+                                                 [] { return host->ticks() * 32; });
             if (ts_scale != 1.0) {
                 const uint64_t base = ts_global ? (ts_base ? ts_base : (ts_base = ns)) : std::min(ns, ts_anchor_ns ? ts_anchor_ns : ns);
                 ns = base + (uint64_t)((double)(ns - base) * ts_scale);
@@ -2216,6 +2256,7 @@ void replay(VkCommandBuffer& cmd, NvnState& s, const uint8_t* p, const TurfActor
             full_barrier(cmd);
             if (src && dst) {
                 const VkBufferCopy r{src.offset, dst.offset, c.size};
+                gt_note_num(gt::COPY_B2B, c.size);
                 vkCmdCopyBuffer(cmd, src.buffer, dst.buffer, 1, &r);
                 const uint64_t guest = host->gpu_guest(c.dst);
                 if (guest) memory_stamp_gpu(guest, c.size);
@@ -2552,6 +2593,16 @@ void replay(VkCommandBuffer& cmd, NvnState& s, const uint8_t* p, const TurfActor
         }
         case NOP_DRAW_MESH: {
             const auto d = payload<nvn_p_draw_mesh>(a, avail);
+#ifdef __PROSPERO__
+            {   // (ps5, 2026-11-10, the 13th run: the console itself went down soon after the intro, and the log's last 17 s
+                // with it: the first mesh draws, and the presents after them (host/rx_backend.c), leave synced lines in the stage trail)
+                const unsigned long k = __atomic_add_fetch(&rx_ps5_mesh_draws, 1, __ATOMIC_RELAXED);
+                if (k <= 4)
+                    hos_ps5_trail("gpu: mesh draw %lu recorded: kind %d, %d %d %d, indirect %#llx count %#llx max %d stride %d%s", k, d.kind,
+                                  d.x, d.y, d.z, (unsigned long long)d.indirect, (unsigned long long)d.count_addr, d.max, d.stride,
+                                  s.render_enabled && !s.raster_discard && !dry ? "" : " (not drawn)");
+            }
+#endif
             static int logged_mesh;   // (counted only while it logs, as mesh_program_locked's)
             if (logged_mesh < 8 && ++logged_mesh)
                 logf("vk: mesh draw kind %d: %d %d %d, indirect %#llx count %#llx max %d stride %d", d.kind, d.x, d.y,
@@ -3703,10 +3754,15 @@ void sync_watch() {
         // (the hold_gpu_ms setting, RX_VK_HOLD_GPU_MS: 0 Auto, 1000 ms; else the ms plus one, never under hold_ms)
         static const double most_ms =
             settings_start().hold_gpu_ms > 0 ? std::max((double)(settings_start().hold_gpu_ms - 1), (double)hold_ms()) : 1000.0;
+#ifdef __PROSPERO__   // (ps5, Grapnel: off unless RX_VK_HOLD_GPU_WAIT=1: the console's line forced them at hold_ms, as before)
+        static const bool hold_gpu_on = getenv("RX_VK_HOLD_GPU_WAIT") && atoi(getenv("RX_VK_HOLD_GPU_WAIT")) != 0;
+#else
+        static const bool hold_gpu_on = true;
+#endif
         static bool holding = false;
         static std::chrono::steady_clock::time_point gpu_wait_seen{};
         const auto now = std::chrono::steady_clock::now();
-        const bool gpu_wait = gpu_waiters.load(std::memory_order_acquire) > 0;
+        const bool gpu_wait = hold_gpu_on && gpu_waiters.load(std::memory_order_acquire) > 0;
         if (gpu_wait) gpu_wait_seen = now;
         // (none now: the end of the latest, stored before its count went down, which the load above saw)
         else if (by_event) gpu_wait_seen = std::max(gpu_wait_seen, gpu_wait_end());
@@ -3874,6 +3930,7 @@ static void wait_rec_seq(uint64_t seq, uint64_t timeout_ns, int* ok) {
     VkResult res;
     {
         FpsWait fw(fps_gpu_wait_kind());   // (the FPS counter's Breakdown; in the game's fence wait, its kind)
+        GtWait watched("the game's fence, recording", seq);
         res = vkWaitSemaphores(dev.device, &wi, timeout_ns);
     }
     *ok = res == VK_SUCCESS;
@@ -3885,9 +3942,12 @@ uint64_t fence();
 /// (longshot) A fence of one queue (nvnQueueFenceSync): the value of that queue's last submission
 uint64_t fence_q(uint64_t queue) {
     if (async_on() || !sync_waits_on() || per_queue_fences_off() || !queue) return fence();
-    std::lock_guard lk(sync_order_mu);
-    auto it = q_last.find(queue);
-    return it != q_last.end() ? it->second : fence();
+    {
+        std::lock_guard lk(qmap_mu);
+        auto it = q_last.find(queue);
+        if (it != q_last.end()) return it->second;
+    }
+    return fence();
 }
 // (longshot, RX_VK_LOG_READBACK_RANGES: gf_note_value) this thread's last wait for the GPU
 thread_local int64_t gf_waited_ns = 0;
@@ -3935,10 +3995,14 @@ int wait_inner(uint64_t f, uint64_t timeout_ns) {
     if (!async_on() && sync_waits_on() && !per_queue_fences_off()) {
         bool mine = false;
         {
-            std::lock_guard lk(sync_order_mu);
-            auto it = value_queue.find(f);
-            if (it != value_queue.end()) {
-                auto q = qruns.find(it->second);
+            std::lock_guard lk(sync_order_mu);   // (qruns' state; value_queue under its own lock inside it)
+            uint64_t queue = 0;
+            {
+                std::lock_guard qk(qmap_mu);
+                if (auto it = value_queue.find(f); it != value_queue.end()) queue = it->second;
+            }
+            if (queue) {
+                auto q = qruns.find(queue);
                 mine = q == qruns.end() || !q->second.blocked() || q->second.oldest() > f;
             }
         }
@@ -3981,6 +4045,7 @@ int wait_inner(uint64_t f, uint64_t timeout_ns) {
     VkResult res;
     {
         FpsWait fw(fps_gpu_wait_kind());
+        GtWait watched("the game's fence, submission value", f);
         res = vkWaitSemaphores(dev.device, &wi, timeout_ns);
     }
     static int logged;
@@ -4710,7 +4775,7 @@ void invalidate(uint64_t gpu, uint64_t size) {
             // (not unforced: the submitting thread's replay with a dump being written (dump_on) or RX_VK_PER_QUEUE_FENCES=0, as before)
             const bool behind = async_on();
             const bool unforced = behind || (sync_waits_on() && !per_queue_fences_off());
-            static std::atomic<int64_t> settled{0}, held_back{0}, in_place{0};
+            static std::atomic<int64_t> settled{0}, held_back{0}, in_place{0}, ip_parted{0}, ip_fell_back{0};
             // That is the console's answer for a read the game makes without waiting for the GPU: the latest result that has
             // landed. Where the game does wait first (a fence, nvnSyncWait, nvnQueueFinish), that wait is the exact one and
             // the read after it finds its write-back recorded. RX_VK_READBACK_EXACT (a test, off): 1, every range is read
@@ -4838,9 +4903,11 @@ void invalidate(uint64_t gpu, uint64_t size) {
                 const int64_t n = waited.exchange(0);
                 logf("vk: readbacks of GPU results: %lld of 3000 waited for their write-back, %.2f ms each; %lld looked at the "
                      "stopped queues first, %lld waited for their submission's last part (guest memory read in place after theirs), "
-                     "%lld waited for their whole submission (their pages written in place, no mirror)",
+                     "%lld waited for their whole submission (their pages written in place, no mirror); %lld waited for the part "
+                     "that wrote them in place, %lld of those for more (part not known in time)",
                      (long long)n, n ? ns.exchange(0) / (double)n / 1e6 : 0.0, (long long)settled.exchange(0),
-                     (long long)held_back.exchange(0), (long long)in_place.exchange(0));
+                     (long long)held_back.exchange(0), (long long)in_place.exchange(0), (long long)ip_parted.exchange(0),
+                     (long long)ip_fell_back.exchange(0));
                 if (rb_writers_on()) rb_diag_report(), rb_release_report();
                 if (readback_early_on()) {
                     const int64_t e = st_early_waits.exchange(0), r = st_early_rec.exchange(0);
@@ -5127,6 +5194,7 @@ void blit_crop_to_rect(VkCommandBuffer cmd, VkImage src, uint32_t sw, uint32_t s
     if (!source.w || !source.h) {
         const VkClearColorValue black{{0.0f, 0.0f, 0.0f, 1.0f}};
         const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        gt_note(gt::CLEAR_SWAP, 2, (uint32_t)dev.swap_format, 0, dev.swap_extent.width, dev.swap_extent.height, 1);
         vkCmdClearColorImage(cmd, dst, dst_layout, &black, 1, &range);
         return;
     }
@@ -5137,6 +5205,7 @@ void blit_crop_to_rect(VkCommandBuffer cmd, VkImage src, uint32_t sw, uint32_t s
     b.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     b.dstOffsets[0] = {(int)rect.x, (int)rect.y, 0};
     b.dstOffsets[1] = {(int)(rect.x + rect.w), (int)(rect.y + rect.h), 1};
+    gt_note(gt::BLIT_PRESENT, 2, 0, 0, rect.w, rect.h, 1);
     vkCmdBlitImage(cmd, src, VK_IMAGE_LAYOUT_GENERAL, dst, dst_layout, 1, &b, VK_FILTER_LINEAR);
 }
 
@@ -5167,6 +5236,60 @@ bool texture_storage_any(uint64_t gpu, uint64_t size) { return tex_pages_any(gpu
 /// Whether the replay runs on the render thread (async_on: RX_VK_ASYNC, or the Threaded rendering row), for
 /// vk_memory.cpp's RX_VK_READBACK_EARLY, which is left off with it
 bool replay_render_thread_on() { return async_on(); }
+
+// ---- (ps5, 2026-11-10) the storage of every texture the game has, for the storage report (vk_texture.cpp storage_report) ----
+// tex_pages above counts, for each 4 KB page of the guest window, the textures the game made over it and has not finalized,
+// whether or not the replay ever made an image of them: a texture evicted, or loaded and not yet drawn, has its storage in
+// the game's memory all the same, and the texture cache does not know it. Its runs of pages, in ascending order. Four pages
+// a look where they are all free or all taken (OoT's graphics pools lie in two chunks of a million pages). Read while the
+// game's threads make and finalize textures: a count, not a snapshot. Nothing is changed.
+void texture_storage_runs(void (*run)(uint64_t lo, uint64_t hi, void* ctx), void* ctx) {
+    static_assert(sizeof(std::atomic<uint16_t>) == sizeof(uint16_t), "the page counts are looked at four at a time");
+    constexpr size_t kChunks = sizeof tex_pages / sizeof *tex_pages;
+    const std::atomic<uint16_t>* chunks[kChunks];
+    {   // (a chunk is made under this lock, and never freed)
+        std::lock_guard lk(tex_pages_mu);
+        for (size_t k = 0; k < kChunks; k++) chunks[k] = tex_pages[k].get();
+    }
+    uint64_t lo = 0, hi = 0;   // (the run being made, in pages; none: hi == lo)
+    const auto done = [&] {
+        if (hi > lo) run(lo << 12, hi << 12, ctx);
+        lo = hi = 0;
+    };
+    const auto take = [&](uint64_t page, uint64_t n) {
+        if (hi > lo && hi == page) hi = page + n;
+        else done(), lo = page, hi = page + n;
+    };
+    for (size_t k = 0; k < kChunks; k++) {
+        const std::atomic<uint16_t>* c = chunks[k];
+        if (!c) {
+            done();
+            continue;
+        }
+        const uint64_t base = (uint64_t)k * kTexPageChunk;
+        for (uint64_t i = 0; i < kTexPageChunk;) {
+            if (!(i & 3)) {
+                uint64_t w;
+                std::memcpy(&w, static_cast<const void*>(c + i), sizeof w);
+                if (!w) {   // (four pages no texture has)
+                    done();
+                    i += 4;
+                    continue;
+                }
+                // (four pages, each with a count that is not zero)
+                if (((w | ((w & 0x7FFF7FFF7FFF7FFFull) + 0x7FFF7FFF7FFF7FFFull)) & 0x8000800080008000ull) == 0x8000800080008000ull) {
+                    take(base + i, 4);
+                    i += 4;
+                    continue;
+                }
+            }
+            if (c[i].load(std::memory_order_relaxed)) take(base + i, 1);
+            else done();
+            i++;
+        }
+    }
+    done();
+}
 
 // (vk_internal.h) One part of a submission done on the GPU: the late pages' fix reads a page of the capture whose fix an earlier
 // part of this submission recorded (vk_memory.cpp, late_fix_cpu_read), after that part's fix has run
@@ -5224,6 +5347,12 @@ void fatal_end(const char* why) { replay_fatal(why); }
 /// setting's seconds (RX_VK_GPU_HANG_SEC; Auto 30) is taken as a hang and goes there too. A window the system stops presenting
 /// can hold the queue that long as well (the present waits for its image): its 1 (the switch's 0) logs the stall and lets
 /// the game wait.
+#ifdef __PROSPERO__
+}  // namespace mkwvk
+// (set by the PS5 RADV winsys when its queue is made: radv_ps5_dump_stall_now; null with a driver without the patch)
+extern "C" { void (*eden_radv_stall_dump)(void) = nullptr; }
+namespace mkwvk {
+#endif
 void gpu_hang_watch_start() {
     static std::atomic<bool> started{false};
     if (!timeline || started.exchange(true)) return;
@@ -5248,6 +5377,11 @@ void gpu_hang_watch_start() {
             if (still == 10 || still % 30 == 0)
                 logf("vk: the GPU has finished nothing for %d s: the timeline at %llu, %llu sent (the hang watch's limit %d s)",
                      still, (unsigned long long)done, (unsigned long long)sent, limit);
+#ifdef __PROSPERO__
+            // (PS5) the driver's stall dump (RADV winsys, EglantinePS5's patches lead-mesh-01..04): the stuck submission's
+            // packets, draws and waits to klog, once, before the game ends; the console keeps no other record of a GPU hang
+            if (still == 10 && eden_radv_stall_dump) eden_radv_stall_dump();
+#endif
             if (limit && still >= limit) {
                 static char why[256];
                 std::snprintf(why, sizeof why, "the GPU hung: no submission finished in %d s, and the driver never reported the "
@@ -5578,6 +5712,23 @@ void log_frame_stats() {
                  (n[3] - l_n[3]) / 120.0, (b[3] - l_b[3]) / 120.0 / 1048576.0);
             for (int i = 0; i < 4; i++) l_n[i] = n[i], l_b[i] = b[i];
         }
+#ifdef __PROSPERO__
+        if (radv_ps5_waits_stats) {   // (lot 57: what the driver's waits between draws did, a frame; the switches once)
+            enum { kDraws, kEach, kProgram, kFirst, kDispatch, kVertex, kCompute, kDispatches, kSlots };
+            static uint64_t l_ps5[kSlots];
+            static bool told;
+            uint64_t now_ps5[kSlots] = {};
+            if (radv_ps5_waits_stats(now_ps5, kSlots) == kSlots) {
+                if (!told && radv_ps5_waits_settings) told = true, logf("vk: the driver's waits: %s", radv_ps5_waits_settings());
+                auto f = [&](int i) { return (double)(now_ps5[i] - l_ps5[i]) / 120.0; };
+                logf("vk: a frame: the driver recorded %.0f draws and %.0f dispatches; waits for the pixel shaders: %.1f after a "
+                     "draw, %.1f before another program's, %.1f before a command buffer's first, %.1f before a dispatch; %.1f for "
+                     "a draw's vertex waves; %.1f for the compute shaders after a dispatch",
+                     f(kDraws), f(kDispatches), f(kEach), f(kProgram), f(kFirst), f(kDispatch), f(kVertex), f(kCompute));
+                for (int i = 0; i < kSlots; i++) l_ps5[i] = now_ps5[i];
+            }
+        }
+#endif
         {   // (the movie networks too slow on this card: left out from now on, vk_draw.cpp movie_networks_slow)
             static const bool keep_all = getenv("RX_VK_NETWORK_KEEP") && !strcmp(getenv("RX_VK_NETWORK_KEEP"), "all");
             const double gpu_ms = (st_gpu_ns - l_gpu) / 120.0 / 1e6, draws = (d - l_d) / 120.0;
@@ -5586,7 +5737,6 @@ void log_frame_stats() {
                 perf_event(perf_report::kMovieUpscalerDropped);
                 logf("vk: %.0f ms of GPU time a frame for %.0f draws (a movie): its upscaler networks are left out from now on "
                      "(a linear upscale; RX_VK_NETWORK_KEEP=all keeps them)", gpu_ms, draws);
-            }
         }
         l_made = texture_made();
         {
@@ -5628,10 +5778,7 @@ void status_tick() {
     // pipeline compiles, the GPU behind. RX_VK_FRAME_LOG has the frame times alone)
     static FILE* trace = [] {
         if (!getenv("RX_VK_FRAME_TRACE") || !atoi(getenv("RX_VK_FRAME_TRACE"))) return (FILE*)nullptr;
-        // (the game folder's logs/: vk_paths.h; with HOS_PROFILE=1, frames.csv in that run's profile folder, which the host
-        // chose: host/profiling.c)
-        const char* dir = getenv("HOS_PROFILE_DIR");
-        FILE* f = fopen(dir && *dir ? (std::string(dir) + "/frames.csv").c_str() : log_path("longshot_frames.csv").c_str(), "w");
+        FILE* f = fopen(log_path("longshot_frames.csv").c_str(), "w");   // (the game folder's logs/: vk_paths.h)
         if (f) fprintf(f, "frame,ms,pipe_waits,pipe_wait_ms,left_out,translate_ms,uploads,upload_mb,textures,memsync_ms,pipelines_ms,"
                           "uploads_ms,programs_ms,slot_wait_ms,gpu_behind_ms,draw_ms,desc_ms,cmds_ms,tex_lookup_ms,textures_gone,"
                           "late_wait_ms,readback_wait_ms,tex_frame_ms,game_ms,render_ms,gpu_wait_ms,pace_ms,wait_render_ms,"
@@ -5712,7 +5859,6 @@ void status_tick() {
         HT_PLOT("memsync_ms", dp(PROF_MEMSYNC));
 #endif
         l_gone = gone, l_late = late, l_rb = rb, l_tf = tf;
-        std::memcpy(l_mt, mt, sizeof l_mt);
         if (frames % 60 == 0) fflush(trace);
         l_ps = ps, l_pw = pw, l_pwms = pwms, l_up = up, l_upb = upb, l_tr = tr, l_wait = st_wait_ns;
         std::memcpy(l_prof, prof_ns, sizeof l_prof);
@@ -5731,7 +5877,6 @@ void status_tick() {
     const int mode = line ? temporal_status(dlss, sizeof dlss) : temporal_mode();   // (temporal_status: since the last line, so only for one)
     static bool over = false;
     if (known && sl::crossed(over, used, allowed)) {
-        if (over) perf_event(perf_report::kVramOverBudget);
         char w[200];
         sl::over_text(w, sizeof w, used, allowed, mode);
         logf("%s", w);
@@ -6288,6 +6433,7 @@ void do_present(const nvn_tex* t, const int crop[4], uint64_t native_generation 
             }
         }
         ts_anchor_ns = host->ticks() * 32;
+        if (cheap_clock::reports_on()) ts_anchor_tsc = prof_now();   // (ps5, lot 59: the reports' TSC is counted from here)
         dump_present(presents);
         if (src && headset::on()) headset::present(r.cmd, {src, sw, sh, 1, crop}, value);
         if (src && (dev.offscreen || shots) && offscreen_init()) {
@@ -7699,6 +7845,7 @@ void present_image_with_trial(VkImage src, uint32_t sw, uint32_t sh, const int c
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     if (vkBeginCommandBuffer(f.cmd, &bi) == VK_ERROR_DEVICE_LOST) device_lost();
+    GtScope trail_scope;   // (the GPU trail: what goes into this command buffer is its entry's, written at the submit below)
     VkImage dst = dev.swap_images[index];
     full_barrier(f.cmd);   // (after the game's work for the frame: earlier submits on this queue)
     image_barrier(f.cmd, dst, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
@@ -7711,6 +7858,7 @@ void present_image_with_trial(VkImage src, uint32_t sw, uint32_t sh, const int c
     if (has_bars) {
         const VkClearColorValue black{0.0f, 0.0f, 0.0f, 1.0f};
         const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        gt_note(gt::CLEAR_SWAP, 2, (uint32_t)dev.swap_format, 0, dev.swap_extent.width, dev.swap_extent.height, 1);
         vkCmdClearColorImage(f.cmd, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &range);
         // The following blit overlaps the clear in the content rectangle.
         image_barrier(f.cmd, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
@@ -7748,6 +7896,7 @@ void present_image_with_trial(VkImage src, uint32_t sw, uint32_t sh, const int c
         trace_route = 2;
         const VkClearColorValue black{};
         const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        gt_note(gt::CLEAR_SWAP, 2, (uint32_t)dev.swap_format, 0, dev.swap_extent.width, dev.swap_extent.height, 1);
         vkCmdClearColorImage(f.cmd, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &range);
     }
     // (longshot, #1075) DLSS Frame Generation through Streamline: the picture from before the HUD, taken into the swapchain
@@ -9503,6 +9652,9 @@ void replay_thread_main() {
     // so, as it does nothing then)
     const uint64_t m = host->reserved_cpus ? host->reserved_cpus() : 0;
     if (m) rt_place(m);
+#ifdef __PROSPERO__   // (ps5, Grapnel lot 66: the helpers' CPUs, HOOKSHOT_PS5_HELPERS_SHARED: host/posix/win32_posix.c)
+    if (m) __atomic_store_n(&hos_ps5_replay_cpus, m, __ATOMIC_RELEASE);
+#endif
     else if (const char* v = getenv("RX_VK_RT_HOME"); rt_pin::mode(v, rt_windows) != rt_pin::Mode::Free)
         logf("vk: RX_VK_RT_HOME=%s: the host keeps no core free for the render thread on this PC, so it moves freely, as 0",
              v ? v : "1 (unset: the default)");
@@ -9542,12 +9694,14 @@ void replay_thread_main() {
     for (;;) {
         Job j;
         bool have = false;
+        VK_CPU_MARK(1);   // (ps5, lot 40: HOOKSHOT_PS5_THREAD_TIMES; outside the queue's lock)
         {
             std::unique_lock lk(q_mu);
             FpsRtWait rt_idle(fps_stats::kRtIdle);   // (the FPS counter's render lane: waiting for a job)
             have = job_wait(lk, j, present_held, rt_home_on);
             q_busy = true;
         }
+        VK_CPU_MARK(0);
         // (stopped ones: on now when stopped too long. No thread's wait for the replay forces them: wait_queue_empty)
         if (blocked_n.load() && std::chrono::steady_clock::now() >= blocked_since + std::chrono::milliseconds(hold_ms())) drain(3);
         if (!have) {
@@ -9564,7 +9718,11 @@ void replay_thread_main() {
         // for the replay thread, how long it took, its draws; the present's time is 0)
         static const bool timeline = getenv("RX_VK_TIMELINE") != nullptr;
         static const bool timeline_late = timeline && atoi(getenv("RX_VK_TIMELINE")) >= 2;
-        const auto t_start = std::chrono::steady_clock::now();
+        // (ps5, lot 59) RX_VK_CHEAP_CLOCK=1: the job's time for the render thread's line on the TSC (prof_now), two steady_clock
+        // reads a job fewer (system calls on the console: cheap_clock.h); RX_VK_TIMELINE keeps the steady clock it prints
+        static const bool cheap_jobs = cheap_clock::timers_on() && !timeline;
+        const int64_t t_start_tsc = cheap_jobs ? prof_now() : 0;
+        const auto t_start = cheap_jobs ? std::chrono::steady_clock::time_point{} : std::chrono::steady_clock::now();
         int64_t d0 = 0, x;
         if (timeline) draw_stats(&d0, &x, &x, &x);
         bool deferred = false;
@@ -9654,7 +9812,8 @@ void replay_thread_main() {
         update_blocked();
         if (j.kind == JOB_PRESENT && !deferred && presents % 3600 == 0) log_order_stats();
         bh_st.job_ns[j.kind == JOB_SUBMIT ? 0 : j.kind == JOB_PRESENT ? 1 : 2] +=
-            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t_start).count();
+            cheap_jobs ? prof_now() - t_start_tsc
+                       : std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t_start).count();
         if (j.kind == JOB_PRESENT && !deferred && presents % 600 == 0) bh_log();
         if (present_held && !deferred && !cpu_wait_unmet()) held_present_run(false);
         // (RX_VK_GPU_TIMELINE: the job, handed over, begun and done; S a submit (its value, its command buffers), P a present)
@@ -9707,7 +9866,16 @@ void enqueue(Job&& j) {
     static bool started;
     if (!started) {
         started = true;
+#ifdef __PROSPERO__
+        // (ps5) One thread for the session, made once here and never ended (an ended thread's stack is not given back on the
+        // console: host/posix/win32_posix.c CreateThread), with a compile worker's stack (CompileThread: 8 MiB placed in direct
+        // memory, backed at its top only): the replay creates the renderer's own pipelines at their first use on its thread
+        // (the movie's upscale, the texture decoders, the masked clear...), and RADV's compiles need more than the platform's
+        // 2 MiB a std::thread gets. Its CPU: hos_reserved_cpus' CPU 12, kept from the game's threads with RX_VK_ASYNC=1
+        CompileThread(replay_thread_main).detach();
+#else
         ::mkwvk::cxx_escape::spawn_needed("replay", replay_thread_main);
+#endif
         logf("vk: the replay runs on a thread of its own, the render thread (RX_VK_ASYNC=0: on the submitting thread)");
     }
     if (j.kind == JOB_PRESENT) {   // (the game waits here while the present before it is not replayed: a frame ahead at most)
@@ -9876,6 +10044,7 @@ void submit_q(const uint64_t* handles, int n, uint64_t queue) {
             const uint64_t value = ++q_values;
             gf_note_value(value);
             if (queue) {
+                std::lock_guard qk(qmap_mu);
                 q_last[queue] = value;
                 value_queue[value] = queue;
                 while (value_queue.size() > 8192) value_queue.erase(value_queue.begin());

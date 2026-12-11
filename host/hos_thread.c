@@ -35,6 +35,11 @@
 #define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
 #endif
 #include <emmintrin.h>
+#ifdef __PROSPERO__
+#include "ps5.h"   /* (host/posix/ps5.h: the console's scheduling calls, the stage trail) */
+#include <sys/resource.h>
+#include <strings.h>
+#endif
 #ifdef __EMSCRIPTEN__
 #include <sched.h>
 #include <stdatomic.h>
@@ -84,18 +89,13 @@ struct HosThread {
     int vc_held, vc_last, vc_queued, vc_escaped, vc_starved;
     volatile int vc_kick;
     int64_t vc_since;
-    /* (longshot) a long wait's cause (HOS_VCORE_LOG_MS, vc_long_wait): when it took the core it holds and when a waiter asked
-       for it; and, as a grant ends its wait, the thread that let the core go, its priority, how long it had held it and how
-       long before it let go it was asked (-1: never) */
-    int64_t vc_held_at, vc_kick_at;
-    char vc_by[48];
-    int vc_by_prio;
-    int64_t vc_by_held, vc_by_asked;
-    /* (longshot) the frame trace (RX_VK_FRAME_TRACE, MkwVkHost thread_times): time waiting for a core and time blocked (from
-       hos_vcore_away to hos_vcore_back, the core's wait taken out), in ns, counted while hos_fps_timing is on */
-    volatile int64_t vc_wait_total, blocked_total;
-    int64_t away_at;
     CONDITION_VARIABLE vc_cv;
+    /* a core vc_grant gave it that it has not taken up yet: when (0: none); and for the scheduling report (ps5): takes,
+       the time spent waiting for a core, the CPU it ran on at its last sampled take */
+    int64_t vc_granted;
+    unsigned vc_ntakes;
+    int vc_cpu;
+    int64_t vc_wait_ns;
     /* (longshot) fibers: the context running now (NULL: ctx, the thread's own), the thread's host fiber once it
        switched to a guest fiber */
     Ctx *volatile run_ctx;
@@ -586,6 +586,183 @@ static int log_queue(const char *line) {
     log_flush();
     return log_queue_crash(line);
 }
+#elif defined(__PROSPERO__)
+#include <pthread.h>
+/* (ps5, 2026-11-10, after the game's fourth run: the process sat idle while threads waited seconds for the virtual cores'
+   lock, and lines were written to the log with that lock held. A line's write is two blocking calls: hookshot_log.txt
+   (unbuffered, on /data) and standard error, a pipe one thread drains into klog a line at a time (the payload SDK's
+   klog.c). So here a line is queued and a thread of its own ("hookshot log") writes it; a full queue drops the line and
+   counts it instead of making its thread wait. HOS_LOG_SYNC=1: every line written by its own thread, as before (after a
+   crash the queue's last lines are lost; the stage trail is not queued). The longest write of each kind is kept for the
+   scheduling report's "log:" line, which says whether the writes were what stalled. */
+enum { PS5_LOGQ = 1024, PS5_LOGLINE = 1200, PS5_LOGBATCH = 64 };
+FILE *hos_log_tee;   /* hookshot_log.txt, a copy of every line (standard error is klog's: host/hos_main.c game_main) */
+static pthread_mutex_t ps5_log_mu = PTHREAD_MUTEX_INITIALIZER;   /* (never held across a write) */
+static char (*ps5_lq)[PS5_LOGLINE];
+static unsigned ps5_lq_head, ps5_lq_count;
+static volatile uint32_t ps5_lq_word;
+static volatile int ps5_log_mode = -1;   /* 0 written by the caller, 1 queued */
+static int ps5_log_writing;
+static struct { int64_t lines, dropped, drop_pending, high, file_max_ns, klog_max_ns; } ps5_log_st;
+
+/* (2026-11-10, the fifth run: the game ran at 60 frames a second, and the file's writes took 131, 362, 820 ms and then
+   seconds each: the file stopped at 32.7 s while the game ran on. A title's own writes under /data are held back by the
+   console, which is what the storage broker is for (host/posix/ps5_broker.h). So the log thread keeps the file's lines in
+   a block and has the broker write it at the file's end, whatever its size, when it is 32 KiB or 2 s old; without a
+   broker the block is stdio's, as before. klog's line goes first and never waits for the file.) */
+#include "ps5_broker.h"
+char hos_log_tee_path[HB_MAX_PATH + 1];   /* (host/hos_main.c game_main: the file's path, for the broker) */
+static char ps5_tee_block[256 << 10];
+static size_t ps5_tee_n;
+static int64_t ps5_tee_since, ps5_tee_at = -1;
+static void ps5_tee_flush(void) {
+    if (!ps5_tee_n || !hos_log_tee) { ps5_tee_n = 0; return; }
+    const int64_t a = hos_now_ns();
+    size_t done = 0;
+    if (hos_log_tee_path[0] && hb_ready()) {
+        if (ps5_tee_at < 0) fflush(hos_log_tee), ps5_tee_at = (int64_t)ftello(hos_log_tee);
+        if (ps5_tee_at >= 0) {
+            const int64_t r = hb_write(hos_log_tee_path, (uint64_t)ps5_tee_at, ps5_tee_block, (uint32_t)ps5_tee_n);
+            if (r > 0) done = (size_t)r, ps5_tee_at += r;
+        }
+    }
+    if (done < ps5_tee_n) {
+        if (ps5_tee_at >= 0) fseeko(hos_log_tee, (off_t)ps5_tee_at, SEEK_SET);
+        const size_t w = fwrite(ps5_tee_block + done, 1, ps5_tee_n - done, hos_log_tee);
+        if (ps5_tee_at >= 0) ps5_tee_at += (int64_t)w;
+    }
+    ps5_tee_n = 0;
+    const int64_t d = hos_now_ns() - a;
+    if (d > ps5_log_st.file_max_ns) ps5_log_st.file_max_ns = d;
+}
+/* the log thread's: the line into the file's block */
+static void ps5_tee_add(const char *line) {
+    const size_t n = strlen(line);
+    if (ps5_tee_n + n > sizeof ps5_tee_block) ps5_tee_flush();
+    if (!ps5_tee_n) ps5_tee_since = hos_now_ns();
+    memcpy(ps5_tee_block + ps5_tee_n, line, n);
+    ps5_tee_n += n;
+}
+static void ps5_log_emit_queued(const char *line) {
+    const int64_t b = hos_now_ns();
+    fputs(line, stderr);
+    fflush(stderr);
+    const int64_t c = hos_now_ns();
+    if (c - b > ps5_log_st.klog_max_ns) ps5_log_st.klog_max_ns = c - b;
+    ps5_log_st.lines++;
+    ps5_tee_add(line);
+}
+static void ps5_log_emit(const char *line) {
+    const int64_t a = hos_now_ns();
+    if (hos_log_tee && ps5_tee_at < 0) fputs(line, hos_log_tee);   /* (HOS_LOG_SYNC, or before the thread: the caller's own write) */
+    const int64_t b = hos_now_ns();
+    fputs(line, stderr);
+    fflush(stderr);
+    const int64_t c = hos_now_ns();
+    if (b - a > ps5_log_st.file_max_ns) ps5_log_st.file_max_ns = b - a;
+    if (c - b > ps5_log_st.klog_max_ns) ps5_log_st.klog_max_ns = c - b;
+    ps5_log_st.lines++;
+}
+
+static DWORD WINAPI ps5_log_main(void *p) {
+    (void)p;
+    static char batch[PS5_LOGBATCH][PS5_LOGLINE];
+    for (;;) {
+        uint32_t seen = __atomic_load_n(&ps5_lq_word, __ATOMIC_SEQ_CST);
+        pthread_mutex_lock(&ps5_log_mu);
+        int n = 0;
+        while (ps5_lq_count && n < PS5_LOGBATCH) {
+            strcpy(batch[n++], ps5_lq[ps5_lq_head]);
+            ps5_lq_head = (ps5_lq_head + 1) % PS5_LOGQ;
+            ps5_lq_count--;
+        }
+        const int64_t dropped = ps5_log_st.drop_pending;
+        ps5_log_st.drop_pending = 0;
+        ps5_log_writing = n || dropped;
+        pthread_mutex_unlock(&ps5_log_mu);
+        if (!n && !dropped) {
+            if (ps5_tee_n) {   /* (nothing waits: the file's block, then asleep until a line comes) */
+                pthread_mutex_lock(&ps5_log_mu);
+                ps5_log_writing = 1;
+                pthread_mutex_unlock(&ps5_log_mu);
+                ps5_tee_flush();
+                pthread_mutex_lock(&ps5_log_mu);
+                ps5_log_writing = 0;
+                pthread_mutex_unlock(&ps5_log_mu);
+                continue;
+            }
+            WaitOnAddress(&ps5_lq_word, &seen, sizeof seen, 1000);
+            continue;
+        }
+        for (int i = 0; i < n; i++) ps5_log_emit_queued(batch[i]);
+        if (dropped) {
+            char l[200];
+            snprintf(l, sizeof l, "[%8.3f] [hos log] %lld lines dropped here: the queue was full (%d lines)\n", hos_ps5_since_start(),
+                     (long long)dropped, PS5_LOGQ);
+            ps5_log_emit_queued(l);
+        }
+        if (ps5_tee_n >= (32u << 10) || (ps5_tee_n && hos_now_ns() - ps5_tee_since > 2000000000LL)) ps5_tee_flush();
+        pthread_mutex_lock(&ps5_log_mu);
+        ps5_log_writing = ps5_tee_n != 0;
+        pthread_mutex_unlock(&ps5_log_mu);
+    }
+}
+
+static int log_queue(const char *line) {
+    if (ps5_log_mode < 0) {
+        pthread_mutex_lock(&ps5_log_mu);
+        if (ps5_log_mode < 0) {
+            ps5_log_mode = 0;   /* (a line from the thread's own start, or from another thread meanwhile: written by its caller) */
+            pthread_mutex_unlock(&ps5_log_mu);
+            int on = !env_on("HOS_LOG_SYNC");
+            if (on && !(ps5_lq = malloc((size_t)PS5_LOGQ * PS5_LOGLINE))) on = 0;
+            if (on) {
+                HANDLE h = CreateThread(NULL, 1u << 18, ps5_log_main, NULL, 0, NULL);
+                if (h) SetThreadDescription(h, L"hookshot log");
+                else on = 0;
+            }
+            ps5_log_mode = on;
+        } else {
+            pthread_mutex_unlock(&ps5_log_mu);
+        }
+    }
+    if (ps5_log_mode <= 0) return 0;
+    pthread_mutex_lock(&ps5_log_mu);
+    if (ps5_lq_count < PS5_LOGQ) {
+        snprintf(ps5_lq[(ps5_lq_head + ps5_lq_count) % PS5_LOGQ], PS5_LOGLINE, "%s", line);
+        ps5_lq_count++;
+        if (ps5_lq_count > ps5_log_st.high) ps5_log_st.high = ps5_lq_count;
+    } else {
+        ps5_log_st.dropped++;
+        ps5_log_st.drop_pending++;
+    }
+    pthread_mutex_unlock(&ps5_log_mu);
+    __atomic_add_fetch(&ps5_lq_word, 1, __ATOMIC_SEQ_CST);
+    WakeByAddressSingle((void *)&ps5_lq_word);
+    return 1;
+}
+/* the queue written out, for at most 2 s (before a fatal line, at the end) */
+static void log_flush(void) {
+    if (ps5_log_mode <= 0) return;
+    for (int i = 0; i < 2000; i++) {
+        pthread_mutex_lock(&ps5_log_mu);
+        const int busy = ps5_lq_count || ps5_log_writing;
+        pthread_mutex_unlock(&ps5_log_mu);
+        if (!busy) return;
+        Sleep(1);
+    }
+}
+/* for the scheduling report: the lines and the longest writes since the last call */
+static void ps5_log_stats(char *buf, size_t cap) {
+    pthread_mutex_lock(&ps5_log_mu);
+    const int64_t lines = ps5_log_st.lines, dropped = ps5_log_st.dropped, high = ps5_log_st.high, f = ps5_log_st.file_max_ns,
+                  k = ps5_log_st.klog_max_ns;
+    ps5_log_st.lines = ps5_log_st.dropped = ps5_log_st.high = ps5_log_st.file_max_ns = ps5_log_st.klog_max_ns = 0;
+    pthread_mutex_unlock(&ps5_log_mu);
+    snprintf(buf, cap, "%s, %lld lines written, %lld dropped, at most %lld queued of %d; the longest write: the file %.1f ms, klog's pipe %.1f ms",
+             ps5_log_mode > 0 ? "queued (a thread of its own writes)" : "written by each line's thread (HOS_LOG_SYNC)", (long long)lines,
+             (long long)dropped, (long long)high, PS5_LOGQ, f / 1e6, k / 1e6);
+}
 #else
 static int log_queue(const char *line) { (void)line; return 0; }
 enum { LOG_LINE_CAP = 1100 };
@@ -633,12 +810,22 @@ static void hos_vlog(int level, const char *fmt, va_list ap) {
         hos_crash_record_fatal(NULL, strstr(buf, "VK_ERROR_DEVICE_LOST") ? HOS_CRASH_REASON_DEVICE_LOST : HOS_CRASH_REASON_VULKAN);
     /* (longshot) raw: the builder takes the player's home folder and name out of each line as it copies the game's stderr
        into the log (build_core::game_log) */
+#ifdef __PROSPERO__
+    /* (the time since the eboot's first code, the stage trail's clock: what a line waited for can be read from the log).
+       (ps5) No level tag: the console's lines stay as they were, for the PC's tools that read the UDP log */
+    (void)level, (void)log_level_tag;
+    snprintf(line, sizeof line, "[%8.3f] [hos %s] %s\n", hos_ps5_since_start(), cur ? cur->name : "host", buf);
+    hos_ps5_udp_line(line, strlen(line));   /* (HOOKSHOT_PS5_LOG_UDP: out of the console at once, before the queue) */
+    if (!log_queue(line)) ps5_log_emit(line);
+    return;
+#else
     snprintf(line, sizeof line, "[hos %s] %s%s\n", cur ? cur->name : "host", log_level_tag(level), buf);
     extern volatile int hos_control_on;   /* (control.c: log lines for its subscribers) */
     if (hos_control_on) {
         void hos_control_log(const char *line);
         hos_control_log(line);
     }
+#endif
     if (log_queue(line)) return;
     fputs(line, stderr);
     fflush(stderr);
@@ -667,6 +854,11 @@ void hos_fatal(Ctx *c, const char *fmt, ...) {
     vsnprintf(buf, sizeof buf, fmt, ap);
     va_end(ap);
     log_flush();
+#ifdef __PROSPERO__
+    hos_ps5_trail("fatal: [%s] %s", cur ? cur->name : "host", buf);   /* (synced at once: the log's own lines may not get out) */
+    if (hos_log_tee && ps5_tee_at >= 0) fseeko(hos_log_tee, (off_t)ps5_tee_at, SEEK_SET);   /* (past the broker's blocks) */
+    if (hos_log_tee) fprintf(hos_log_tee, "[hos %s] FATAL: %s\n", cur ? cur->name : "host", buf);
+#endif
     char fatal[1400];
     int fn = snprintf(fatal, sizeof fatal, "[hos %s] FATAL: %s", cur ? cur->name : "host", buf);
     if (fn < 0 || fn >= (int)sizeof fatal - 64) fn = (int)sizeof fatal - 64;
@@ -1092,6 +1284,9 @@ static const NameSpec *match_name_spec(const NameSpec *s, int n, const char *nam
    processor group's cores: the masks the affinity calls take are its group's. On Linux the same choice from
    /sys/devices/cpu_core/cpus (Intel's hybrid CPUs; last_fastest_core below); without that file, the last core, as before.
    Every way, only among the cores the process may run on wholly (its affinity mask: process_cpus, #522). */
+#ifdef __PROSPERO__
+static int ps5_affinity_mode(void);   /* 0 all, 1 reserve, 2 pinned (HOOKSHOT_PS5_AFFINITY, below) */
+#endif
 /* (longshot) The cores that share the largest L3, on a CPU whose cores do not all share one of the same size: AMD's X3D CPUs
    with two CCDs (7900X3D, 7950X3D, 9900X3D, 9950X3D) have the 3D V-Cache on one CCD only (96 MB against 32 MB). Windows
    moves a game there only when its Game Bar knows the program as a game; this one it does not know, so its threads ran on
@@ -1398,6 +1593,16 @@ uint64_t hos_reserved_cpus(void) {
         hos_log("vk: HOS_RESERVE_CORE=0, no core reserved");
         return mask;
     }
+#ifdef __PROSPERO__
+    /* (ps5: the replay thread runs only with RX_VK_ASYNC=1, and the title has 13 CPUs: the last one (12, a core's half the
+       title may use) is kept for it only then, or with HOOKSHOT_PS5_AFFINITY=reserve. The 63c498e game kept it from the
+       game's threads with no replay thread to run on it) */
+    if (ps5_affinity_mode() == 2) return mask;
+    {
+        const char *async = getenv("RX_VK_ASYNC");   /* (the render thread's switch, read as vk_replay.cpp render_thread_mode reads it) */
+        if (ps5_affinity_mode() != 1 && !(async && atoi(async))) return mask;
+    }
+#endif
 #if defined(_WIN32)
     /* (longshot) none where the game is kept to the cores of the largest L3 (hos_cache_cpus): they are 8 cores on the CPUs
        measured (a 9950X3D, SMT off), and with one of them kept for the replay the game's threads had 7. In the market the replay
@@ -2313,10 +2518,138 @@ void hos_thread_log_handles(void) {
    core a thread holds. */
 #if !defined(__EMSCRIPTEN__)
 static SRWLOCK vc_lock = SRWLOCK_INIT;
+/* (ps5, 2026-11-09, the game's third run: with every thread on SCHED_RR, waits for vc_lock still reached 9.7 s and a 1 ms
+   waiting step 4.9 s. The console's pthread_rwlock lets a releasing thread take the lock straight back while the waiter it
+   woke has not run yet, and every waiter below comes back for it each millisecond: one can lose that race for seconds.
+   HOOKSHOT_PS5_VCLOCK=ticket (the default): a ticket lock, served in arrival order, each waiter asleep on one of 32 futex
+   words (its ticket's), so a release wakes the next in line only; =rwlock: the lock as before. Elsewhere vc_lock, as upstream.
+   And after the first 4 ms of a wait the steps are HOS_VCORE_STEP_US long (the console: 10000; elsewhere 1 ms, as upstream):
+   a grant wakes its waiter at once, the steps only check the slices, take-overs and escapes) */
+#ifdef __PROSPERO__
+static struct { uint32_t next, serving; uint32_t gate[32]; } vc_tk;
+static int64_t vc_handoff_t0;   /* (when the lock was let go with a ticket waiting; the lock's) */
+static int vc_ticket = -1;
+static int vc_ticket_on(void) {
+    if (vc_ticket < 0) {
+        const char *e = getenv("HOOKSHOT_PS5_VCLOCK");
+        vc_ticket = !(e && !strcmp(e, "rwlock"));
+    }
+    return vc_ticket;
+}
+#endif
+/* (2026-11-10: how long the lock is held and where it is let go, and how long a waiting ticket takes to take it once it is
+   let go: the 5 s line and the report say them, to tell a holder that blocks from a waiter that is slow to wake) */
+static void vc_hold_begin(int waited);
+static void vc_hold_end(int line);
+static void vc_lk_acquire(void) {
+#ifdef __PROSPERO__
+    if (vc_ticket_on()) {
+        const uint32_t t = __atomic_fetch_add(&vc_tk.next, 1, __ATOMIC_SEQ_CST);
+        uint32_t *g = &vc_tk.gate[t & 31];
+        for (int spin = 0;; spin++) {
+            uint32_t seen = __atomic_load_n(g, __ATOMIC_SEQ_CST);   /* (before serving: a release moves serving, then the gate) */
+            if (__atomic_load_n(&vc_tk.serving, __ATOMIC_SEQ_CST) == t) {
+                vc_hold_begin(spin > 0);
+                return;
+            }
+            if (spin < 64) {
+                __builtin_ia32_pause();
+                continue;
+            }
+            WaitOnAddress(g, &seen, sizeof seen, INFINITE);
+        }
+    }
+#endif
+    AcquireSRWLockExclusive(&vc_lock);
+    vc_hold_begin(0);
+}
+#define vc_lk_release() vc_lk_release_at(__LINE__)
+static void vc_lk_release_at(int line) {
+    vc_hold_end(line);
+#ifdef __PROSPERO__
+    if (vc_ticket_on()) {
+        const uint32_t n = __atomic_load_n(&vc_tk.serving, __ATOMIC_RELAXED) + 1;
+        vc_handoff_t0 = __atomic_load_n(&vc_tk.next, __ATOMIC_SEQ_CST) != n ? hos_now_ns() : 0;
+        __atomic_store_n(&vc_tk.serving, n, __ATOMIC_SEQ_CST);
+        __atomic_add_fetch(&vc_tk.gate[n & 31], 1, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&vc_tk.next, __ATOMIC_SEQ_CST) != n) WakeByAddressAll(&vc_tk.gate[n & 31]);   /* (ticket n waits) */
+        return;
+    }
+#endif
+    ReleaseSRWLockExclusive(&vc_lock);
+}
+static int vc_lk_try(void) {
+#ifdef __PROSPERO__
+    if (vc_ticket_on()) {
+        uint32_t s = __atomic_load_n(&vc_tk.serving, __ATOMIC_SEQ_CST), n = s;   /* (free: no ticket out past serving) */
+        if (!__atomic_compare_exchange_n(&vc_tk.next, &n, s + 1, 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) return 0;
+        vc_hold_begin(0);
+        return 1;
+    }
+#endif
+    if (!TryAcquireSRWLockExclusive(&vc_lock)) return 0;
+    vc_hold_begin(0);
+    return 1;
+}
+/* SleepConditionVariableSRW on the lock above: woken by WakeConditionVariable (cv->seq), or after ms */
+static void vc_lk_wait(CONDITION_VARIABLE *cv, DWORD ms) {
+#ifdef __PROSPERO__
+    if (vc_ticket_on()) {
+        uint32_t seq = __atomic_load_n(&cv->seq, __ATOMIC_SEQ_CST);
+        vc_lk_release();
+        WaitOnAddress(&cv->seq, &seq, sizeof seq, ms);
+        vc_lk_acquire();
+        return;
+    }
+#endif
+    vc_hold_end(__LINE__);
+    SleepConditionVariableSRW(cv, &vc_lock, ms, 0);
+    vc_hold_begin(0);
+}
 static HosThread *vc_owner[8];
 static HosThread *vc_queue[1024];
 static int vc_nq;
-static struct { int64_t takes, waits, wait_ns, max_ns, escapes, kicks, yields, boosts, long_waits, since; } vc_st;
+/* (the 5 s line's; vc_rep: the same since the scheduling report's last, hos_sched_*) */
+typedef struct {
+    int64_t takes, waits, wait_ns, max_ns, escapes, kicks, yields, boosts, since;
+    int64_t steps, step_max_ns, steps_over10, claims, claim_max_ns, claims_over10, stolen, lock_waits, lock_max_ns;
+    int64_t hold_max_ns, handoff_max_ns;
+    int hold_line;
+} VcStats;
+static VcStats vc_st, vc_rep;
+static int64_t vc_hold_t0;
+static void vc_hold_begin(int waited) {
+    const int64_t now = hos_now_ns();
+#ifdef __PROSPERO__
+    if (waited && vc_handoff_t0) {
+        const int64_t h = now - vc_handoff_t0;
+        if (h > vc_st.handoff_max_ns) vc_st.handoff_max_ns = h;
+        if (h > vc_rep.handoff_max_ns) vc_rep.handoff_max_ns = h;
+    }
+#else
+    (void)waited;
+#endif
+    vc_hold_t0 = now;
+}
+static void vc_hold_end(int line) {
+    const int64_t d = hos_now_ns() - vc_hold_t0;
+    if (d > vc_st.hold_max_ns) vc_st.hold_max_ns = d, vc_st.hold_line = line;
+    if (d > vc_rep.hold_max_ns) vc_rep.hold_max_ns = d, vc_rep.hold_line = line;
+}
+static int hos_cpu_now(void) {
+#ifdef __PROSPERO__
+    return hos_ps5_current_cpu();
+#else
+    return -1;
+#endif
+}
+/* (ps5, HOOKSHOT_PS5_AFFINITY=pinned: the thread on its core's CPU while it holds one, else on the shared CPUs; done by the
+   thread itself after it took or gave up a core) */
+#ifdef __PROSPERO__
+static void vc_place(HosThread *t);
+#else
+#define vc_place(t) ((void)0)
+#endif
 
 /* Priority changes can affect every waiter's choice of holder and the order of grants. */
 static int vc_thread_priority(HosThread *t, int set, int value) {
@@ -2476,66 +2809,72 @@ static void vc_dequeue(HosThread *t) {
 /* (HOS_CHAIN: a thread's wait for a core, and the grant that ends it; bit 63: never a guest address) */
 static uint64_t vc_chain_key(HosThread *t) { return 1ULL << 63 | (uint64_t)(uintptr_t)t; }
 /* core c is free: to the best waiter allowed on it; holding vc_lock */
-static void vc_grant(int c, HosThread *by) {
+static void vc_grant(int c) {
     HosThread *best = NULL;
     for (int i = 0; i < vc_nq; i++)
         if ((vc_allowed(vc_queue[i]) >> c & 1) && (!best || vc_better(vc_queue[i], best))) best = vc_queue[i];
     if (!best) return;
-    vc_st.boosts += best->vc_starved;
+    vc_st.boosts += best->vc_starved;   /* (and the report's: VC_COUNT is defined below) */
+    vc_rep.boosts += best->vc_starved;
     vc_dequeue(best);
-    if (by) {   /* (the long-wait line's cause: vc_long_wait) */
-        const int64_t now = hos_now_ns();
-        memcpy(best->vc_by, by->name, sizeof best->vc_by);
-        best->vc_by_prio = by->priority;
-        best->vc_by_held = by->vc_held_at ? now - by->vc_held_at : -1;
-        best->vc_by_asked = by->vc_kick_at ? now - by->vc_kick_at : -1;
-    }
     vc_take(best, c);
+    best->vc_granted = hos_now_ns();
     HOS_CHAIN(HOS_CHAIN_SIGNAL, vc_chain_key(best));
     WakeConditionVariable(&best->vc_cv);
 }
-static void vc_stats_locked(int64_t now) {
+/* (the line is made here and written by the caller once the lock is let go: a write can block) */
+static void vc_stats_locked(int64_t now, char *out, size_t cap) {
     if (!vc_st.since) vc_st.since = now;
     if (now - vc_st.since < 5000000000LL) return;
-    hos_log("vcores: %lld takes, %lld waits (mean %.0f us, longest %.1f ms, %lld over HOS_VCORE_LOG_MS), %lld kicks, %lld yields, "
-            "%lld starved grants, %lld escapes in %.0f s",
+    snprintf(out, cap, "vcores: %lld takes, %lld waits (mean %.0f us, longest %.1f ms), %lld kicks, %lld yields, %lld starved grants, %lld escapes in %.0f s; "
+            "1 ms steps %lld (longest %.1f ms, %lld over 10 ms), granted cores taken up %lld (longest after %.1f ms, %lld over "
+            "10 ms), %lld stolen, lock waits %lld (longest %.1f ms); the lock held at most %.1f ms (let go at line %d), a waiting "
+            "ticket took it after at most %.1f ms",
             (long long)vc_st.takes, (long long)vc_st.waits, vc_st.waits ? vc_st.wait_ns / 1e3 / vc_st.waits : 0.0,
-            vc_st.max_ns / 1e6, (long long)vc_st.long_waits, (long long)vc_st.kicks, (long long)vc_st.yields,
-            (long long)vc_st.boosts, (long long)vc_st.escapes, (now - vc_st.since) / 1e9);
+            vc_st.max_ns / 1e6, (long long)vc_st.kicks, (long long)vc_st.yields, (long long)vc_st.boosts,
+            (long long)vc_st.escapes, (now - vc_st.since) / 1e9, (long long)vc_st.steps, vc_st.step_max_ns / 1e6, (long long)vc_st.steps_over10,
+            (long long)vc_st.claims, vc_st.claim_max_ns / 1e6, (long long)vc_st.claims_over10, (long long)vc_st.stolen,
+            (long long)vc_st.lock_waits, vc_st.lock_max_ns / 1e6, vc_st.hold_max_ns / 1e6, vc_st.hold_line, vc_st.handoff_max_ns / 1e6);
     memset(&vc_st, 0, sizeof vc_st);
     vc_st.since = now;
 }
+/* (both the 5 s line's counters and the report's) */
+#define VC_COUNT(field, v) (vc_st.field += (v), vc_rep.field += (v))
+#define VC_MAX(field, v) do { const int64_t v_ = (v); if (v_ > vc_st.field) vc_st.field = v_; if (v_ > vc_rep.field) vc_rep.field = v_; } while (0)
 static int64_t vc_env_ns(const char *name, int64_t us) {
     const char *e = getenv(name);
     return (e ? atoll(e) : us) * 1000;
 }
-/* (longshot) HOS_VCORE_LOG_MS=<ms> (50 by default; 0: none): a wait for a core that long is logged with its cause, the thread
-   whose release ended it (its priority, how long it had held the core, how long before it let go it was asked to) or how it
-   ended otherwise, and the holders of the cores the thread may use as it ends (how long each has held its core, and whether it
-   was asked). The first 200 a run; the 5 s "vcores:" line counts them all. Holding vc_lock */
-static int64_t vc_log_ns(void) {
-    static int64_t v = -1;
-    if (v < 0) {
-        const char *e = getenv("HOS_VCORE_LOG_MS");
-        v = (e && *e ? atoll(e) : 50) * 1000000;
-        if (v < 0) v = 0;
-    }
-    return v;
+static void vc_lock_timed(void) {
+    if (vc_lk_try()) return;
+    const int64_t l0 = hos_now_ns();
+    vc_lk_acquire();
+    VC_COUNT(lock_waits, 1);
+    VC_MAX(lock_max_ns, hos_now_ns() - l0);
 }
-static void vc_long_wait(HosThread *t, int64_t waited, int how, unsigned m) {
-    vc_st.long_waits++;
-    static int logged;
-    if (logged >= 200 && !hos_profiling_dir()) return;   /* (the profiling mode's events.txt takes them all) */
-    const int log = logged < 200;
-    logged += log;
-    const int64_t now = hos_now_ns();
-    char by[160] = "", who[320] = "";
-    if (how == 0 && t->vc_by[0])
-        snprintf(by, sizeof by, "given by %.47s (priority %d), which held it %.1f ms and %s", t->vc_by, t->vc_by_prio,
-                 t->vc_by_held / 1e6, t->vc_by_asked < 0 ? "was never asked" : "");
-    if (how == 0 && t->vc_by[0] && t->vc_by_asked >= 0) {
-        const size_t l = strlen(by);
-        snprintf(by + l, sizeof by - l, "let it go %.1f ms after it was asked", t->vc_by_asked / 1e6);
+/* (ps5, 2026-11-17) How long an escape lasts on the console, HOOKSHOT_PS5_VCORE_ESCAPE:
+     thread (the default)  until the thread ends, as the console played before the merge (every lot up to 42): an escaped
+                           thread holds no core, hos_vcore_away answers 0 for it, and it never waits for one again. And
+                           no starved grants unless HOS_VCORE_STARVE_US is set: a wait that long ends in an escape at
+                           250 ms, as before.
+     block                 upstream's rules, as the merged eboot ran them: the escape ends at the thread's next block
+                           (#1929: c8b9a9f0, bce1476c) and a starved thread is granted a core at 125 ms (#594, adapted).
+   Why: under the old rule the escapes of the game's start (dozens a run; lot 42's 33 in its first 25 s took the game's
+   main thread and 8 of its 11 job workers) took those threads off the six virtual cores for the rest of the game, and the
+   others shared the six with little contention: lot 42 in Kakariko, 530 waits for a core per 5 s. Under upstream's, every
+   thread waits for one of the six after each of its blocks: 22,662 waits, 6.7 s of waiting per 5 s, and 27.0 fps against
+   35.8 at the same places with the same GPU time (logs/udp/20261116-131147.log, 20261117-000427.log;
+   notes-agents/coeurs-virtuels-fusion.md). Which threads escape depends on the start: the fewer of the busy ones, the more
+   waits (a run that lost only one: 13,220 waits per 5 s). The price is #1929's: a thread with no core reports its ideal
+   core's number while another thread may hold that core, and the two can share per-core state; the console ran so in
+   every session before the merge.
+   Elsewhere upstream's rules. (tests/test_ps5_vcore_escape_for_good.py) */
+static int vc_escape_for_life(void) {
+#ifdef __PROSPERO__
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("HOOKSHOT_PS5_VCORE_ESCAPE");
+        on = !(e && !strcmp(e, "block"));
     }
     if (!by[0]) snprintf(by, sizeof by, "%s", how == 0 ? "given at a release" : how == 1 ? "found free" : "ran without one");
     int len = 0;
@@ -2554,19 +2893,47 @@ static void vc_long_wait(HosThread *t, int64_t waited, int how, unsigned m) {
                         waited / 1e6, (long long)(now - waited), t->name, t->priority, by, who);
 }
 static void vc_acquire(HosThread *t) {
-    static int64_t esc_better = -1, esc_eq, slice, starve;
+    static int64_t esc_better = -1, esc_eq, slice, claim, starve;
     if (esc_better < 0) {
+#ifdef __PROSPERO__   /* (ps5: 250 ms, as the console has played; upstream's 2 s not tried there yet) */
+        esc_eq = vc_env_ns("HOS_VCORE_ESCAPE_EQ_US", 250000);
+        esc_better = vc_env_ns("HOS_VCORE_ESCAPE_US", 250000);
+#else
         esc_eq = vc_env_ns("HOS_VCORE_ESCAPE_EQ_US", 2000000);
         esc_better = vc_env_ns("HOS_VCORE_ESCAPE_US", 2000000);
+#endif
         slice = vc_env_ns("HOS_VCORE_SLICE_US", 2000);
+#ifdef __PROSPERO__
+        claim = vc_env_ns("HOS_VCORE_CLAIM_US", 2000);
+        {   /* (#262 on the console: below its escape wait, or a starved thread escapes first and the rule never plays;
+               half the shorter escape wait as upstream's 1 s is half its 2 s, at most 1 s: 125 ms with 250 ms. None under
+               the console's own escape rule, vc_escape_for_life: the waits end in escapes, as before the merge) */
+            const int64_t esc_min_us = (esc_eq < esc_better ? esc_eq : esc_better) / 1000;
+            const int64_t half_us = esc_min_us / 2;
+            starve = vc_env_ns("HOS_VCORE_STARVE_US", vc_escape_for_life() ? 0 : half_us < 1000000 ? half_us : 1000000);
+        }
+        {   /* (said once, before the first wait: which rule the run plays) */
+            static int said;
+            if (!__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED))
+                hos_log("vcores: an escape lasts %s, starved grants after %.0f ms (0: none), escapes after %.0f ms "
+                        "(HOOKSHOT_PS5_VCORE_ESCAPE=%s; the other rule: =%s)",
+                        vc_escape_for_life() ? "until the thread ends, as before the merge" : "until the thread's next block (upstream's #1929)",
+                        starve / 1e6, (esc_eq < esc_better ? esc_eq : esc_better) / 1e6,
+                        vc_escape_for_life() ? "thread" : "block", vc_escape_for_life() ? "block" : "thread");
+        }
+#else
+        claim = vc_env_ns("HOS_VCORE_CLAIM_US", 0);   /* (a PC's scheduler runs a woken thread: as upstream) */
         starve = vc_env_ns("HOS_VCORE_STARVE_US", 1000000);
+#endif
     }
-    AcquireSRWLockExclusive(&vc_lock);
-    vc_st.takes++;
+    vc_lock_timed();
+    VC_COUNT(takes, 1);
     int c = vc_free_for(t);
     if (c >= 0) {
         vc_take(t, c);
-        ReleaseSRWLockExclusive(&vc_lock);
+        vc_lk_release();
+        vc_place(t);
+        if (!(++t->vc_ntakes & 63)) t->vc_cpu = hos_cpu_now() + 1;
         return;
     }
     const int64_t t0 = hos_now_ns();
@@ -2575,8 +2942,6 @@ static void vc_acquire(HosThread *t) {
 #endif
     HOS_CHAIN(HOS_CHAIN_WAIT, vc_chain_key(t));
     t->vc_since = t0;
-    t->vc_by[0] = 0;
-    int how = 1;   /* (vc_long_wait: 0 a grant, 1 found free, 2 an escape) */
     t->vc_queued = 1;
     const int registered = vc_nq < 1024;
     if (registered) {
@@ -2620,12 +2985,30 @@ static void vc_acquire(HosThread *t) {
         const DWORD wait_ms = (DWORD)(!registered ? 1 : wait_ms_raw > 1000 ? 1000 : wait_ms_raw < 1 ? 1 : wait_ms_raw);
         const BOOL woken = SleepConditionVariableSRW(&t->vc_cv, &vc_lock, wait_ms, 0);
         if (t->vc_held) {   /* granted by a release */
-            how = 0;
+            if (t->vc_granted) {
+                VC_COUNT(claims, 1);
+                VC_MAX(claim_max_ns, s1 - t->vc_granted);
+                if (s1 - t->vc_granted > 10000000) VC_COUNT(claims_over10, 1);
+                t->vc_granted = 0;
+            }
             break;
         }
         if ((c = vc_free_for(t)) >= 0) {
             vc_dequeue(t);
             vc_take(t, c);
+            break;
+        }
+        if (claim > 0 && (c = vc_unclaimed_for(t, s1, claim)) >= 0) {
+            /* (granted to a thread that has not run since: t runs now, so t takes it, and that one waits again, first in
+               line as it was: its priority and its vc_since are kept) */
+            HosThread *g = vc_owner[c];
+            g->vc_held = 0;
+            g->vc_granted = 0;
+            g->vc_queued = 1;
+            if (vc_nq < 1024) vc_queue[vc_nq++] = g;
+            vc_dequeue(t);
+            vc_take(t, c);
+            VC_COUNT(stolen, 1);
             break;
         }
         const int64_t waited = hos_now_ns() - t0;
@@ -2634,9 +3017,8 @@ static void vc_acquire(HosThread *t) {
         if (waited > (worst ? esc_better : esc_eq)) {
             vc_dequeue(t);
             t->vc_starved = 0;
-            t->vc_escaped = 1;
-            how = 2;
-            vc_st.escapes++;
+            VC_COUNT(escapes, 1);
+            t->vc_escaped = 1;   /* (#1929: it takes a core again at its next block, hos_vcore_away) */
             static int logged;
             if (logged < 40) {
                 logged++;
@@ -2646,8 +3028,10 @@ static void vc_acquire(HosThread *t) {
                     if (m >> k & 1)
                         len += snprintf(who + len, sizeof who - len, " core %d: %s (%d)%s;", k,
                                         vc_owner[k] ? vc_owner[k]->name : "-", vc_owner[k] ? vc_owner[k]->priority : 0,
-                                        vc_owner[k] && vc_owner[k]->vc_kick ? " asked" : "");
-                hos_log("vcores: %s (priority %d) ran without a core after %.1f ms:%s", t->name, t->priority, waited / 1e6, who);
+                                        vc_owner[k] && vc_owner[k]->vc_kick ? " asked" :
+                                        vc_owner[k] && vc_owner[k]->vc_granted ? " granted, not taken up" : "");
+                snprintf(escaped, sizeof escaped, "vcores: %s (priority %d) ran without a core after %.1f ms:%s", t->name, t->priority,
+                         waited / 1e6, who);
             }
             break;
         }
@@ -2659,12 +3043,15 @@ static void vc_acquire(HosThread *t) {
     HT_ZONE_END(tz);
 #endif
     HOS_CHAIN(HOS_CHAIN_WOKE, vc_chain_key(t));
-    vc_st.wait_ns += waited;
-    if (waited > vc_st.max_ns) vc_st.max_ns = waited;
-    if (vc_log_ns() && waited >= vc_log_ns()) vc_long_wait(t, waited, how, vc_allowed(t));
-    if (hos_fps_timing) t->vc_wait_total += waited;
-    vc_stats_locked(hos_now_ns());
-    ReleaseSRWLockExclusive(&vc_lock);
+    VC_COUNT(wait_ns, waited);
+    VC_MAX(max_ns, waited);
+    t->vc_wait_ns += waited;
+    vc_stats_locked(hos_now_ns(), stats, sizeof stats);
+    vc_lk_release();
+    if (escaped[0]) hos_log("%s", escaped);
+    if (stats[0]) hos_log("%s", stats);
+    vc_place(t);
+    if (!(++t->vc_ntakes & 63)) t->vc_cpu = hos_cpu_now() + 1;
 }
 static void vc_release_locked(HosThread *t) {
     const int c = t->vc_held - 1;
@@ -2719,22 +3106,24 @@ int hos_vcore_away(void) {
     HosThread *t = cur;
     if (!hos_vcores_on() || !t) return 0;
     if (!t->vc_held) {
-        const int escaped = t->vc_escaped;   /* (only the outermost block of nested ones takes the core again) */
+        /* (only the outermost block of nested ones takes the core again; none under the console's rule) */
+        const int escaped = t->vc_escaped && !vc_escape_for_life();
         t->vc_escaped = 0;
         return escaped;
     }
-    if (hos_fps_timing) t->away_at = hos_now_ns();   /* (the frame trace's blocked time: to hos_vcore_back) */
     vc_release(t);
+    vc_place(t);
+    HOS_CPU_MARK(1);   /* (ps5, lot 40: on its way into a block, maybe one in the driver or a file read: HOOKSHOT_PS5_THREAD_TIMES) */
     return 1;
 }
 void hos_vcore_back(void) {
     HosThread *t = cur;
+    HOS_CPU_MARK(0);
     if (!hos_vcores_on() || !t) return;
     /* after it the thread holds a core or has escaped again (vc_acquire sets the flag again): the escape the flag stood
        for has ended, also at a back without its away (a thread's start). A flag left up while a core is held would make
        a later inner block's away answer 1 and take a core in the middle of the outer block */
     t->vc_escaped = 0;
-    if (t->away_at) t->blocked_total += hos_now_ns() - t->away_at, t->away_at = 0;
     if (!t->vc_held) vc_acquire(t);
 }
 /* (host/game_call.c game_call) 1 when the calling thread may run guest code as it stands: virtual cores off, not a guest
@@ -2792,5 +3181,603 @@ void hos_vcore_checkpoint(void) {}
 void hos_vcore_yield(void) {}
 int hos_cv_sleep(void *cv, void *lk, unsigned ms) {
     return SleepConditionVariableSRW((PCONDITION_VARIABLE)cv, (PSRWLOCK)lk, ms, 0);
+}
+#endif
+
+#ifdef __PROSPERO__
+#include <pthread.h>
+#include <sched.h>
+/* ---- (ps5) the threads on the console's CPUs, and the scheduling report (2026-11-09: the game's first run crawled, a
+   thread waiting 26 s for a virtual core whose limit is 250 ms: logs/game-run2) ----------------------------------------
+
+   HOOKSHOT_PS5_AFFINITY:
+     all (default)  every thread on the title's CPUs (measured at start: 0x1fff, 0-12); CPU 12 is kept for the renderer's
+                    replay thread only when it runs (RX_VK_ASYNC=1). The 63c498e game kept it from the game's threads always
+     reserve        as on a PC: the last core (12) for the replay thread, the game's threads on the rest
+     pinned         (an experiment) a thread holding virtual core k runs on physical core k's first CPU (the title's pairs
+                    are (0,1) (2,3) ... (10,11), 12 alone: PS5_Lichii's measure, ProsperoEden-cores.md), and on the other
+                    CPUs (1,3,5,7,9,11,12) while it waits, is blocked or runs without a core, as are the threads
+                    win32_posix.c starts. Two affinity calls a block (one to leave the core's CPU, one to come back);
+                    RADV's own threads keep the CPUs of the thread that made them.
+   HOOKSHOT_PS5_SCHED (host/posix/ps5_platform.c): the policy every thread is put on (auto: FIFO made RR).
+
+   The report (HOOKSHOT_PS5_SCHED_REPORT_S, every 10 s; 0: none) is a thread of its own, on the same policy as the others:
+   - how many CPUs the process used (its CPU time), the title's CPUs, the process's CPU sets;
+   - each thread's CPU time over the period (busiest first), its policy, priority and CPU mask as the console reports
+     them, and for the game's threads the Horizon priority, the virtual core held, the CPU it last ran on, its takes and
+     how long it waited for a core;
+   - how long its own 10 ms timed waits really took (a futex, as every condition variable here), and the virtual cores'
+     1 ms waiting steps, the time a granted core waited to be taken up, the cores taken over and the escapes.
+   Lines start with "sched:" in hookshot_log.txt; one in three (and the first) also go to the stage trail. */
+static int ps5_affinity_value = -1;
+static uint64_t ps5_title_cpus, ps5_shared_cpus;
+static int ps5_core_cpu[8];   /* (pinned) virtual core k's CPU + 1, 0: none */
+static int ps5_affinity_mode(void) {
+    if (ps5_affinity_value >= 0) return ps5_affinity_value;
+    const char *e = getenv("HOOKSHOT_PS5_AFFINITY");
+    int m = 0;
+    if (e && !strcasecmp(e, "reserve")) m = 1;
+    else if (e && !strcasecmp(e, "pinned")) m = 2;
+    hos_ps5_cpus(&ps5_title_cpus);   /* (the first caller's: main's or the game's thread, before any of ours is pinned) */
+    if (m == 2) {
+        int k = 0;
+        for (int cpu = 0; cpu < 62 && k < 8; cpu += 2)
+            if ((ps5_title_cpus >> cpu & 3) == 3) ps5_core_cpu[k++] = cpu + 1;
+        uint64_t pinned = 0;
+        for (int i = 0; i < k && i < vc_cores(); i++) pinned |= 1ull << (ps5_core_cpu[i] - 1);
+        ps5_shared_cpus = ps5_title_cpus & ~pinned;
+        if (!ps5_shared_cpus) ps5_shared_cpus = ps5_title_cpus;
+        hos_ps5_new_thread_cpus = ps5_shared_cpus;   /* (win32_posix.c's new threads: not on the core of the thread that made them) */
+    }
+    ps5_affinity_value = m;
+    return m;
+}
+/* (ps5, lot 66) The title's CPUs as the first caller of ps5_affinity_mode saw them (main's thread by stage 6 at the latest,
+   before any thread of ours is pinned), for host/posix/win32_posix.c's HOOKSHOT_PS5_HELPERS_SHARED: a thread's own mask is
+   its maker's on the console, so asking hos_ps5_cpus from a thread the render thread made answers the render thread's CPU */
+uint64_t hos_ps5_title_cpus(void) {
+    (void)ps5_affinity_mode();
+    return ps5_title_cpus;
+}
+static const char *ps5_affinity_name(void) {
+    static const char *const n[] = {"all", "reserve", "pinned"};
+    return n[ps5_affinity_mode()];
+}
+static volatile int64_t ps5_place_calls, ps5_place_failures;
+static void vc_place(HosThread *t) {
+    if (ps5_affinity_mode() != 2 || !t->handle) return;
+    static __thread uint64_t now_mask;
+    const int c = t->vc_held - 1;
+    const uint64_t want = c >= 0 && c < 8 && ps5_core_cpu[c] ? 1ull << (ps5_core_cpu[c] - 1) : ps5_shared_cpus;
+    if (want == now_mask) return;
+    now_mask = want;
+    __atomic_add_fetch(&ps5_place_calls, 1, __ATOMIC_RELAXED);
+    if (!SetThreadAffinityMask(t->handle, (DWORD_PTR)want)) __atomic_add_fetch(&ps5_place_failures, 1, __ATOMIC_RELAXED);
+}
+
+/* stage 6's line (hos_main.c): the policy, the CPUs, where the calling thread runs */
+void hos_sched_describe(char *buf, size_t cap) {
+    char note[400];
+    hos_ps5_sched_note(note, sizeof note);
+    uint64_t which = 0, root = 0;
+    int which_error = 0, root_error = 0;
+    hos_ps5_process_cpuset(&which, &which_error, &root, &root_error);
+    const int mode = ps5_affinity_mode();
+    int pol = -1, prio = 0;
+    hos_ps5_sched_of((void *)pthread_self(), &pol, &prio);
+    snprintf(buf, cap, "%s; CPUs: the title's %#llx (%d), the process's set %#llx (%d), root %#llx (%d); HOOKSHOT_PS5_AFFINITY=%s%s; "
+                       "this thread %s %d on CPU %d",
+             note, (unsigned long long)ps5_title_cpus, __builtin_popcountll(ps5_title_cpus), (unsigned long long)which, which_error,
+             (unsigned long long)root, root_error, ps5_affinity_name(),
+             mode == 2 ? " (cores on their first CPUs, the rest shared)" : hos_reserved_cpus() ? " (CPU 12 kept for the replay)" : "",
+             hos_ps5_policy_name(pol), prio, hos_ps5_current_cpu());
+}
+
+typedef struct {
+    void *handle;
+    int64_t cpu_ns;
+    unsigned takes;
+    int64_t wait_ns;
+} SchedPrev;
+typedef struct {
+    hos_posix_thread_info info;
+    int64_t cpu_ns, d_cpu;
+    int policy, prio;
+    uint64_t mask;
+    int guest, gprio, core, last_cpu;
+    unsigned d_takes;
+    int64_t d_wait;
+} SchedRow;
+static SchedPrev sched_prev[512];
+static int sched_nprev;
+static struct { int64_t n, max_ns, over5, over50, over1000; } sched_waits;
+extern unsigned long rx_ps5_presents;
+
+static void sched_report(int number, double period_s, int64_t process_d, int64_t process_all, int64_t uptime_ns) {
+    static hos_posix_thread_info list[400];
+    static SchedRow rows[400];
+    const int64_t read0 = hos_now_ns();
+    const int n = hos_posix_threads(list, 400);
+    static SchedPrev next[512];
+    int nnext = 0;
+    double listed = 0, guest_cpus = 0;
+    int pols[4] = {0, 0, 0, 0};
+    for (int i = 0; i < n; i++) {
+        SchedRow *r = &rows[i];
+        memset(r, 0, sizeof *r);
+        r->info = list[i];
+        r->cpu_ns = hos_ps5_thread_cpu_ns(list[i].pthread);
+        hos_ps5_sched_of(list[i].pthread, &r->policy, &r->prio);
+        pols[r->policy == SCHED_FIFO ? 0 : r->policy == SCHED_RR ? 1 : r->policy == SCHED_OTHER ? 2 : 3]++;
+        r->mask = hos_ps5_affinity_of(list[i].pthread);
+        r->core = -1;
+        r->last_cpu = -1;
+        r->d_cpu = -1;
+        const SchedPrev *p = NULL;
+        for (int k = 0; k < sched_nprev; k++)
+            if (sched_prev[k].handle == list[i].handle) { p = &sched_prev[k]; break; }
+        unsigned takes = 0;
+        int64_t wait_ns = 0;
+        AcquireSRWLockShared(&threads_lock);
+        for (int k = 0; k < nthreads; k++)
+            if (threads[k]->handle == list[i].handle) {
+                HosThread *t = threads[k];
+                r->guest = 1;
+                r->gprio = t->priority;
+                r->core = t->vc_held - 1;
+                r->last_cpu = t->vc_cpu - 1;
+                takes = t->vc_ntakes;
+                wait_ns = t->vc_wait_ns;
+                break;
+            }
+        ReleaseSRWLockShared(&threads_lock);
+        if (r->cpu_ns >= 0) r->d_cpu = p && p->cpu_ns >= 0 ? r->cpu_ns - p->cpu_ns : r->cpu_ns;
+        r->d_takes = p ? takes - p->takes : takes;
+        r->d_wait = p ? wait_ns - p->wait_ns : wait_ns;
+        if (r->d_cpu > 0) {
+            listed += r->d_cpu / 1e9;
+            if (r->guest) guest_cpus += r->d_cpu / 1e9;
+        }
+        if (nnext < 512) next[nnext++] = (SchedPrev){list[i].handle, r->cpu_ns, takes, wait_ns};
+    }
+    memcpy(sched_prev, next, sizeof(SchedPrev) * (size_t)nnext);
+    sched_nprev = nnext;
+    /* busiest first */
+    for (int i = 1; i < n; i++) {
+        SchedRow x = rows[i];
+        int j = i;
+        while (j > 0 && rows[j - 1].d_cpu < x.d_cpu) { rows[j] = rows[j - 1]; j--; }
+        rows[j] = x;
+    }
+    const int64_t read_ns = hos_now_ns() - read0;
+    VcStats v;
+    vc_lk_acquire();
+    v = vc_rep;
+    memset(&vc_rep, 0, sizeof vc_rep);
+    vc_lk_release();
+    const int ncpus = __builtin_popcountll(ps5_title_cpus);
+    const double used = process_d >= 0 && period_s > 0 ? process_d / 1e9 / period_s : -1;
+    /* (the game's third run read exactly 1.00 every time from CLOCK_PROCESS_CPUTIME_ID while the threads listed used 0.15 to
+       0.57: getrusage beside it, to tell which one counts) */
+    static int64_t ru_last = -1;
+    int64_t ru = -1;
+    struct rusage u;
+    if (!getrusage(RUSAGE_SELF, &u))
+        ru = ((int64_t)u.ru_utime.tv_sec + u.ru_stime.tv_sec) * 1000000000LL + ((int64_t)u.ru_utime.tv_usec + u.ru_stime.tv_usec) * 1000;
+    const double ru_used = ru >= 0 && ru_last >= 0 && period_s > 0 ? (ru - ru_last) / 1e9 / period_s : -1;
+    ru_last = ru;
+    hos_log("sched: report %d at %.0f s: the process used %.2f CPUs over %.1f s by its CPU clock, %.2f by getrusage (%.1f s of CPU "
+            "in all; the title has %d: %#llx); "
+            "%d threads listed used %.2f (the game's %.2f); their policies: fifo %d, rr %d, other %d, unknown %d; %lu frames",
+            number, uptime_ns / 1e9, used, period_s, ru_used, process_all / 1e9, ncpus, (unsigned long long)ps5_title_cpus, n,
+            period_s > 0 ? listed / period_s : 0, period_s > 0 ? guest_cpus / period_s : 0, pols[0], pols[1], pols[2], pols[3],
+            rx_ps5_presents);
+    char busy[700];
+    int len = 0;
+    busy[0] = 0;
+    for (int i = 0; i < n && i < 10 && len < 600; i++) {
+        const SchedRow *r = &rows[i];
+        char core[48] = "";
+        if (r->guest) snprintf(core, sizeof core, " (core %d, cpu %d)", r->core, r->last_cpu);
+        len += snprintf(busy + len, sizeof busy - len, "%s%s %.0f%%%s", i ? "; " : "", r->info.name,
+                        r->d_cpu >= 0 && period_s > 0 ? r->d_cpu / 1e7 / period_s : -1.0, core);
+    }
+    hos_log("sched: busiest: %s", busy);
+    {   /* (2026-11-10, the eleventh run: the presentation thread asleep for good at the first 3D scene, nothing said. Two
+           reports with no new frame after frames were shown: the threads that make them are asked where they are) */
+        static unsigned long frames_before;
+        static int still, asked;
+        int hos_posix_ask_where(const char *prefix);
+        void rx_ps5_vk_gpu_trail_dump(const char *why) __attribute__((weak));   /* (gpu/vk/vk_gputrail.cpp; none: no Vulkan renderer) */
+        if (rx_ps5_presents > 100 && rx_ps5_presents == frames_before) still++;
+        else still = 0;
+        frames_before = rx_ps5_presents;
+        if (still >= 2 && asked < 2) {
+            asked++;
+            hos_ps5_trail("sched: no frame for %d reports (%lu shown): asking the presentation thread and the game's main thread where they are",
+                          still, rx_ps5_presents);
+            hos_posix_ask_where("Presentation Thread");
+            hos_posix_ask_where("sead::MainThread");
+            /* (the renderer's own threads are not asked: asking them ended the game in the fourth scene attempt, with no line;
+               the queue's lock says who holds it instead: gpu/vk/vk_internal.h PresentMutex) */
+            /* (2026-11-10) and what the GPU was given lately, from this thread: the renderer's GPU trail (RX_VK_GPU_TRAIL),
+               which says in one line when it wrote it already for this stall */
+            if (rx_ps5_vk_gpu_trail_dump) rx_ps5_vk_gpu_trail_dump("no frame for 20 s");
+            still = 0;
+        }
+    }
+    hos_log("sched: timed waits of 10 ms (the report's thread: a futex, as every condition variable): %lld, the longest %.1f ms, late by "
+            "over 5 ms %lld, over 50 ms %lld, over 1 s %lld; virtual cores: 1 ms steps %lld (the longest %.1f ms, %lld over 10 ms), granted "
+            "cores taken up %lld (the longest after %.1f ms, %lld over 10 ms), %lld stolen, %lld escapes, %lld takes, the scheduler's lock "
+            "waited for %lld times (the longest %.1f ms), held at most %.1f ms (let go at host/hos_thread.c:%d), taken by a waiting "
+            "ticket after at most %.1f ms%s",
+            (long long)sched_waits.n, sched_waits.max_ns / 1e6, (long long)sched_waits.over5, (long long)sched_waits.over50,
+            (long long)sched_waits.over1000, (long long)v.steps, v.step_max_ns / 1e6, (long long)v.steps_over10, (long long)v.claims,
+            v.claim_max_ns / 1e6, (long long)v.claims_over10, (long long)v.stolen, (long long)v.escapes, (long long)v.takes,
+            (long long)v.lock_waits, v.lock_max_ns / 1e6, v.hold_max_ns / 1e6, v.hold_line, v.handoff_max_ns / 1e6,
+            ps5_affinity_mode() == 2 ? "; pinned: affinity calls made and refused below" : "");
+    if (ps5_affinity_mode() == 2)
+        hos_log("sched: pinned: %lld affinity calls, %lld refused; cores on CPUs %d %d %d %d %d %d, the shared %#llx", (long long)ps5_place_calls,
+                (long long)ps5_place_failures, ps5_core_cpu[0] - 1, ps5_core_cpu[1] - 1, ps5_core_cpu[2] - 1, ps5_core_cpu[3] - 1,
+                ps5_core_cpu[4] - 1, ps5_core_cpu[5] - 1, (unsigned long long)ps5_shared_cpus);
+    {
+        char lg[320];
+        ps5_log_stats(lg, sizeof lg);
+        hos_log("sched: the log: %s; this report's threads read in %.1f ms", lg, read_ns / 1e6);
+        char po[900];
+        hos_ps5_pthread_counts(po, sizeof po);
+        hos_log("sched: the thread library's objects: %s", po);
+        if (number == 1 || number % 6 == 0) hos_ps5_trail("sched: the thread library's objects at %.0f s: %s", uptime_ns / 1e9, po);
+    }
+    /* every thread: the first time, then every HOOKSHOT_PS5_SCHED_THREADS reports (30: 5 minutes; 0: never again) */
+    static int threads_every = -1;
+    if (threads_every < 0) {
+        const char *te = getenv("HOOKSHOT_PS5_SCHED_THREADS");
+        threads_every = te ? atoi(te) : 30;
+    }
+    if (number == 1 || (threads_every > 0 && number % threads_every == 0))
+        for (int i = 0; i < n; i++) {
+            const SchedRow *r = &rows[i];
+            char g[160] = "";
+            if (r->guest)
+                snprintf(g, sizeof g, "; the game's: priority %d, core %d, last on CPU %d, %u takes, %.2f s waiting for a core", r->gprio,
+                         r->core, r->last_cpu, r->d_takes, r->d_wait / 1e9);
+            char cpu[48];
+            if (r->d_cpu >= 0) snprintf(cpu, sizeof cpu, "%.1f%% (%.2f s in all)", period_s > 0 ? r->d_cpu / 1e7 / period_s : 0.0, r->cpu_ns / 1e9);
+            else snprintf(cpu, sizeof cpu, "unknown (%lld)", (long long)r->cpu_ns);
+            hos_log("sched:   %s (tid %d): CPU %s, %s %d, CPUs %#llx%s", r->info.name, r->info.tid, cpu, hos_ps5_policy_name(r->policy),
+                    r->prio, (unsigned long long)r->mask, g);
+        }
+    if (number == 1 || number % 3 == 0) {
+        char top[240];
+        int tl = 0;
+        top[0] = 0;
+        for (int i = 0; i < n && i < 4 && tl < 200; i++)
+            tl += snprintf(top + tl, sizeof top - tl, "%s%s %.0f%%", i ? ", " : "", rows[i].info.name,
+                           rows[i].d_cpu >= 0 && period_s > 0 ? rows[i].d_cpu / 1e7 / period_s : -1.0);
+        hos_ps5_trail("sched: %.0f s: %lu frames; the process used %.2f of %d CPUs (busiest: %s); 10 ms waits: the longest %.1f ms, %lld over "
+                      "50 ms; virtual cores: steps up to %.1f ms, granted cores taken up after up to %.1f ms, %lld stolen, %lld escapes",
+                      uptime_ns / 1e9, rx_ps5_presents, used, ncpus, top, sched_waits.max_ns / 1e6, (long long)sched_waits.over50,
+                      v.step_max_ns / 1e6, v.claim_max_ns / 1e6, (long long)v.stolen, (long long)v.escapes);
+    }
+    memset(&sched_waits, 0, sizeof sched_waits);
+}
+static volatile uint32_t sched_watch_word;
+static DWORD WINAPI sched_watch_main(void *p) {
+    (void)p;
+    const char *e = getenv("HOOKSHOT_PS5_SCHED_REPORT_S");
+    const int every = e ? atoi(e) : 10;
+    const int64_t start = hos_now_ns();
+    int64_t last = start, process_last = hos_ps5_process_cpu_ns();
+    int number = 0;
+    for (;;) {
+        const int64_t a = hos_now_ns();
+        uint32_t same = 0;
+        WaitOnAddress(&sched_watch_word, &same, sizeof same, 10);
+        const int64_t late = hos_now_ns() - a - 10000000;
+        sched_waits.n++;
+        if (late + 10000000 > sched_waits.max_ns) sched_waits.max_ns = late + 10000000;
+        if (late > 5000000) sched_waits.over5++;
+        if (late > 50000000) sched_waits.over50++;
+        if (late > 1000000000) sched_waits.over1000++;
+        const int64_t now = hos_now_ns();
+        {   /* (2026-11-10) the GPU trail's watcher (gpu/vk/vk_gputrail.cpp gt_poll): a tick a second. A wait for a submission
+               that has lasted 5 s has the trail written from here; the waits themselves are not touched */
+            void rx_ps5_vk_gpu_trail_poll(void) __attribute__((weak));
+            static int64_t trail_ticked;
+            if (rx_ps5_vk_gpu_trail_poll && now - trail_ticked >= 1000000000LL) {
+                trail_ticked = now;
+                rx_ps5_vk_gpu_trail_poll();
+            }
+        }
+        if (now - last >= (int64_t)every * 1000000000LL) {
+            const int64_t process = hos_ps5_process_cpu_ns();
+            sched_report(++number, (now - last) / 1e9, process >= 0 && process_last >= 0 ? process - process_last : -1, process,
+                         now - start);
+            last = now;
+            process_last = process;
+        }
+    }
+    return 0;
+}
+/* (2026-11-10, after runs 13 and 14: the console itself went down at the first 3D scene, the second time with its storage.
+   The best-supported cause is direct memory running out: 2.2 GiB were free during the intro, before the scene's own
+   textures and pools, and the first launch's power-off was a memory overrun too. What the console does at zero is not
+   known, so the title does not go there: a thread of its own reads the free direct memory every 50 ms, says it every 2 s
+   in the log (which goes to the PC: HOOKSHOT_PS5_LOG_UDP), and under HOOKSHOT_PS5_MEMORY_FLOOR_MB (768; 0: no floor)
+   writes why in the stage trail and ends the process at once, as an abort does (three aborts at that scene left the
+   console up). HOOKSHOT_PS5_MEMORY_FLOOR_EXIT=shell: the shell is asked to close the title instead (slower: the other
+   threads go on meanwhile). Flexible memory under 48 MiB ends it the same way. */
+void rx_ps5_vk_memory_note(char *buf, size_t cap) __attribute__((weak));   /* (gpu/vk/vk_vma.cpp: VMA's heaps) */
+static DWORD WINAPI memory_watch_main(void *p) {
+    (void)p;
+    const char *e = getenv("HOOKSHOT_PS5_MEMORY_FLOOR_MB");
+    const uint64_t floor_mb = e ? strtoull(e, NULL, 0) : 768;
+    const char *how = getenv("HOOKSHOT_PS5_MEMORY_FLOOR_EXIT");
+    uint64_t lowest = ~0ULL, last_said = 0, direct = 0, flexible = 0, largest = 0, before = 0;
+    int64_t said_at = 0, before_at = hos_now_ns();
+    /* (2026-11-11) HOOKSHOT_PS5_HEAP_TRIM_S=<s>: every s seconds, dlmalloc's trim of the heap's arenas (host/posix/ps5_heap_pieces.c:
+       an arena's segments that are all free, and the free top of its last one, go back to the direct memory); 0 or unset: never */
+    const unsigned trim_every = hos_heap_trim_every();
+    int64_t trimmed_at = hos_now_ns();
+    uint64_t trimmed = 0, trims = 0;
+    hos_log("memory: watching the free direct memory every 50 ms; the title ends itself under %llu MiB (HOOKSHOT_PS5_MEMORY_FLOOR_MB); "
+            "the heap's blocks of pieces of %llu KiB and more (HOOKSHOT_PS5_HEAP_PIECES_KB, 0: none); the heap trimmed every %u s "
+            "(HOOKSHOT_PS5_HEAP_TRIM_S, 0: never)",
+            (unsigned long long)floor_mb, (unsigned long long)(hos_heap_pieces_min() >> 10), trim_every);
+    for (;;) {
+        Sleep(50);
+        if (trim_every && hos_now_ns() - trimmed_at >= (int64_t)trim_every * 1000000000LL) {
+            unsigned arenas = 0;
+            uint64_t after = 0;
+            const int64_t t0 = hos_now_ns();
+            const uint64_t gave = hos_ps5_heap_trim_now(&arenas, &after);
+            trimmed_at = hos_now_ns(), trims++, trimmed += gave;
+            if (gave || trims == 1)
+                hos_log("memory: the heap's trim gave back %llu MiB (%u arenas; the heap now %llu MiB; %llu MiB in %llu trims) in %.1f ms "
+                        "(HOOKSHOT_PS5_HEAP_TRIM_S)",
+                        (unsigned long long)(gave >> 20), arenas, (unsigned long long)(after >> 20), (unsigned long long)(trimmed >> 20),
+                        (unsigned long long)trims, (trimmed_at - t0) / 1e6);
+        }
+        if (!hos_ps5_memory_free(&direct, &flexible, &largest)) continue;
+        if (direct < lowest) lowest = direct;
+        const int64_t now = hos_now_ns();
+        if (now - said_at >= 2000000000LL || (last_said > direct && last_said - direct >= 256)) {
+            /* (every 2 s, and at once when 256 MiB went since the last line) */
+            uint64_t no_walk = 0;
+            const uint64_t pieces = hos_ps5_memory_pieces(&no_walk);
+            hos_log("memory: direct %llu MiB free (largest piece %llu, lowest so far %llu), flexible %llu MiB free; %+lld MiB in %.1f s; %lu frames; "
+                    "%llu free pieces (%llu measures without their walk)",
+                    (unsigned long long)direct, (unsigned long long)largest, (unsigned long long)lowest, (unsigned long long)flexible,
+                    (long long)direct - (long long)before, (now - before_at) / 1e9, rx_ps5_presents, (unsigned long long)pieces,
+                    (unsigned long long)no_walk);
+            said_at = now, last_said = direct, before = direct, before_at = now;
+            static int64_t where_at;
+            if (now - where_at >= 10000000000LL) {   /* (every 10 s: by what took it, of the title's direct memory) */
+                char wh[600];
+                uint64_t total = hos_ps5_memory_total_mb();
+                hos_ps5_memory_where(wh, sizeof wh, total > direct ? total - direct : 0);
+                hos_log("memory: %llu MiB in use: %s", (unsigned long long)(total - direct), wh);
+                {   /* (2026-11-11) the heap's blocks made of pieces and its refusals, once there is something to say */
+                    char hp[400];
+                    hos_ps5_heap_pieces_line(hp, sizeof hp);
+                    if (hp[0]) hos_log("memory: the host heap's blocks of pieces: %s", hp);
+                }
+                if (rx_ps5_vk_memory_note) {
+                    char vk[700];
+                    rx_ps5_vk_memory_note(vk, sizeof vk);
+                    if (vk[0]) hos_log("memory: the renderer's:%s", vk);
+                }
+                where_at = now;
+            }
+            static int64_t sites_at;
+            if (now - sites_at >= 30000000000LL) {   /* (every 30 s: the direct memory by the site that allocated it, the heap's growth) */
+                char st[1500];
+                hos_ps5_direct_sites(st, sizeof st, 0, 6);
+                hos_log("memory: direct by site (image: acc_words at %#lx): %s", (unsigned long)hos_ps5_sites_image(), st);
+                hos_ps5_direct_sites(st, sizeof st, 6, 6);
+                if (st[0]) hos_log("memory: direct by site, the next: %s", st);
+                hos_ps5_direct_sites(st, sizeof st, 12, 6);
+                if (st[0]) hos_log("memory: direct by site, the next: %s", st);
+                hos_ps5_direct_sites(st, sizeof st, 18, 6);
+                if (st[0]) hos_log("memory: direct by site, the next: %s", st);
+                hos_ps5_direct_layout(st, sizeof st);
+                hos_log("memory: direct by GiB, small/large MiB: %s", st);
+                hos_ps5_heap_sites(st, sizeof st, 0, 6);
+                hos_log("memory: heap growth by site: %s", st);
+                hos_ps5_heap_sites(st, sizeof st, 6, 6);
+                if (st[0]) hos_log("memory: heap growth by site, the next: %s", st);
+                hos_ps5_heap_sites(st, sizeof st, 12, 6);
+                if (st[0]) hos_log("memory: heap growth by site, the next: %s", st);
+                hos_ps5_heap_sites(st, sizeof st, 18, 6);
+                if (st[0]) hos_log("memory: heap growth by site, the next: %s", st);
+                sites_at = now;
+            }
+        }
+        if ((floor_mb && direct < floor_mb) || flexible < 48) {
+            hos_ps5_trail("memory: STOPPING THE TITLE: direct %llu MiB free (floor %llu, largest piece %llu), flexible %llu MiB free, %lu frames "
+                          "shown: the title ends itself before the console runs out (HOOKSHOT_PS5_MEMORY_FLOOR_MB)",
+                          (unsigned long long)direct, (unsigned long long)floor_mb, (unsigned long long)largest, (unsigned long long)flexible,
+                          rx_ps5_presents);
+            {   /* (by what took it, and the renderer's heaps: what the last seconds added) */
+                char wh[600], vk[700];
+                hos_ps5_memory_where(wh, sizeof wh, hos_ps5_memory_total_mb() > direct ? hos_ps5_memory_total_mb() - direct : 0);
+                hos_ps5_trail("memory: at the stop, %llu MiB in use: %s", (unsigned long long)(hos_ps5_memory_total_mb() - direct), wh);
+                vk[0] = 0;
+                if (rx_ps5_vk_memory_note) rx_ps5_vk_memory_note(vk, sizeof vk);
+                if (vk[0]) hos_ps5_trail("memory: at the stop, the renderer's:%s", vk);
+                if (hos_ps5_cold_mode()) {   /* (2026-11-12: the cold units, HOOKSHOT_PS5_COLD) */
+                    char cl[1500];
+                    hos_ps5_cold_line(cl, sizeof cl);
+                    hos_ps5_trail("memory: at the stop, cold units: %s", cl);
+                }
+            }
+            if (how && !strcmp(how, "shell")) hos_ps5_exit(3);
+            abort();
+        }
+    }
+    return 0;
+}
+/* (2026-11-10) what the window's backed units hold, every 30 s from the first minute, on a thread of its own: the read of a
+   unit that is all zeros takes its 64 KiB, and the memory watch is not to wait behind gigabytes of them.
+   Then the units that are all zeros go back behind the shared zeros (host/posix/ps5_window.c hos_ps5_guest_reclaim: about
+   400 MiB of them in play, which the count above found the same through a whole session). One pass after each count, so
+   30 s apart at least: the window counts a commit's hold in passes. A line a pass: what it looked at, put back, left, what
+   was given memory again since the pass before, how long it took and the longest it held a GiB's lock for one unit (a fault
+   in that GiB waits that long), and the totals. No pass unless HOOKSHOT_PS5_ZERO_RECLAIM=1 (2026-11-12); HOOKSHOT_PS5_MEMORY_CONTENTS=0: no
+   count (the passes go on) */
+static void zero_reclaim_pass(void) {
+    static int off_said;
+    struct hos_ps5_guest_reclaim r;
+    if (!hos_ps5_guest_reclaim(&r)) {
+        if (!off_said++) {
+            char why[96];
+            snprintf(why, sizeof why, "the kernel refused step %d of it (%#x)", r.error_step, (unsigned)r.error);
+            hos_log("memory: zero units: no reclaim: %s; %llu MiB put back before (HOOKSHOT_PS5_ZERO_RECLAIM)",
+                    r.state == HOS_PS5_RECLAIM_OFF ? "off (HOOKSHOT_PS5_ZERO_RECLAIM=1 turns it on)"
+                    : r.state == HOS_PS5_RECLAIM_NO_ZEROS ? "the shared zeros are off (HOOKSHOT_PS5_ZERO_READS)"
+                    : r.state == HOS_PS5_RECLAIM_NO_PINS ? "no pins (HOOKSHOT_PS5_GPU_PIN=0): the window does not know what the GPU reaches"
+                    : r.state == HOS_PS5_RECLAIM_REFUSED ? why : "another pass is running",
+                    (unsigned long long)(r.total_reclaimed >> 4));
+            if (r.state == HOS_PS5_RECLAIM_REFUSED)
+                hos_ps5_trail("memory: zero units: the reclaim turned itself off: the kernel refused step %d of it (%#x: 1 read-only, 2 read-write "
+                              "again, 3 the zeros' mapping, 4 still writable after the read-only protection)", r.error_step, (unsigned)r.error);
+        }
+        return;
+    }
+    hos_log("memory: zero units: pass %llu looked at %llu backed units (%llu pinned, %llu left alone after a commit or a write) and found %llu "
+            "all zeros: %llu MiB put back behind the shared zeros (%llu units; %llu written meanwhile and kept, %llu changed meanwhile, %llu "
+            "not the CPU's alone, %llu of them unanswered); %llu MiB given memory again since the last pass (%llu units); %.1f ms, the longest "
+            "lock %.0f us; %llu free pieces of direct memory%s; so far %llu MiB put back, %llu MiB given memory again (%llu units, %llu of them "
+            "soon after), %llu MiB behind the shared zeros now",
+            (unsigned long long)r.pass, (unsigned long long)r.looked, (unsigned long long)r.pinned, (unsigned long long)r.held,
+            (unsigned long long)r.zeros, (unsigned long long)(r.reclaimed >> 4), (unsigned long long)r.reclaimed,
+            (unsigned long long)r.written, (unsigned long long)r.changed, (unsigned long long)r.foreign, (unsigned long long)r.unanswered,
+            (unsigned long long)(r.rebacked >> 4), (unsigned long long)r.rebacked, r.ns / 1e6, r.lock_ns_max / 1e3,
+            (unsigned long long)r.pieces, r.crowded ? " (STOPPED THERE: too many, or a walk of them failed)" : "",
+            (unsigned long long)(r.total_reclaimed >> 4), (unsigned long long)(r.total_rebacked >> 4), (unsigned long long)r.total_rebacked,
+            (unsigned long long)r.total_flaps, (unsigned long long)(r.zero_units >> 4));
+    if (r.pass <= 3) {   /* (2026-11-12: the first passes in the stage trail too, which is synced: what the first ever said stays if the run ends) */
+        char mem[200];
+        hos_ps5_trail("memory: zero units: pass %llu: %llu MiB put back of %llu found all zeros (%llu pinned met, %llu not the CPU's alone, %llu "
+                      "unanswered), %llu units given memory again since; %.1f ms, the longest lock %.0f us; %llu free pieces%s%s",
+                      (unsigned long long)r.pass, (unsigned long long)(r.reclaimed >> 4), (unsigned long long)r.zeros, (unsigned long long)r.pinned,
+                      (unsigned long long)r.foreign, (unsigned long long)r.unanswered, (unsigned long long)r.rebacked, r.ns / 1e6,
+                      r.lock_ns_max / 1e3, (unsigned long long)r.pieces, r.crowded ? " (stopped there)" : "", hos_ps5_trail_memory(mem, sizeof mem));
+    }
+    if (r.error_step && !off_said++) {   /* (this pass met the refusal: said at once, the passes stop here) */
+        hos_log("memory: zero units: the kernel refused step %d of the reclaim (%#x): no more passes", r.error_step, (unsigned)r.error);
+        hos_ps5_trail("memory: zero units: the reclaim turned itself off: the kernel refused step %d of it (%#x: 1 read-only, 2 read-write "
+                      "again, 3 the zeros' mapping, 4 still writable after the read-only protection)", r.error_step, (unsigned)r.error);
+    }
+}
+static DWORD WINAPI memory_contents_main(void *p) {
+    (void)p;
+    const char *c = getenv("HOOKSHOT_PS5_MEMORY_CONTENTS");
+    const int count = !c || atoi(c);
+    Sleep(60000);
+    for (;;) {
+        if (count) {
+            char by[1600];
+            uint64_t backed = 0, zeros = 0, same = 0;
+            const int64_t t0 = hos_now_ns();
+            hos_ps5_guest_contents(by, sizeof by, &backed, &zeros, &same);
+            hos_log("memory: the window's backed units: %llu MiB, all zeros %llu MiB, one word repeated %llu MiB (read in %.0f ms); by GiB "
+                    "of the window, backed/zeros/repeated: %s", (unsigned long long)backed, (unsigned long long)zeros,
+                    (unsigned long long)same, (hos_now_ns() - t0) / 1e6, by);
+        }
+        zero_reclaim_pass();
+        Sleep(30000);
+    }
+    return 0;
+}
+/* (2026-11-12) Cold units on the SSD (HOOKSHOT_PS5_COLD=measure or 1: host/posix/ps5_window.c's header). A thread of its own,
+   as its writes may wait on the SSD: every 100 ms, whether the game is calm (HOOKSHOT_PS5_COLD_MIN_FPS (20) frames a second
+   or more over the last 2 s, and the window grew HOOKSHOT_PS5_COLD_GROWTH_MB (32) or less in them: a load shows a frame a
+   second and grows the window by hundreds of MiB) and the free direct memory as last measured go to hos_ps5_cold_tick; a line
+   every 30 s (the first three in the stage trail too); measure: the SSD probe once, two minutes in, while calm */
+static DWORD WINAPI memory_cold_main(void *p) {
+    (void)p;
+    Sleep(5000);   /* (after the first frames: the renderer's first pin reads HOOKSHOT_PS5_GPU_PIN) */
+    char said[600];
+    const int mode = hos_ps5_cold_start(said, sizeof said);
+    hos_log("memory: cold units: %s (HOOKSHOT_PS5_COLD)", said);
+    /* (in the trail when off too: the thread runs only when the setting asked for it, so off is a value not understood, no pins, no
+       window or no address space, which the person who set it wants to see) */
+    hos_ps5_trail("memory: cold units: %s (HOOKSHOT_PS5_COLD)", said);
+    if (!mode) return 0;
+    const char *f = getenv("HOOKSHOT_PS5_COLD_MIN_FPS"), *g = getenv("HOOKSHOT_PS5_COLD_GROWTH_MB");
+    const unsigned long min_fps = f && *f ? strtoul(f, NULL, 0) : 20;
+    const uint64_t growth_mb = g && *g ? strtoull(g, NULL, 0) : 32;
+    enum { RING = 20 };   /* (2 s of 100 ms steps) */
+    unsigned long frames[RING] = {0};
+    uint64_t window[RING] = {0};
+    unsigned at = 0, filled = 0, lines = 0, calm_now = 0;
+    int probed = mode != HOS_PS5_COLD_MEASURE;
+    const int64_t t0 = hos_now_ns();
+    int64_t said_at = t0;
+    for (;;) {
+        Sleep(100);
+        struct hos_ps5_guest_stats w;
+        hos_ps5_guest_stats(&w);
+        const unsigned long fr = __atomic_load_n(&rx_ps5_presents, __ATOMIC_RELAXED);
+        const unsigned old = (at + 1) % RING;   /* (the sample 2 s back, once the ring is full) */
+        frames[at] = fr, window[at] = w.backed_bytes, at = old;
+        if (filled < RING) filled++;
+        const int full = filled == RING;
+        const unsigned long fps = full ? (fr - frames[old]) / 2 : 0;
+        const uint64_t grew = full && w.backed_bytes > window[old] ? (w.backed_bytes - window[old]) >> 20 : 0;
+        const int calm = full && fps >= min_fps && grew <= growth_mb;
+        calm_now = (unsigned)calm;
+        const int64_t free_est = __atomic_load_n(&hos_ps5_free_estimate, __ATOMIC_RELAXED);
+        hos_ps5_cold_tick(calm, free_est > 0 ? (uint64_t)free_est >> 20 : 0);
+        const int64_t now = hos_now_ns();
+        if (!probed && calm && now - t0 >= 120000000000LL) {
+            char pr[1200];
+            probed = 1;
+            if (hos_ps5_cold_probe(pr, sizeof pr)) {
+                hos_log("memory: cold units: %s", pr);
+                hos_ps5_trail("memory: cold units: %s", pr);
+            }
+        }
+        if (now - said_at >= 30000000000LL) {
+            char cl[1500];
+            hos_ps5_cold_line(cl, sizeof cl);
+            hos_log("memory: cold units: %s; now %s (%lu frames a second, the window grew %llu MiB in 2 s)", cl, calm_now ? "calm" : "busy",
+                    fps, (unsigned long long)grew);
+            if (++lines <= 3) hos_ps5_trail("memory: cold units: %s", cl);
+            said_at = now;
+        }
+    }
+    return 0;
+}
+void hos_sched_watch_start(void) {
+    /* (2026-11-16, lot 40) the per-thread CPU report, only with HOOKSHOT_PS5_THREAD_TIMES=<seconds>: host/hos_thread_times.c. The
+       "sched:" report's per-thread figures stay as they were (wrong on the console: pthread_getcpuclockid's caller's clock) */
+    hos_thread_times_start();
+    {
+        static int started;
+        if (!started++) {
+            HANDLE m = CreateThread(NULL, 1u << 18, memory_watch_main, NULL, 0, NULL);
+            if (m) SetThreadDescription(m, L"hookshot memory");
+            {   /* (2026-11-12: the cold units' thread, only when HOOKSHOT_PS5_COLD asks for them) */
+                const char *c = getenv("HOOKSHOT_PS5_COLD");
+                if (c && c[0] && strcmp(c, "0") && strcmp(c, "off")) {
+                    HANDLE k = CreateThread(NULL, 1u << 18, memory_cold_main, NULL, 0, NULL);
+                    if (k) SetThreadDescription(k, L"hookshot cold");
+                }
+            }
+            /* (the count of what the window holds, and the reclaim of its zero units after each: the thread unless both are off) */
+            const char *c = getenv("HOOKSHOT_PS5_MEMORY_CONTENTS"), *z = getenv("HOOKSHOT_PS5_ZERO_RECLAIM");
+            if (!c || atoi(c) || (z && z[0] && z[0] != '0')) {
+                HANDLE k = CreateThread(NULL, 1u << 18, memory_contents_main, NULL, 0, NULL);
+                if (k) SetThreadDescription(k, L"hookshot contents");
+            }
+        }
+    }
+    const char *e = getenv("HOOKSHOT_PS5_SCHED_REPORT_S");
+    if (e && atoi(e) <= 0) return;
+    HANDLE h = CreateThread(NULL, 1u << 20, sched_watch_main, NULL, 0, NULL);
+    if (h) SetThreadDescription(h, L"hookshot sched");
 }
 #endif

@@ -2,6 +2,7 @@
 // virtual cores, and the replay thread is one of the busiest.
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <exception>
 #include <condition_variable>
 #include <deque>
@@ -68,6 +69,7 @@ void worker() {
     ub_thread_off();
     for (;;) {
         std::function<void()> fn;
+        VK_CPU_MARK(1);   // (ps5, lot 40: HOOKSHOT_PS5_THREAD_TIMES; outside the queue's lock)
         {
             std::unique_lock lk(mu);
             work_cv.wait(lk, [] { return !queue.empty() || !late.empty(); });
@@ -85,10 +87,16 @@ void worker() {
 }
 
 void start() {
+#ifdef __PROSPERO__   // (ps5, Grapnel: 2 to 4 workers, each with a compile thread's stack; RX_VK_WORKERS=<n>: n)
+    unsigned n = std::clamp(std::thread::hardware_concurrency() / 3, 2u, 4u);
+    if (const char* e = getenv("RX_VK_WORKERS")) n = (unsigned)std::clamp(atoi(e), 1, 16);
+    for (unsigned i = 0; i < n; i++) CompileThread(worker).detach();
+#else
     // (longshot: with 16 hardware threads or more, 6 workers, else a third of them, 2 to 4; background_workers=<n>: n, 1 to 16.
     // device_policy.h workers: the rule and the setting, read as the device is made, before any job)
     const unsigned n = dev.policy.workers;
     for (unsigned i = 0; i < n; i++) std::thread(worker).detach();
+#endif
     started = true;
     logf("vk: %u background workers (shader translation, pipelines)", n);
 }
@@ -125,7 +133,7 @@ void jobs_push_serial(std::function<void()> fn, std::function<void()> on_failure
     std::lock_guard lk(smu);
     if (!sstarted) {
         sstarted = true;
-        std::thread([] {
+        CompileThread([] {
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
             SetThreadDescription(GetCurrentThread(), L"mkw_vk serial builds");
 #ifdef TRACY_ENABLE
@@ -134,6 +142,7 @@ void jobs_push_serial(std::function<void()> fn, std::function<void()> on_failure
             ub_thread_off();
             for (;;) {
                 std::function<void()> fn;
+                VK_CPU_MARK(1);
                 {
                     std::unique_lock lk(smu);
                     scv.wait(lk, [] { return !sq.empty() || !sq_first.empty(); });
@@ -165,9 +174,14 @@ bool jobs_wait(const std::atomic<bool>& flag) {
     // area queues a hundred pipelines: with ten workers at 0.3-2 s a build, frames stopped for 6-12 s, the draw's own build
     // still in the queue; Mako's RX 6600 log, one draw 118 s behind 26 queued jobs. Taken out of the queue under the lock a
     // worker takes jobs under, so it runs once, here or on a worker, and nothing is left queued for it)
+#ifdef __PROSPERO__   // (ps5, Grapnel: off unless RX_VK_JOB_STEAL=1: a waiting thread would compile on a stack not a compile thread's)
+    static const bool steal = getenv("RX_VK_JOB_STEAL") && !env_value_off(getenv("RX_VK_JOB_STEAL"));
+#else
+    static const bool steal = true;
+#endif
     bool ran = false;
     for (std::deque<Entry>* q : {&queue, &late}) {   // (a late job a draw waits for after all: run here too)
-        if (ran || flag.load(std::memory_order_acquire)) break;
+        if (!steal || ran || flag.load(std::memory_order_acquire)) break;
         for (auto it = q->begin(); it != q->end(); ++it)
             if (it->flag == &flag) {
                 std::function<void()> fn = std::move(it->fn);
@@ -205,10 +219,22 @@ bool jobs_hurry(const std::atomic<bool>& flag) {
         }
     return false;
 }
+// Waits at most ms for flag, without running a queued job on this thread. (ps5, 2026-11-12) The job is not run here: a build
+// the waiting thread took could not be left when the time is up (the driver compiled one pipeline for up to 2.7 s on the
+// console). Still queued, it goes to the front instead, so the next free worker takes it
 bool jobs_wait_for(const std::atomic<bool>& flag, double ms) {
-    if (flag.load(std::memory_order_acquire)) return true;
-    if (ms <= 0) return false;
     std::unique_lock lk(mu);
+    if (flag.load(std::memory_order_acquire)) return true;
+    for (auto it = queue.begin(); it != queue.end(); ++it)
+        if (it->flag == &flag) {
+            if (it != queue.begin()) {
+                Entry e = std::move(*it);
+                queue.erase(it);
+                queue.push_front(std::move(e));
+            }
+            break;
+        }
+    if (ms <= 0) return false;
     return done_cv.wait_for(lk, std::chrono::duration<double, std::milli>(ms),
                             [&] { return flag.load(std::memory_order_acquire); });
 }
