@@ -490,9 +490,15 @@ RecordedProbe probe_recorded_with_deadline(const StoreRecord& rec, const std::st
     return {};
 }
 
+// (ps5, Grapnel lot 82) Whether disk_init has run in this process: the console's shader preparation (vk_draw.cpp
+// console_prepare_start) keeps nothing in the program cache, and a cache opened already would answer "kept" for its programs
+std::atomic<bool> disk_init_ran{false};
+bool program_cache_opened() { return disk_init_ran.load(std::memory_order_acquire); }
+
 void disk_init() {
     static std::once_flag once;
     std::call_once(once, [] {
+        disk_init_ran.store(true, std::memory_order_release);
         if (env_on("RX_VK_NO_PROGRAM_CACHE")) return;
         // (longshot) RX_VK_PROGRAM_CACHE_ZSTD=1: each record compressed with zstd, in a file of its own so that a build
         // without this switch never reads it. SPIR-V compresses about 7.7x at zstd's level 3.

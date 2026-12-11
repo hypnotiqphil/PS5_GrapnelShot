@@ -94,6 +94,7 @@ extern "C" volatile uint64_t hos_ps5_replay_cpus;   // (ps5, lot 66: host/posix/
 #include "present_depth.h"
 #include "present_pace.h"   // (the present pacer without frame generation: presenter_loop)
 #include "vk_work.h"   // (after the others: counts the commands that do GPU work, for full_barrier)
+#include "vk_gputrail.h"   // (ps5: the GPU trail, RX_VK_GPU_TRAIL: vk_trail_timelines)
 #ifdef __PROSPERO__
 extern "C" unsigned long rx_ps5_mesh_draws;   // (host/rx_backend.c: mesh draws recorded, for the stage trail's lines)
 extern "C" void hos_ps5_trail(const char* fmt, ...);
@@ -647,6 +648,15 @@ void wait_lost(const char* what, uint64_t v) {
 }
 } // namespace
 uint64_t vk_timeline_completed() { return timeline ? completed() : 0; }
+/// (ps5, Grapnel: the GPU trail's dump, from any thread, the stuck one's locks not taken: the three timelines as the driver gives
+/// them now. What a read does not answer stays ~0, "not known")
+void vk_trail_timelines(gt::Now& now) {
+    uint64_t v = 0;
+    if (timeline && vkGetSemaphoreCounterValue(dev.device, timeline, &v) == VK_SUCCESS) now.value_done = v;
+    if (rec_timeline && vkGetSemaphoreCounterValue(dev.device, rec_timeline, &v) == VK_SUCCESS) now.rec_done = v;
+    if (batch_tl && vkGetSemaphoreCounterValue(dev.device, batch_tl, &v) == VK_SUCCESS) now.batch_done = v;
+    now.handed = q_values.load(std::memory_order_relaxed);
+}
 uint64_t vk_timeline_sent() { return timeline_sent.load(std::memory_order_relaxed); }
 void vk_timeline_wait(uint64_t v) {   // (at most 250 ms: a submission held back behind the caller's thread goes on without it)
     if (!timeline || completed() >= v) return;

@@ -84,4 +84,16 @@ const char *hos_crash_record_dir(void) { return NULL; }
 void hos_crash_record_log_notes(void) {}
 int hos_crash_record_write(const HosCrashContext *context) { (void)context; return 0; }
 const char *hos_report_run_id(void) { return "unknown"; }
+
+/* (Grapnel Shot Next) Longshot 4's host calls the console answers here: the crash record's log preparation (its file is
+   hos_crash_record.c's, left out above); the sandbox (Landlock, seccomp, an AppContainer: a title is the console's own
+   process, and a player's script mod is not started there); the profiler's list (host/posix/prof.c, Linux's perf_event_open) */
+void hos_crash_record_prepare(const char *log_path) { (void)log_path; }
+int hos_sandbox_start(int argc, char **argv) { (void)argc, (void)argv; return 0; }
+void hos_sandbox_log(void) {}
+int hos_sandbox_confined(void) { return 0; }
+int hos_sandbox_lets_scripts(void) { return 0; }
+const char *hos_sandbox_held_why(void) { return "player script mods are not run on the console"; }
+const char *hos_sandbox_note(void) { return ""; }
+void hos_prof_relist(void) {}
 #endif /* __PROSPERO__ */
