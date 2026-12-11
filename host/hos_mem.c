@@ -506,19 +506,6 @@ uint64_t hos_used_memory(uint64_t base) {
     const uint64_t used = base + hos_heap_size + mapped;
     return used < hos_total_memory ? used : hos_total_memory;
 }
-/* (longshot a4c77174) what the game is told it uses: base (its program, and the system's share) plus the heap and its mapped
-   pages; `old`, what it was told before, with HOS_MEMINFO_OLD=1 (QueryMemoryInfo's base alone, svc GetInfo's program + heap).
-   QueryMemoryInfo below, and svc GetInfo's used memory (hos_svc.c). Never more than the console's total: nothing refuses
-   AllocateMemoryPages by default (HOS_PAGES_LIMIT), and past the total the game's free = total - used would wrap to a huge
-   figure and it would map without limit again */
-uint64_t hos_used_memory(uint64_t base, uint64_t old) {
-    if (meminfo_old()) return old;
-    LOCK();
-    const uint64_t mapped = mapped_bytes;
-    UNLOCK();
-    return used_of(base, mapped);
-}
-
 #ifdef __PROSPERO__
 /* (ps5, 2026-11-14) For the memory line (host/posix/ps5_platform.c hos_ps5_memory_where: every 10 s, and in each "at the stop"
    line of the memory floor): of the guest window, what the game's heap holds (GiB 64 to 70) and what its address regions hold
@@ -535,12 +522,12 @@ void hos_mem_pages_note(char *buf, size_t cap) {
     const uint64_t end = HOS_SPACE_END, base = hos_program_size + (16ULL << 20);
     const uint64_t heap_backed = heap ? hos_ps5_guest_backed_bytes(GP(HOS_HEAP_BASE), (size_t)heap, NULL, NULL) : 0;
     const uint64_t regions_backed = floor < end ? hos_ps5_guest_backed_bytes(GP(floor), (size_t)(end - floor), NULL, NULL) : 0;
-    const int old = meminfo_old();
+    const int old = env_on("HOS_MEMINFO_OLD");
     snprintf(buf, cap, "the game's heap %llu backed of %llu, its address regions %llu backed, its mapped pages %llu (peak %llu), told %llu "
                        "used of %llu%s",
              (unsigned long long)(heap_backed >> 20), (unsigned long long)(heap >> 20), (unsigned long long)(regions_backed >> 20),
              (unsigned long long)(mapped >> 20), (unsigned long long)(peak >> 20),
-             (unsigned long long)((old ? base : used_of(base, mapped)) >> 20), (unsigned long long)(hos_total_memory >> 20),
+             (unsigned long long)(hos_used_memory(base) >> 20), (unsigned long long)(hos_total_memory >> 20),
              old ? " (HOS_MEMINFO_OLD)" : "");
 }
 #endif

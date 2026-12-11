@@ -2,6 +2,9 @@
    format and writes it. */
 #include "romfs_index.h"
 #include "romfs.h"   /* (HOS_ROMFS_PATH, hos_romfs_fold: declarations only) */
+#ifdef __PROSPERO__
+const char *hos_romfs_index_nup_here;
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -254,6 +257,18 @@ HosRomfsIndex *hos_romfs_index_open(const char *index_path, char *why, size_t ca
     }
     memcpy(ix->nup, r + HEADER, path_n);
     ix->nup[path_n] = 0;
+#ifdef __PROSPERO__
+    /* (ps5, Grapnel Shot Next) the index names the .nup where the PC had it; the console reads its own copy (the game file
+       host/hos_main.c chose: a setting, the data folder, a drive). The checks below are the same: its size and its TOC's
+       SHA-256 must be the ones the index was made from */
+    if (hos_romfs_index_nup_here && *hos_romfs_index_nup_here) {
+        if (strlen(hos_romfs_index_nup_here) >= PATH_CAP) {
+            fail(why, cap, "romfs_index_bad: the game file's path is too long (%s)", hos_romfs_index_nup_here);
+            goto bad;
+        }
+        snprintf(ix->nup, PATH_CAP, "%s", hos_romfs_index_nup_here);
+    }
+#endif
     ix->table = r + table_at;
     ix->names = (const char *)r + names_at;
     if (!entries_sane(ix, rd64(r + 0x10))) {

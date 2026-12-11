@@ -172,56 +172,20 @@ int hos_game_is_mkw(void) { return !strcmp(hos_main_build_id, "d00e4f399e411d061
 /* nn_fs.c */
 extern const char *hos_romfs_dir, *hos_user_dir;
 
-/* (hookshot-ps5) Where the RomFS comes from: the package given (--nup), else game.nup in the folder when the folder has no
-   romfs/ (romfs/ wins when both are there), else the folder as before. folder: the game folder ("" when the game was
-   given its files by hand), nup: --nup's file or NULL. Opens the package once (host/nn_fs.c hos_fs_use_nup) and writes
-   the one line that says what was taken into line: 1 package, 0 folder (or neither) */
 #ifdef __PROSPERO__
+/* (ps5, Grapnel Shot Next) Where the console's RomFS comes from. Longshot 4 reads it in place from the player's .nup through
+   the index the builder wrote (longshot_romfs.idx beside image.bin: host/romfs_index.h); the index names the .nup where the
+   PC had it, so the console says which copy it reads (hos_romfs_index_nup_here), checked against the index as any .nup is:
+   --nup, else HOOKSHOT_PS5_NUP in hookshot_env.txt (another drive; host/posix/ps5_game_file.h), else game.nup in the data
+   folder. A romfs/ folder in the data folder comes first, as on a PC. game_main opens the index after these stages */
 static int ps5_file_there(const char *path) {
     struct stat st;
     return stat(path, &st) == 0 && S_ISREG(st.st_mode);
 }
 static char ps5_game_chose[900];   /* (lot 88: how the game file was chosen, for stage 4's line) */
-#endif
-static int rom_from_package(const char *folder, const char *nup, char *line, size_t cap) {
-    char romfs[MAX_PATH], beside[MAX_PATH];
-    snprintf(romfs, sizeof romfs, "%s%sromfs", folder, *folder ? SEP_S : "");
-    snprintf(beside, sizeof beside, "%s%sgame.nup", folder, *folder ? SEP_S : "");
-    const int have_dir = *folder && GetFileAttributesA(romfs) != INVALID_FILE_ATTRIBUTES;
-    const int have_nup = *folder && GetFileAttributesA(beside) != INVALID_FILE_ATTRIBUTES;
-#ifdef __PROSPERO__
-    /* (lot 88) HOOKSHOT_PS5_NUP in hookshot_env.txt: the game file on another drive, read after stage 4 (main). Over game.nup
-       and romfs/ in the data folder, as --nup is; its file not there: game.nup in the data folder when it is (host/posix/
-       ps5_game_file.h) */
-    const char *setting = getenv("HOOKSHOT_PS5_NUP");
-    if (!nup && *folder && setting && *setting) {
-        static char chosen[MAX_PATH];
-        int from_setting = 0;
-        snprintf(chosen, sizeof chosen, "%s",
-                 ps5_game_file_choose(setting, beside, ps5_file_there, &from_setting, ps5_game_chose, sizeof ps5_game_chose));
-        nup = chosen;
-    } else if (!nup && *folder) {
-        snprintf(ps5_game_chose, sizeof ps5_game_chose, "game.nup in the data folder (%s)", beside);
-    }
-#endif
-    if (!nup && *folder && !have_dir && have_nup) nup = beside;
-    if (!nup) {
-        if (have_dir) snprintf(line, cap, "the folder %s%s", romfs, have_nup ? " (game.nup beside it is not used: romfs/ comes first)" : "");
-        else if (*folder) snprintf(line, cap, "NEITHER %s NOR %s: the game cannot read its data", romfs, beside);
-        else snprintf(line, cap, "the folder given by hand (--romfs)");
-        return 0;
-    }
-    char said[1024];
-    const int ok = hos_fs_use_nup(nup, said, sizeof said);
-    snprintf(line, cap, "the package %s%s", said, ok ? "" : have_dir ? "; the folder romfs/ instead" : "");
-    return ok;
-}
-
-#ifdef __PROSPERO__
-/* (lot 88) The game file, after stage 4 (main): the RomFS opened (rom_from_package, host/posix/ps5_game_file.h), and its line:
-   the file, how it was chosen, its size and its drive. When there is no game data at all, what the launch screen says
-   (hos_ps5_game_missing: gpu/vk/vk_launcher.cpp shows it and does not start the game, which stopped later without a word) */
 static char ps5_game_missing_line[1200];
+/* (lot 88) when there is no game data at all, what the launch screen says (gpu/vk/vk_launcher.cpp shows it and does not
+   start the game, which stopped later without a word) */
 int hos_ps5_game_missing(char *buf, size_t cap) {
     if (!ps5_game_missing_line[0]) return 0;
     if (buf && cap) snprintf(buf, cap, "%s", ps5_game_missing_line);
@@ -231,21 +195,37 @@ static void ps5_game_file_stage(int argc, char **argv) {
     const char *root = hos_ps5_data_root();
     const char *nup = NULL;
     for (int i = 1; i + 1 < argc; i++) if (!strcmp(argv[i], "--nup")) nup = argv[i + 1];
-    char line[1200], romfs[MAX_PATH];
-    const int ok = rom_from_package(root, nup, line, sizeof line);
-    ps5_stage("ps5: stage 4 romfs: %s", line);
+    static char chosen[MAX_PATH];
+    char romfs[MAX_PATH], beside[MAX_PATH], index[MAX_PATH];
     snprintf(romfs, sizeof romfs, "%s/romfs", root);
+    snprintf(beside, sizeof beside, "%s/game.nup", root);
+    snprintf(index, sizeof index, "%s/longshot_romfs.idx", root);
     struct stat st;
-    if (ok && hos_romfs_nup) {
-        const char *path = nup_path(hos_romfs_nup);
-        const double gb = stat(path, &st) == 0 ? (double)st.st_size / (1u << 30) : -1;
-        ps5_stage("ps5: stage 4 game file: %s, %.2f GiB, on %s (%s)", path, gb, ps5_game_file_volume(path), ps5_game_chose);
-    } else if (stat(romfs, &st) == 0 && S_ISDIR(st.st_mode)) {
-        ps5_stage("ps5: stage 4 game file: none; the folder %s instead", romfs);
+    if (stat(romfs, &st) == 0 && S_ISDIR(st.st_mode)) {
+        ps5_stage("ps5: stage 4 game file: none; the folder %s", romfs);
+        return;
+    }
+    if (nup) {
+        snprintf(chosen, sizeof chosen, "%s", nup);
+        snprintf(ps5_game_chose, sizeof ps5_game_chose, "--nup %s", nup);
     } else {
-        snprintf(ps5_game_missing_line, sizeof ps5_game_missing_line, "%s", ps5_game_chose[0] ? ps5_game_chose : line);
-        ps5_stage("ps5: stage 4 game file: NONE: %s (%s): the launch screen says so and the game does not start", line,
-                  ps5_game_chose);
+        int from_setting = 0;
+        snprintf(chosen, sizeof chosen, "%s",
+                 ps5_game_file_choose(getenv("HOOKSHOT_PS5_NUP"), beside, ps5_file_there, &from_setting, ps5_game_chose,
+                                      sizeof ps5_game_chose));
+    }
+    hos_romfs_index_nup_here = chosen;
+    if (!ps5_file_there(index)) {
+        snprintf(ps5_game_missing_line, sizeof ps5_game_missing_line, "%s is not there: send the game's files from the builder "
+                 "again (it is made with image.bin)", index);
+        ps5_stage("ps5: stage 4 game file: NONE: %s: the launch screen says so and the game does not start", ps5_game_missing_line);
+    } else if (!ps5_file_there(chosen)) {
+        snprintf(ps5_game_missing_line, sizeof ps5_game_missing_line, "%s", ps5_game_chose);
+        ps5_stage("ps5: stage 4 game file: NONE: %s: the launch screen says so and the game does not start", ps5_game_chose);
+    } else {
+        const double gb = stat(chosen, &st) == 0 ? (double)st.st_size / (1u << 30) : -1;
+        ps5_stage("ps5: stage 4 game file: %s, %.2f GiB, on %s (%s); read through %s", chosen, gb, ps5_game_file_volume(chosen),
+                  ps5_game_chose, index);
     }
 }
 /* (lot 88) Whether the driver's shader cache folder can be written: the driver opens its files to read and write
@@ -1231,7 +1211,7 @@ static int game_main(int argc, char **argv) {
     const A64Image *im = hos_game_image();   /* (the image's boot constants: gen/image.c, through the module's table) */
     Ctx *c = hos_boot_main_thread(im->main_stack_size);
     uint64_t sp = c->x[31];
-    HOS_TRAIL("game: the guest main thread made (%llu KiB of stack)", (unsigned long long)(hos_main_stack_size >> 10));
+    HOS_TRAIL("game: the guest main thread made (%llu KiB of stack)", (unsigned long long)(im->main_stack_size >> 10));
 #ifdef __PROSPERO__
     {   /* (the scheduling report, every 10 s: "sched:" lines in the log, one in three in the trail; host/hos_thread.c) */
         void hos_sched_watch_start(void);
