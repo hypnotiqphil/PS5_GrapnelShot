@@ -50,6 +50,19 @@ struct atomic_ref {
     bool compare_exchange_strong(T& was, T now) const {
         return __atomic_compare_exchange_n(&x, &was, now, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
     }
+    // (Grapnel Shot Next: what Longshot 4's renderer asks of it besides: ubo_ssbo_fast.h's counters)
+    bool compare_exchange_strong(T& was, T now, memory_order s, memory_order f) const {
+        return __atomic_compare_exchange_n(&x, &was, now, false, (int)s, (int)f);
+    }
+    bool compare_exchange_weak(T& was, T now, memory_order s = memory_order_seq_cst, memory_order f = memory_order_seq_cst) const {
+        return __atomic_compare_exchange_n(&x, &was, now, true, (int)s, (int)f);
+    }
+    T exchange(T v, memory_order o = memory_order_seq_cst) const { return __atomic_exchange_n(&x, v, (int)o); }
+    T fetch_add(T v, memory_order o = memory_order_seq_cst) const { return __atomic_fetch_add(&x, v, (int)o); }
+    T fetch_sub(T v, memory_order o = memory_order_seq_cst) const { return __atomic_fetch_sub(&x, v, (int)o); }
+    T fetch_or(T v, memory_order o = memory_order_seq_cst) const { return __atomic_fetch_or(&x, v, (int)o); }
+    T fetch_and(T v, memory_order o = memory_order_seq_cst) const { return __atomic_fetch_and(&x, v, (int)o); }
+    operator T() const { return load(); }
 };
 }   // namespace std
 #endif
@@ -60,6 +73,11 @@ struct atomic_ref {
 extern "C" volatile int hos_cpu_marks;
 extern "C" void hos_ps5_cpu_mark(int blocking);
 #define VK_CPU_MARK(blocking) do { if (__builtin_expect(hos_cpu_marks != 0, 0)) hos_ps5_cpu_mark(blocking); } while (0)
+// (ps5) the stage trail (host/posix/ps5_early.c): its clock, the thread's id, a line synced at once
+extern "C" void hos_ps5_trail(const char* fmt, ...);
+extern "C" int hos_ps5_tid(void);
+extern "C" double hos_ps5_since_start(void);
+namespace mkwvk { void gpu_trail_dump(const char* why); }   // (vk_gputrail.cpp: what the GPU was given lately, to the stage trail)
 #else
 #define VK_CPU_MARK(blocking) ((void)0)
 #endif

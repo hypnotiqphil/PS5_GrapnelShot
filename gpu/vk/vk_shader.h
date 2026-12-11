@@ -18,10 +18,16 @@
 
 namespace mkwvk {
 
+struct PackedSpirv;   // (ps5, lot 87, vk_progcache.cpp: a stage's SPIR-V kept packed, lazy shader modules)
+
 struct Stage {
     int nvn_stage = 0;   // 0 vertex, 1 fragment, 5 compute (what its banks are read for)
     VkShaderStageFlagBits vk_stage = VK_SHADER_STAGE_VERTEX_BIT;
     VkShaderModule module = VK_NULL_HANDLE;
+    // (ps5, Grapnel lot 87) A stage read from the program cache keeps its SPIR-V here, zstd-packed, and module is a tagged
+    // stand-in (vk_progcache.cpp lazy_pack): the pipeline functions make a real module of it for the moment of a build. Null:
+    // module is the driver's own. On by default on the console only (lazy_modules_on)
+    std::shared_ptr<const PackedSpirv> packed;
     Shader::Info info;
     std::vector<uint8_t> c1;   // its c1 constants (the code area's tail)
     // (longshot) its SPIR-V's OpPhi instructions (fallback_size_policy.h), noted where the SPIR-V is written to or read from the

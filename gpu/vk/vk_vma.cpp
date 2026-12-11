@@ -232,8 +232,36 @@ static size_t blocks_at_start(bool holds_textures) {
 #endif
     return (size_t)vram_compact::blocks_at_start(device_local_heap_bytes(), image_block(), holds_textures,
                                                  dev.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU);
-#endif
 }
+// (ps5, 2026-11-10) RX_VK_IMAGE_DEDICATED_KB=<n>: an image of about n KB or more gets a memory object of its own, not a place in a
+// block. On the console a block is direct memory whatever it holds, and what images leave empty in their blocks was 490 MB where the
+// title stopped at its memory floor (Kokiri Forest, 16 MB blocks: the textures' 49 blocks, 784 MB, held 505 MB of images in 254 free
+// ranges; the render targets' 34 blocks, 544 MB, held 331 MB). An image's own memory object is given back whole when the image
+// goes, and there it costs two kernel calls and a round-up to 16 KiB. Unset or 0: as before. Read at first use: the console's
+// settings file is read in main, after the static initializers.
+static uint64_t image_dedicated_from() {
+    static const uint64_t bytes = [] {
+        const char* e = getenv("RX_VK_IMAGE_DEDICATED_KB");
+        const uint64_t b = e ? (uint64_t)std::max(0, atoi(e)) << 10 : 0;
+        if (b) logf("vk: RX_VK_IMAGE_DEDICATED_KB: images of about %llu KB and more in memory objects of their own", (unsigned long long)(b >> 10));
+        return b;
+    }();
+    return bytes;
+}
+/// About what an image takes: its texels by its format's bytes (a compressed block's texel and an 8-bit one 1, two 8-bit channels
+/// and 16-bit ones 2, four 16-bit channels 8, the rest taken for 4), a third more with mip levels. Only to tell large from small.
+static uint64_t image_bytes_about(const VkImageCreateInfo& ci) {
+    uint64_t texels = (uint64_t)ci.extent.width * ci.extent.height * std::max(1u, ci.extent.depth) * std::max(1u, ci.arrayLayers);
+    if (ci.mipLevels > 1) texels += texels / 3;
+    const int f = (int)ci.format;
+    const uint64_t each = (f >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && f <= VK_FORMAT_ASTC_12x12_SRGB_BLOCK) ? 1
+                        : (f >= VK_FORMAT_R8_UNORM && f <= VK_FORMAT_R8_SRGB) ? 1
+                        : (f >= VK_FORMAT_R8G8_UNORM && f <= VK_FORMAT_R8G8_SRGB) || (f >= VK_FORMAT_R16_UNORM && f <= VK_FORMAT_R16_SFLOAT) ||
+                          f == VK_FORMAT_D16_UNORM ? 2
+                        : (f >= VK_FORMAT_R16G16B16A16_UNORM && f <= VK_FORMAT_R16G16B16A16_SFLOAT) ? 8 : 4;
+    return texels * each * std::max(1u, (unsigned)ci.samples);
+}
+
 /// The pool with n blocks made now, or empty when there is no room for them (its blocks made as needed); the blocks made
 static size_t make_pool(VmaPoolCreateInfo pi, size_t n, VmaPool& pool) {
     pi.minBlockCount = n;

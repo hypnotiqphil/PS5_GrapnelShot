@@ -2580,7 +2580,7 @@ void replay(VkCommandBuffer& cmd, NvnState& s, const uint8_t* p, const TurfActor
                 if (k <= 4)
                     hos_ps5_trail("gpu: mesh draw %lu recorded: kind %d, %d %d %d, indirect %#llx count %#llx max %d stride %d%s", k, d.kind,
                                   d.x, d.y, d.z, (unsigned long long)d.indirect, (unsigned long long)d.count_addr, d.max, d.stride,
-                                  s.render_enabled && !s.raster_discard && !dry ? "" : " (not drawn)");
+                                  s.render_enabled && !s.raster_discard ? "" : " (not drawn)");
             }
 #endif
             static int logged_mesh;   // (counted only while it logs, as mesh_program_locked's)
