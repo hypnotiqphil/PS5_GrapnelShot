@@ -476,6 +476,7 @@ mod tests {
             third_party_cpu: Vec::new(),
             native_cpu: None,
             nm: None,
+            ps5: None,
         }
     }
 

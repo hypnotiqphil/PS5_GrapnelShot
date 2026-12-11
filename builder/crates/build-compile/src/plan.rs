@@ -237,6 +237,8 @@ pub fn plan(i: &Inputs) -> Result<Plan> {
     // binds them inside the module and relaxes their GOT loads; only the runtime's functions and data are imported)
     p.split = match st.game_link {
         GameLink::Static => false,
+        // (the PS5: one executable, a title loads no module of its own)
+        GameLink::Module { .. } if tc.ps5.is_some() => false,
         GameLink::Module { .. } if linux => true,
         GameLink::Module { .. } => {
             return Err(Error::format(
@@ -255,6 +257,11 @@ pub fn plan(i: &Inputs) -> Result<Plan> {
     let mut lift_fl = base.clone();
     lift_fl.push(inc(&l.rt));
     lift_fl.extend(s(&["-Wno-everything", "-fno-strict-aliasing", "-mcx16", "-O1", "-g0", "-ffunction-sections"]));
+    if tc.ps5.is_some() {
+        // (the write-watch table in a section of its own, .bss.a64_dirty, which the console's link script moves out of
+        // the image: crate::ps5)
+        lift_fl.push("-fdata-sections".into());
+    }
     let rt_fl = if st.a64_rt_o2 { relevel(&lift_fl, Level::O1, Level::O2) } else { lift_fl.clone() };
     // (the module's C: its symbols hidden, ls_game_module exported by its own attribute; A64_GAME_MODULE leaves the
     // runtime's weak defaults out of a64_rt.c)
@@ -328,7 +335,10 @@ pub fn plan(i: &Inputs) -> Result<Plan> {
     }
     if game {
         p.link_game = matches!(o.mode, Mode::Game | Mode::GameOnly);
-        if linux {
+        if tc.ps5.is_some() {
+            // (the PS5: no FFmpeg, host/posix/ps5_noffmpeg's stand-ins; the movies are dav1d's, host/posix/ps5_dav1d.c)
+            plan_host(i, &mut p, &host, &posix, &tracy_flags, &[])?;
+        } else if linux {
             match packages::ffmpeg_linux(st) {
                 Ok((c, libs)) => {
                     p.ffmpeg_linux_libs = libs;
@@ -405,7 +415,7 @@ pub fn plan(i: &Inputs) -> Result<Plan> {
     if renderer && !matches!(o.mode, Mode::GameOnly) {
         let found: Vec<Option<PathBuf>> = packages::VK_HEADERS
             .iter()
-            .zip(&st.header_dirs)
+            .zip(&tc.ps5.as_ref().map_or_else(|| st.header_dirs.clone(), |k| k.headers()))
             .map(|(pkg, env)| packages::header_package(pkg, env.as_deref(), st.headers.as_deref()))
             .collect();
         if found.iter().any(Option::is_none) {
@@ -532,10 +542,21 @@ fn plan_host(
         p.notes.push(format!("AV1 movies: dav1d ({})", d.display()));
     }
     p.dav1d = dav1d.clone();
-    let srcs = host_sources(host, posix, linux, dav1d.is_some());
+    let mut srcs = host_sources(host, posix, linux, dav1d.is_some());
+    if tc.ps5.is_some() {
+        // (the PS5: host/'s files less the ones it leaves out, and host/posix's of the console in place of Linux's)
+        srcs.retain(|f| {
+            let n = file_name(f);
+            f.parent() != Some(posix) && !crate::ps5::HOST_LEFT_OUT.contains(&n.as_str())
+        });
+        srcs.extend(crate::ps5::POSIX_SOURCES.iter().map(|f| posix.join(f)));
+    }
     // (the game's C, game/: its objects named game_<file>.o, beside the host's host_<file>.o)
     let game_dir = l.r("game");
     let mut hf = [tc.target.clone(), tc.cpu.clone()].concat();
+    if let Some(kit) = &tc.ps5 {
+        hf.extend(kit.host_flags(posix));
+    }
     if linux {
         hf.extend([inc(posix), "-D_GNU_SOURCE".into()]);
     }
@@ -639,11 +660,14 @@ fn plan_renderer(i: &Inputs, p: &mut Plan, tracy_flags: &[String]) -> Result<()>
     let gpu = l.r("gpu");
     let vk = gpu.join("vk");
     let Some([vkh, spv, vma]) = p.vk_headers.clone() else { return Ok(()) };
-    let pic: Vec<String> = if linux { s(&["-fPIC"]) } else { vec![] };
+    // (the PS5: the renderer is in the executable, not a module of its own)
+    let module = linux && tc.ps5.is_none();
+    let pic: Vec<String> = if module { s(&["-fPIC"]) } else { vec![] };
     let mut vf = [tc.target.clone(), tc.cpu.clone()].concat();
     let head = vf.len(); // (what follows the target and the CPU: the third-party parts' flags too)
     if linux {
-        vf.extend(["-fPIC".to_string(), inc(&l.r("host/posix")), "-D_GNU_SOURCE".into()]);
+        vf.extend(pic.iter().cloned());
+        vf.extend([inc(&l.r("host/posix")), "-D_GNU_SOURCE".into()]);
     }
     // (what the code takes for granted, which newer C++ libraries bring in by themselves and older ones do not: issue 48)
     for h in ["algorithm", "cstdio", "cstdlib", "cstring", "functional", "string", "vector"] {
@@ -750,7 +774,7 @@ fn plan_renderer(i: &Inputs, p: &mut Plan, tracy_flags: &[String]) -> Result<()>
             p.notes.push(format!("the Vulkan back end: built with the profile {}", prof.display()));
         }
     }
-    if linux && vk_lto() {
+    if module && vk_lto() {
         // (the renderer's own files as ThinLTO bitcode, optimised together at its link: draw's helpers in vk_memory.cpp,
         // vk_texture.cpp and vk_bank.cpp inlined across files. Market, RTX 3090: +0.7 % fps at 720p, +1.2 % at 4K, 1 % lows
         // +2 %; its link ~5 s longer on 24 threads. RX_VK_LTO=0: each file on its own, as before)
@@ -850,7 +874,7 @@ fn plan_renderer(i: &Inputs, p: &mut Plan, tracy_flags: &[String]) -> Result<()>
         ));
     }
     let posix = l.r("host/posix");
-    if linux {
+    if module {
         // (the module's own copy of the Win32 calls on POSIX)
         let mut f = [tc.target.clone(), tc.cpu.clone()].concat();
         f.extend(s(&["-fPIC", "-O2", "-g0", "-Wno-everything", "-D_GNU_SOURCE"]));
@@ -1105,6 +1129,7 @@ mod tests {
             third_party_cpu: s(&["-march=x86-64-v3"]),
             native_cpu: None,
             nm: None,
+            ps5: None,
         };
         let l = Layout::of(&o);
         plan(&Inputs { options: &o, tc: &tc, layout: &l, version: "-DV".into(), shader_stamp: None, vk_pgo: Pgo::Off })

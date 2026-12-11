@@ -114,6 +114,9 @@ pub struct Settings {
     pub windows: bool,
     /// `LONGSHOT_MINGW`: llvm-mingw's folder, whose clang, headers and libraries build the Windows game.
     pub mingw: Option<PathBuf>,
+    /// (Grapnel Shot Next) `RX_TARGET=ps5`: the game for the PS5, from the PS5 kit in `LONGSHOT_PS5_KIT` (crate::ps5);
+    /// `Some` of an empty path when that is not set (the toolchain says so).
+    pub ps5: Option<PathBuf>,
     /// `LONGSHOT_LLVM`: the Linux compiler's folder (`bin/clang`, `bin/ld.lld`): the builder's tools/llvm (build-driver's
     /// tools.rs), or a developer's LLVM release.
     pub llvm: Option<PathBuf>,
@@ -203,7 +206,11 @@ impl Settings {
 
     /// The switches as `get` gives each variable (a test's table).
     pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Settings {
-        let windows = cfg!(windows) || get("RX_TARGET").is_some_and(|t| t.eq_ignore_ascii_case("windows"));
+        let ps5 = get("RX_TARGET")
+            .is_some_and(|t| t.trim().eq_ignore_ascii_case("ps5"))
+            .then(|| path(get("LONGSHOT_PS5_KIT")).unwrap_or_default());
+        let windows =
+            ps5.is_none() && (cfg!(windows) || get("RX_TARGET").is_some_and(|t| t.eq_ignore_ascii_case("windows")));
         let home = get(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).unwrap_or_default();
         let emsdk = path(get("EMSDK")).unwrap_or_else(|| {
             if cfg!(windows) { PathBuf::from(r"C:\emsdk") } else { PathBuf::from(home).join("emsdk") }
@@ -218,6 +225,7 @@ impl Settings {
         Settings {
             windows,
             mingw: if windows { path(get("LONGSHOT_MINGW")) } else { None },
+            ps5,
             llvm: path(get("LONGSHOT_LLVM")),
             emsdk,
             sysroot: path(get("LONGSHOT_SYSROOT")),

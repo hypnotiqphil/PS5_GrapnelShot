@@ -66,6 +66,9 @@ pub struct Toolchain {
     pub native_cpu: Option<String>,
     /// `llvm-nm` (or `nm`), for the renderer's symbol check.
     pub nm: Option<PathBuf>,
+    /// (Grapnel Shot Next) The PS5 kit, when the game is built for the PS5 (`RX_TARGET=ps5`): the compile is Linux's
+    /// (`windows` false) with the console's target flags, and the link is [`crate::ps5::link_title`].
+    pub ps5: Option<std::sync::Arc<crate::ps5::Kit>>,
 }
 
 /// A program on the PATH (with Windows' `.exe`).
@@ -269,6 +272,9 @@ pub fn this_cpu_has_v3() -> bool {
 impl Toolchain {
     /// The toolchain the settings choose, on this PC. `log` gets the lines the build log says of it.
     pub fn find(s: &Settings, work: &Path, build: Build, log: &dyn Fn(&str)) -> Result<Toolchain> {
+        if let Some(dir) = &s.ps5 {
+            return Toolchain::ps5(s, dir, log);
+        }
         let cc = need(find("clang", s), s)?;
         // (no clang++ beside clang, as in the builder's llvm: clang itself, as the C++ driver)
         let beside = cc.with_file_name(format!("clang++{}", if cfg!(windows) { ".exe" } else { "" }));
@@ -330,6 +336,44 @@ impl Toolchain {
             third_party_cpu,
             native_cpu,
             nm,
+            ps5: None,
+        })
+    }
+
+    /// (Grapnel Shot Next) The toolchain for the PS5: the builder's clang (its LLVM, the lift's) with the kit's target
+    /// flags and the console's CPU; no sysroot, no Windows link.
+    fn ps5(s: &Settings, dir: &Path, log: &dyn Fn(&str)) -> Result<Toolchain> {
+        let kit = crate::ps5::Kit::open(dir)?;
+        let cc = need(find("clang", s), s)?;
+        let beside = cc.with_file_name(format!("clang++{}", if cfg!(windows) { ".exe" } else { "" }));
+        let (cxx, cxx_mode) = if cc.parent().is_some() && !beside.exists() {
+            (cc.clone(), vec!["--driver-mode=g++".to_string()])
+        } else {
+            (need(find("clang++", s), s)?, Vec::new())
+        };
+        let target = kit.target_flags();
+        let cpu = crate::ps5::Kit::cpu();
+        log(&format!(
+            "the game is built for the PS5 ({} {}: x86-64-v3, Zen 2), with the kit in {}",
+            crate::ps5::TITLE_ID,
+            crate::ps5::TITLE_NAME,
+            dir.display()
+        ));
+        let nm = Some(find("llvm-nm", s)).filter(|p| p.is_file()).or_else(|| which("llvm-nm"));
+        Ok(Toolchain {
+            windows: false,
+            mingw: None,
+            cc,
+            cxx,
+            cxx_mode,
+            target: target.clone(),
+            native_target: target,
+            native_link: Vec::new(),
+            cpu: cpu.clone(),
+            third_party_cpu: cpu,
+            native_cpu: None,
+            nm,
+            ps5: Some(std::sync::Arc::new(kit)),
         })
     }
 

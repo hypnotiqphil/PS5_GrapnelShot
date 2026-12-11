@@ -26,6 +26,7 @@ pub mod options;
 pub mod packages;
 pub mod plan;
 pub mod prebuilt;
+pub mod ps5;
 pub mod rust;
 pub mod rust_store;
 pub mod schedule;
@@ -261,6 +262,7 @@ mod prepare_tests {
             third_party_cpu: vec![],
             native_cpu: None,
             nm: None,
+            ps5: None,
         };
         let l = Layout::of(&o);
         std::fs::create_dir_all(&l.out).unwrap();
@@ -294,6 +296,7 @@ mod prepare_tests {
             third_party_cpu: vec![],
             native_cpu: None,
             nm: None,
+            ps5: None,
         };
         let p = plan::Plan { ffmpeg_linux_libs: vec!["libavcodec.a".into()], ..Default::default() };
         let rust = ["/w/rust-target/liblongshot_rs.a".to_string()];
@@ -352,6 +355,7 @@ mod prepare_tests {
             third_party_cpu: vec![],
             native_cpu: None,
             nm: None,
+            ps5: None,
         };
         let exe = d.join("driver");
         let rust = [d.join("librs.a").display().to_string()];
@@ -1064,6 +1068,9 @@ fn links(
     jobs: usize,
     rust: &RustLink,
 ) -> Result<Links> {
+    if let Some(kit) = &tc.ps5 {
+        return link_ps5(o, r, l, p, jobs, rust, tc, kit);
+    }
     let s = &o.settings;
     let linux = !tc.windows;
     let log = |t: &str| r.log(t);
@@ -1250,6 +1257,56 @@ fn links(
         Err(f) => return Ok(Err(f)),
     };
     Ok(Ok(Linked { game, game_module, renderer: module }))
+}
+
+/// (Grapnel Shot Next) The PS5's link: the game, the renderer and the host in one executable, made the console's and put
+/// in its title folder (crate::ps5::link_title). The lifted game, the lift's C and the renderer's own code linked whole
+/// (reached through tables and weak references); the host and the third-party code as an archive, its members as needed.
+#[allow(clippy::too_many_arguments)]
+fn link_ps5(
+    o: &Options,
+    r: &Reporter,
+    l: &Layout,
+    p: &plan::Plan,
+    jobs: usize,
+    rust: &RustLink,
+    tc: &toolchain::Toolchain,
+    kit: &ps5::Kit,
+) -> Result<Links> {
+    if !p.link_game {
+        return Ok(Ok(Linked { game: None, game_module: None, renderer: None }));
+    }
+    let mut whole = Vec::new();
+    let mut archived = Vec::new();
+    for u in p.units.iter().filter(|u| matches!(u.module, Module::Game | Module::Renderer)) {
+        let lift = matches!(u.kind, plan::Kind::LiftedIr | plan::Kind::LiftedHotIr | plan::Kind::LiftedColdIr | plan::Kind::LiftC);
+        let renderer_own = u.module == Module::Renderer && !u.third_party;
+        if lift || renderer_own { whole.push(u.object.clone()) } else { archived.push(u.object.clone()) }
+    }
+    let s = &o.settings;
+    let lld = toolchain::find("lld", s);
+    let ar = toolchain::find("llvm-ar", s);
+    let nm = tc.nm.clone().unwrap_or_else(|| toolchain::find("llvm-nm", s));
+    let inputs = ps5::TitleInputs {
+        out: &l.out,
+        root: &l.root,
+        whole,
+        archived,
+        rust: rust.get(o, r, tc, l)?,
+        cc: &tc.cc,
+        lld,
+        ar,
+        nm,
+        jobs,
+    };
+    let log = |t: &str| r.log(t);
+    match ps5::link_title(kit, &inputs, &log)? {
+        Ok(app) => Ok(Ok(Linked { game: Some(app), game_module: None, renderer: None })),
+        Err(text) => {
+            r.log(text.as_str());
+            Ok(link_failure(Stopped::GameLink, text))
+        }
+    }
 }
 
 /// The file calls the confined game's file layer wraps (host/hos_file_linux.c), at the executable's link and the
@@ -1552,6 +1609,23 @@ impl RustLink {
 /// The game's Rust on a link's command (longshot-rs: the library the program carries for this tree, else cargo's
 /// build, rust.rs) and the system libraries its standard library needs; nothing for a tree without Rust.
 fn rust_link(o: &Options, r: &Reporter, tc: &toolchain::Toolchain, l: &Layout) -> Result<Vec<String>> {
+    if let Some(kit) = &tc.ps5 {
+        // (Grapnel Shot Next: the kit's, built for x86_64-sie-ps5 with build-std; cargo here builds for this system only)
+        if !rust::has_rust(&l.root) {
+            return Ok(Vec::new());
+        }
+        if !kit.rust.is_file() {
+            return Err(Error::player(
+                "ps5_rust_missing",
+                format!(
+                    "the game's Rust for the PS5 is not in the kit: {} (LONGSHOT_PS5_RUST names another)",
+                    kit.rust.display()
+                ),
+            ));
+        }
+        r.log(format!("the game's Rust: the PS5 kit's, {}", kit.rust.display()));
+        return Ok(vec![kit.rust.display().to_string()]);
+    }
     let target = rust::Target::of(tc);
     let cc = rust::cc_env(target, tc, &o.settings);
     let store = rust_store::RustStore::new(store::Store::open(&o.store_dir()).root(), o.settings.rust_store_mb);
