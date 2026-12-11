@@ -401,14 +401,18 @@ pub fn plan(i: &Inputs) -> Result<Plan> {
             u.third_party = true;
             p.units.push(u);
         }
-        // (zstd's decoder: host/zs.c reads every zstd frame of the host's own with it, host/hos_zstd.c the game's streams)
-        let mut zf = [tc.target.clone(), tp_cpu.clone()].concat();
-        zf.extend(s(&["-O2", "-g0", "-DNDEBUG", "-Wno-everything", "-DZSTD_DISABLE_ASM", "-DZSTD_LEGACY_SUPPORT=0"]));
-        zf.push("-DZSTD_MULTITHREAD=0".into());
-        p.units.extend(zstd_units(l, cc, &zf).into_iter().map(|mut u| {
-            u.object = l.obj.join(format!("zstd_{}", file_name(&u.object)));
-            u
-        }));
+        // (zstd's decoder: host/zs.c reads every zstd frame of the host's own with it, host/hos_zstd.c the game's streams.
+        // Grapnel Shot Next: not on the PS5 when the renderer is built, which is linked into the same executable with
+        // zbic's zstd.c, the whole library at the same version (1.5.7): two would define every ZSTD_ function twice)
+        if tc.ps5.is_none() || !renderer || matches!(o.mode, Mode::GameOnly) {
+            let mut zf = [tc.target.clone(), tp_cpu.clone()].concat();
+            zf.extend(s(&["-O2", "-g0", "-DNDEBUG", "-Wno-everything", "-DZSTD_DISABLE_ASM", "-DZSTD_LEGACY_SUPPORT=0"]));
+            zf.push("-DZSTD_MULTITHREAD=0".into());
+            p.units.extend(zstd_units(l, cc, &zf).into_iter().map(|mut u| {
+                u.object = l.obj.join(format!("zstd_{}", file_name(&u.object)));
+                u
+            }));
+        }
     }
 
     // ---- the renderer

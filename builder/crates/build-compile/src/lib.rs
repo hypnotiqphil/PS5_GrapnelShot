@@ -607,6 +607,11 @@ pub fn run(o: &Options, r: &Reporter) -> Result<Outcome> {
         }
         let then = || {
             let Some(tell) = tell else { return };
+            if tc.ps5.is_some() {
+                // (Grapnel Shot Next: the PS5's renderer is no module of its own (link_ps5), and its shaders are prepared on
+                // the console, not here)
+                return;
+            }
             let (tc, l, p, cc_id, rust) = (&tc, &l, &p, &cc_id, &rust);
             sc.spawn(move || {
                 let t = Instant::now();
@@ -1285,7 +1290,10 @@ fn link_ps5(
     }
     let s = &o.settings;
     let lld = toolchain::find("lld", s);
-    let ar = toolchain::find("llvm-ar", s);
+    // (tools.lock's llvm-ar is a package of its own, toolchain/llvm-ar: the builder's llvm has clang and ld.lld alone)
+    let ar = Some(toolchain::find("llvm-ar", s))
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| o.root.join("toolchain/llvm-ar/bin").join(format!("llvm-ar{}", std::env::consts::EXE_SUFFIX)));
     let nm = tc.nm.clone().unwrap_or_else(|| toolchain::find("llvm-nm", s));
     let inputs = ps5::TitleInputs {
         out: &l.out,
