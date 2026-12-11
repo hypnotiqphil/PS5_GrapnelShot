@@ -5,7 +5,11 @@
 
 #include "effect_symbol_table.hpp"
 #include <cassert>
+#if defined(__PROSPERO__) // (Grapnel Shot Next: the console's SDK refuses <malloc.h>; alloca is <stdlib.h>'s there)
+#include <stdlib.h>
+#else
 #include <malloc.h> // alloca
+#endif
 #include <algorithm> // std::upper_bound, std::sort
 #include <functional> // std::greater
 

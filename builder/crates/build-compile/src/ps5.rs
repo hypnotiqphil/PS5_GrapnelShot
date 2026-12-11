@@ -180,7 +180,6 @@ impl Kit {
             kit.sdk.join("target/lib/libc.a"),
             rel("radv"),
             rel("builtins"),
-            kit.native_tool(),
             kit.vk.join("tooling/native/app_crt.cpp"),
             kit.vk.join("runtime/libc.prx"),
         ];
@@ -519,7 +518,11 @@ fn link_steps(
     run(&cmd, log)?;
     let mb = std::fs::metadata(&elf).map_or(0, |m| m.len() >> 20);
     say(&format!("ps5: linked {} ({mb} MB, {:.0}s)", elf.display(), t0.elapsed().as_secs_f64()));
-    // 4. the console's executable, signed, and the title folder
+    // 4. the console's executable, signed, and the title folder (the kit's native tool is this system's: Grapnel's kit
+    // carries Windows')
+    if !kit.native_tool().is_file() {
+        return Err(format!("the PS5 kit has no {} for this system", kit.native_tool().display()));
+    }
     let tool = arg(&kit.native_tool());
     let eboot_elf = work.join("eboot.elf");
     let mut c = vec![tool.clone(), "link".into(), "--in".into(), arg(&elf), "--out".into(), arg(&eboot_elf)];

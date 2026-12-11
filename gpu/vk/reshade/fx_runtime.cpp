@@ -1,3 +1,4 @@
+#include <cerrno>
 #include "fx_runtime.h"
 
 #include "fx_packs.h"
@@ -250,8 +251,21 @@ bool number(std::string_view value, uint8_t* to) {
     while (value.starts_with(' ') || value.starts_with('\t')) value.remove_prefix(1);
     while (value.ends_with(' ') || value.ends_with('\t')) value.remove_suffix(1);
     if (value.empty()) return false;
+#if defined(__PROSPERO__)   // (Grapnel Shot Next: the console's libc++ 18 has no floating-point from_chars: strtof there)
+    if constexpr (std::is_same_v<T, float>) {
+        const std::string text(value);
+        char* stop = nullptr;
+        errno = 0;
+        x = std::strtof(text.c_str(), &stop);
+        if (errno == ERANGE || stop != text.c_str() + text.size()) return false;
+    } else {
+        const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), x);
+        if (error != std::errc{} || end != value.data() + value.size()) return false;
+    }
+#else
     const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), x);
     if (error != std::errc{} || end != value.data() + value.size()) return false;
+#endif
     if constexpr (std::is_same_v<T, float>) if (!std::isfinite(x)) return false;
     std::memcpy(to, &x, sizeof(x));
     return true;

@@ -286,6 +286,16 @@ fn finished_files(
     let exe_name = build_core::game_layout::program_name(windows);
     let mut files = Vec::new();
     let exe = built.game.clone().ok_or_else(|| Error::format("the compile", "no game linked"))?;
+    if exe.is_dir() {
+        // (Grapnel Shot Next, RX_TARGET=ps5: the game is the console's title folder, GRPN00002, eboot.bin and all: into the
+        // game folder whole, beside data/, which goes to the console's /data/grapnel-next)
+        let name = exe.file_name().map(PathBuf::from).unwrap_or_default();
+        for rel in fsx::files_under(&exe)? {
+            files.push((exe.join(&rel), game_dir.join(&name).join(&rel)));
+        }
+        files.push((p.work.image.join("image.bin"), p.out.join("data/image.bin")));
+        return Ok((files, game_dir.join(name).join("eboot.bin")));
+    }
     files.push((exe, game_dir.join(exe_name)));
     // (RX_GAME_MODULE: the lifted game apart, beside the runtime, which looks for it there)
     if let Some(m) = &built.game_module {

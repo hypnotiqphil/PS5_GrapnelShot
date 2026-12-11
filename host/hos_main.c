@@ -199,7 +199,13 @@ static void ps5_game_file_stage(int argc, char **argv) {
     char romfs[MAX_PATH], beside[MAX_PATH], index[MAX_PATH];
     snprintf(romfs, sizeof romfs, "%s/romfs", root);
     snprintf(beside, sizeof beside, "%s/game.nup", root);
-    snprintf(index, sizeof index, "%s/longshot_romfs.idx", root);
+    {   /* (the index beside image.bin: data/ when the folder has the PC's layout, data/image.bin; else the folder itself,
+           as game_main finds them) */
+        char image[MAX_PATH];
+        snprintf(image, sizeof image, "%s/data/image.bin", root);
+        if (!ps5_file_there(image)) snprintf(image, sizeof image, "%s/image.bin", root);
+        if (!hos_romfs_index_beside(image, index, sizeof index)) snprintf(index, sizeof index, "%s/longshot_romfs.idx", root);
+    }
     struct stat st;
     if (stat(romfs, &st) == 0 && S_ISDIR(st.st_mode)) {
         ps5_stage("ps5: stage 4 game file: none; the folder %s", romfs);
