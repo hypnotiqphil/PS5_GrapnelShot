@@ -12,11 +12,13 @@
 #endif
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #ifndef _WIN32
 #include <dlfcn.h>
 #include <execinfo.h>
+#include <sys/sysinfo.h>
 #endif
 
 /* ---- the guest window ---------------------------------------------------------------------------------------
@@ -189,14 +191,22 @@ int hos_commit(uint64_t addr, uint64_t size) {
     return 1;
 }
 
-DWORD WINAPI hos_out_of_memory_box(LPVOID unused) {
-    (void)unused;
-    MessageBoxA(NULL,
-                "Windows has run out of memory (RAM plus the page file), so Longshot may close.\n\n"
-                "Close other programs, and in Windows' System > About > Advanced system settings > Performance > Advanced > Virtual "
-                "memory, choose \"Automatically manage paging file size\" (or give it at least 16 GB). A lower Quality preset in the "
-                "Insert menu also uses less memory.",
-                "Longshot: out of memory", MB_OK | MB_ICONWARNING | MB_TOPMOST);
+/* (closing: not NULL from a caller that stops the game once the notice is closed) */
+DWORD WINAPI hos_out_of_memory_box(LPVOID closing) {
+    char text[640];
+#ifdef _WIN32
+    snprintf(text, sizeof text,
+             "Windows has run out of memory (RAM plus the page file), so Longshot %s.\n\n"
+             "Close other programs, and in Windows' System > About > Advanced system settings > Performance > Advanced > Virtual "
+             "memory, choose \"Automatically manage paging file size\" (or give it at least 16 GB). A lower Quality preset in the "
+             "Insert menu also uses less memory.", closing ? "has to close" : "may close");
+#else
+    snprintf(text, sizeof text,
+             "The PC has run out of memory (RAM plus swap), so Longshot %s.\n\n"
+             "Close other programs, or add swap. A lower Quality preset in the Insert menu also uses less memory.",
+             closing ? "has to close" : "may close");
+#endif
+    MessageBoxA(NULL, text, "Longshot: out of memory", MB_OK | MB_ICONWARNING | MB_TOPMOST);
     return 0;
 }
 
@@ -552,7 +562,7 @@ void hos_commit_init(void) {
 }
 
 /* ---- stand-ins --------------------------------------------------------------------------------------------- */
-/* HOS_PROFILE=<seconds> (in place of TOTKPort's hos_prof.c): every interval, the process's busiest threads and their
+/* HOS_PROFILE_EVERY=<seconds> (in place of TOTKPort's hos_prof.c): every interval, the process's busiest threads and their
    share of a core (guest threads by their guest names, host threads by their descriptions): which one a frame rate
    waits for */
 #ifdef _WIN32
@@ -614,12 +624,12 @@ static DWORD WINAPI prof_thread(void *p) {
     }
     return 0;
 }
-/* HOS_SAMPLE=<thread name> (with HOS_PROFILE=<seconds>): that thread's instruction pointer sampled every millisecond;
+/* HOS_SAMPLE=<thread name> (with HOS_PROFILE_EVERY=<seconds>): that thread's instruction pointer sampled every millisecond;
    every interval the most frequent places, as module+offset of the leaf and of the first frame in mkw.exe under it
    (what of ours called into wgpu or the system). The link map names the functions at the mkw.exe offsets. */
 static DWORD WINAPI sample_thread(void *p) {
     const char *want = (const char *)p;
-    const DWORD ms = (DWORD)atoi(getenv("HOS_PROFILE")) * 1000;
+    const DWORD ms = (DWORD)atoi(getenv("HOS_PROFILE_EVERY")) * 1000;
     HANDLE th = NULL;
     while (!th) {   /* (the renderer's threads start late) */
         Sleep(1000);
@@ -769,7 +779,7 @@ static DWORD WINAPI thread_times_thread(void *p) {
     return 0;
 }
 
-/* (longshot) HOS_SAMPLE_ALL=<path> (with HOS_PROFILE): while <path>.go exists, every 2 ms every guest thread and the
+/* (longshot) HOS_SAMPLE_ALL=<path> (on its own: not HOS_PROFILE_EVERY): while <path>.go exists, every 2 ms every guest thread and the
    renderer's threads (descriptions starting "mkw_vk") are sampled at the same instant: one line per thread,
    "<ms> <name>|<frames>", the frames module+offset leaf first (16 at most). What each thread does while another waits:
    the frame's critical path (scripts/perf.py threads) */
@@ -881,15 +891,25 @@ static DWORD WINAPI sample_all_thread(void *p) {
     static char tn[MAXT][64];
     int nt = 0;
     int64_t t0 = 0;
+    /* (longshot) HOS_SLOW_FRAMES (host/slow_frames.c): sampled the whole run into its ring, the thread list taken again every
+       5 s (threads come and go), nothing written here */
+    const int ring = path == hos_slow_frames_path();
+    int64_t listed_at = 0;
     for (;;) {
-        if (GetFileAttributesA(go) == INVALID_FILE_ATTRIBUTES) {
+        if (!ring && GetFileAttributesA(go) == INVALID_FILE_ATTRIBUTES) {
             if (out) { fclose(out); out = NULL; hos_log("prof: all-thread sampling stopped"); }
             Sleep(200);
             continue;
         }
-        if (!out) {
+        int opened = 0;
+        if (!ring && !out) {
             out = fopen(path, "a");
             if (!out) { Sleep(1000); continue; }
+            opened = 1;
+        }
+        /* (the thread list taken again every 5 s, in both modes: threads come and go, and the profiling mode (HOS_PROFILE=1)
+           starts sampling at the boot, before the game's and the renderer's threads are made) */
+        if (opened || !listed_at || hos_now_ns() - listed_at > 5000000000LL) {
             for (int i = 0; i < nt; i++) CloseHandle(th[i]);
             nt = 0;
             static HANDLE gh[1024];
@@ -928,8 +948,9 @@ static DWORD WINAPI sample_all_thread(void *p) {
             }
             listed_at = hos_now_ns();
         }
-        Sleep(2);
-        const long ms = (long)((hos_now_ns() - t0) / 1000000);
+        Sleep(ring ? hos_slow_frames_every_ms() : 2);
+        const int64_t sweep_ns = hos_now_ns();   /* (the ring's: one time a sweep) */
+        const long ms = (long)((sweep_ns - t0) / 1000000);
         for (int i = 0; i < nt; i++) {
             if (SuspendThread(th[i]) == (DWORD)-1) continue;
             CONTEXT ctx = {0};
@@ -957,8 +978,10 @@ static DWORD WINAPI sample_all_thread(void *p) {
                 if (!unwind_step(&ctx, stack)) break;
             }
             ResumeThread(th[i]);
-            fprintf(out, "%s\n", line);
+            if (ring) hos_slow_sample(sweep_ns, strchr(line, ' ') + 1);
+            else hos_sample_write(out, line);   /* (packed with HOS_SAMPLE_PACKED: host/profiling.c) */
         }
+        if (ring) hos_slow_sweep_done();
     }
     return 0;
 }
@@ -966,14 +989,17 @@ static DWORD WINAPI sample_all_thread(void *p) {
 void hos_prof_start(void) {
     const char *tt = getenv("HOS_THREAD_TIMES");
     if (tt && atoi(tt) > 0) CreateThread(NULL, 0, thread_times_thread, (void *)(uintptr_t)atoi(tt), 0, NULL);
-    const char *e = getenv("HOS_PROFILE");
+    const char *e = getenv("HOS_PROFILE_EVERY");
     if (e && atoi(e) > 0) CreateThread(NULL, 0, prof_thread, (void *)(uintptr_t)atoi(e), 0, NULL);
     const char *s = getenv("HOS_SAMPLE");
     if (e && atoi(e) > 0 && s && *s) CreateThread(NULL, 0, sample_thread, (void *)s, 0, NULL);
     const char *all = getenv("HOS_SAMPLE_ALL");
     if (all && *all) CreateThread(NULL, 0, sample_all_thread, (void *)all, 0, NULL);
+    const char *slow = hos_slow_frames_path();   /* (longshot: the slow-frame recorder, host/slow_frames.c) */
+    if (slow) CreateThread(NULL, 0, sample_all_thread, (void *)slow, 0, NULL);
     const char *watch = getenv("HOS_WATCH");
     if (watch && *watch) CreateThread(NULL, 0, watch_thread, (void *)watch, 0, NULL);
+    hos_profiling_start();   /* (longshot: HOS_PROFILE=1, the profiling mode: host/profiling.c) */
 }
 #endif   /* (linux) host/posix/prof.c */
 void hos_mem_checkpoint(const char *what) { (void)what; }        /* (hos_prof.c: HOS_MEM_TIMELINE) */

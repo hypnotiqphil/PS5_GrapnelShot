@@ -14,6 +14,7 @@
 #include <ctime>
 #include <cwchar>
 #include <mutex>
+#include <new>
 #include <string>
 #include <thread>
 #include <vector>
@@ -49,7 +50,6 @@
 #include "pcie_link.h"   // (pcie_link_probe: the link measured once the device is made)
 #include "vk_rt.h"   // (the scene part's device extensions)
 #include "vk_progress.h"
-#include "vk_launcher.h"   // (lot 69: the launch screen, started_up)
 #include "vk_programs.h"
 #include "vk_progcache.h"   // (program_cache_publish: the prepare run's end)
 #include "mesh_mode.h"
@@ -167,7 +167,7 @@ std::string options_path() {
         const char* p = host->options_path();
         return p ? p : "";
     }
-    return game_folder_path() + console_name("longshot_options.ini");   // (ps5: console_name, vk_paths.h)
+    return game_folder_path() + "longshot_options.ini";
 }
 int64_t prof_ns[PROF_COUNT];
 Device dev;
@@ -295,19 +295,7 @@ bool create_instance() {
         logf("vk: the Vulkan loader is %u.%u: 1.3 is needed", VK_VERSION_MAJOR(version), VK_VERSION_MINOR(version));
         return false;
     }
-#if defined(_WIN32) && defined(HOOKSHOT_CACHE_BUILD)
-    // (grapnel, Windows: the shader preparation's driver, the console's on its PC model, has no window system, as Linux's has
-    // none: the surface extensions it has, as on Linux, so that the instance is made the same)
-    const char* exts[2] = {VK_KHR_SURFACE_EXTENSION_NAME};
-    uint32_t n_exts = 1;
-    {
-        uint32_t n = 0;
-        vkEnumerateInstanceExtensionProperties(nullptr, &n, nullptr);
-        std::vector<VkExtensionProperties> all(n);
-        vkEnumerateInstanceExtensionProperties(nullptr, &n, all.data());
-        if (has_extension(all, VK_KHR_WIN32_SURFACE_EXTENSION_NAME)) exts[n_exts++] = VK_KHR_WIN32_SURFACE_EXTENSION_NAME;
-    }
-#elif defined(_WIN32)
+#ifdef _WIN32
     const char* exts[] = {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_WIN32_SURFACE_EXTENSION_NAME};
     const uint32_t n_exts = 2;
 #elif defined(__PROSPERO__)
@@ -657,9 +645,11 @@ bool create_device() {
     const bool want_present_wait = has_extension(exts, VK_KHR_PRESENT_ID_EXTENSION_NAME) &&
                                    has_extension(exts, VK_KHR_PRESENT_WAIT_EXTENSION_NAME);
     if (want_present_wait)
-        for (const char* name : {VK_KHR_PRESENT_ID_EXTENSION_NAME, VK_KHR_PRESENT_WAIT_EXTENSION_NAME}) {
+        for (const char* name : { VK_KHR_PRESENT_ID_EXTENSION_NAME, VK_KHR_PRESENT_WAIT_EXTENSION_NAME }) {
             bool listed = false;
-            for (const char* w : want) listed |= !strcmp(w, name);
+            for (const char* w : want) {
+                if (!strcmp(w, name)) { listed = true; break; }
+            }
             if (!listed) want.push_back(name);
         }
 
@@ -2158,9 +2148,6 @@ bool started_up() {
         }
         return true;
     }
-    // (ps5, lot 69) the launch screen, on the TV before the game's first instruction (vk_launcher.cpp): HOOKSHOT_PS5_LAUNCHER=0
-    // leaves it out; off the console only with RX_VK_LAUNCHER=1. It returns when the game is to start, all it took let go
-    launcher_run();
     if (FILE* f = fopen(skipped_path().c_str(), "rb")) {
         fclose(f);
         logf("vk: the shaders' preparation was skipped at the build: left to when each is first drawn");
@@ -2678,7 +2665,7 @@ static const MkwVkRenderer* init_body(const MkwVkHost* h) {
         }).detach();
 #endif
     }
-    table.version = MKWVK_API_VERSION;
+    table.version = h->version;
     table.start = start;
     table.resize = resize;
     table.describe = describe;

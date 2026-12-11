@@ -69,56 +69,7 @@
 #include "longshot_env.h"
 #endif
 #include "vk_draw.h"   // (extern_guarded_shader_module, extern_guarded_compute)
-#ifdef HOOKSHOT_MIHAWKGEN
-#include <unordered_map>
-#include "framegen.h"   // (PS5_MihawkGen's generator: third_party/mihawkgen, built in by nx2/build.py)
-#include "vk_paths.h"   // (game_folder_path: the network beside the game off the console)
-#endif
 #include "vk_work.h"   // (after the others: counts the commands that do GPU work, for full_barrier)
-
-#ifdef HOOKSHOT_MIHAWKGEN
-// (ps5) mihawkgen_glue.h's three calls, which the generator's units make in place of vkAllocateMemory, vkFreeMemory and
-// vkCreateComputePipelines: its own memory counted (one allocation an image, and its weights), its pipelines through the back
-// end's guarded compile, counted. The start's line says them (neural_ready)
-namespace mihawk_glue {
-std::atomic<uint64_t> bytes{0}, allocations{0}, pipelines{0};
-std::mutex sizes_mu;
-std::unordered_map<VkDeviceMemory, VkDeviceSize> sizes;
-VkResult allocate(VkDevice device, const VkMemoryAllocateInfo* info, const VkAllocationCallbacks* callbacks, VkDeviceMemory* out) {
-    const VkResult r = (vkx::vkAllocateMemory)(device, info, callbacks, out);
-    if (r == VK_SUCCESS && out && *out && info) {
-        std::lock_guard lk(sizes_mu);
-        sizes[*out] = info->allocationSize;
-        bytes.fetch_add(info->allocationSize, std::memory_order_relaxed);
-        allocations.fetch_add(1, std::memory_order_relaxed);
-    }
-    return r;
-}
-void free_memory(VkDevice device, VkDeviceMemory memory, const VkAllocationCallbacks* callbacks) {
-    if (memory) {
-        std::lock_guard lk(sizes_mu);
-        if (const auto it = sizes.find(memory); it != sizes.end()) {
-            bytes.fetch_sub(it->second, std::memory_order_relaxed);
-            allocations.fetch_sub(1, std::memory_order_relaxed);
-            sizes.erase(it);
-        }
-    }
-    (vkx::vkFreeMemory)(device, memory, callbacks);   // (parenthesized: vk_work.h makes the name a macro in this file)
-}
-VkResult compute_pipelines(VkDevice device, VkPipelineCache cache, uint32_t count, const VkComputePipelineCreateInfo* infos,
-                           const VkAllocationCallbacks* callbacks, VkPipeline* out) {
-    (void)device, (void)callbacks;   // (the back end's device: the generator is given no other)
-    VkResult result = VK_SUCCESS;
-    for (uint32_t i = 0; i < count; i++) {
-        out[i] = VK_NULL_HANDLE;
-        const VkResult r = mkwvk::extern_guarded_compute(cache, &infos[i], &out[i]);
-        if (r == VK_SUCCESS) pipelines.fetch_add(1, std::memory_order_relaxed);
-        else result = r;
-    }
-    return result;
-}
-}   // namespace mihawk_glue
-#endif
 
 #ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION   // (older Windows SDKs lack it: Windows 10 1803 and later take it)
 #define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
@@ -2196,6 +2147,7 @@ int fsr3fi_frames(VkCommandBuffer cmd, OutSet& set, int cur, uint32_t uw, uint32
     }
     fsr3_inputs::Frame f;
     if (!fsr3_inputs::take(f)) return no_inputs++, 0;
+    age[texture_frame_no() - f.frame ? 1 : 0]++;   // (how old the inputs are: take gives this frame's or the one before's)
     fsr3fi::Inputs in;
     in.color = fg.frames[cur].view;
     in.color_image = fg.frames[cur].image;
@@ -2242,13 +2194,13 @@ int fsr3fi_frames(VkCommandBuffer cmd, OutSet& set, int cur, uint32_t uw, uint32
                  uw, uh, pc, sizeof pc);
     }
     made++;
-    static bool told = false;
-    if (!told) {
-        told = true;
-        logf("vk: fsr3fi: AMD FSR 3.1 makes the frame between each two of the game's (%ux%u, its depth and motion %ux%u)", uw,
-             uh, f.width, f.height);
+    static int told = 0;
+    if (told < count) {   // (once, and again for a set of more made frames than before)
+        told = count;
+        logf("vk: fsr3fi: AMD FSR 3.1 makes %d frame(s) between each two of the game's (%ux%u, its depth and motion %ux%u)",
+             count, uw, uh, f.width, f.height);
     }
-    return 1;
+    return count;
 }
 
 /// (longshot) No 3D gameplay scene in this frame or the two before (vk_temporal.h temporal_scene_now): the game's own
@@ -2406,7 +2358,7 @@ bool framegen_record(VkCommandBuffer cmd, VkImageView src, uint32_t sw, uint32_t
                 }
                 continue;
             }
-            if (neural_made) continue;
+            if (fsr) continue;   // (made above, into this slot)
             if (!flow) {
                 flow = true;
                 pass(cmd, fg.flow, {{fg.lumas[luma_prev].view, fg.nearest}, {fg.lumas[luma_cur].view, fg.nearest},
@@ -2419,7 +2371,7 @@ bool framegen_record(VkCommandBuffer cmd, VkImageView src, uint32_t sw, uint32_t
         }
         set->shown = n;
         set->made = n > 0 && !set->game[n - 1] ? n : std::max(0, n - 1);   // (for framegen_made_image: any made)
-        note_maker(flow || neural_made ? FgMaker::BuiltIn : FgMaker::None);   // (Auto: the renderer's own, DLSS-G is not asked)
+        note_maker(fsr ? FgMaker::Fsr3 : flow ? FgMaker::BuiltIn : FgMaker::None);   // (Auto: DLSS-G is not asked)
         full_barrier(cmd);
         fg.have_prev = !held;
         fg.prev_ring = cur_ring;

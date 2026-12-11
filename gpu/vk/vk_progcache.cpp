@@ -26,11 +26,9 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <chrono>
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
-#include <deque>
 #include <functional>
 #include <future>
 #include <memory>
@@ -495,7 +493,6 @@ RecordedProbe probe_recorded_with_deadline(const StoreRecord& rec, const std::st
 void disk_init() {
     static std::once_flag once;
     std::call_once(once, [] {
-        disk_init_ran.store(true, std::memory_order_release);
         if (env_on("RX_VK_NO_PROGRAM_CACHE")) return;
         // (longshot) RX_VK_PROGRAM_CACHE_ZSTD=1: each record compressed with zstd, in a file of its own so that a build
         // without this switch never reads it. SPIR-V compresses about 7.7x at zstd's level 3.
@@ -1307,7 +1304,7 @@ void program_cache_read(FILE* in, std::mutex* mu, uint64_t key, const std::vecto
                 ok = false;
                 break;
             }
-            st.module = lazy_modules_on() ? lazy_pack(st, spirv, key) : make_module(spirv, key, nullptr);   // (lot 87)
+            st.module = make_module(spirv, key, nullptr);
             st.phis = fallback_size::spirv_phis(spirv.data(), spirv.size());
             st.calls = fallback_size::spirv_calls(spirv.data(), spirv.size());
             st.lane_free = fallback_lanes::spirv_lane_free(spirv.data(), spirv.size());
@@ -1492,7 +1489,7 @@ void program_cache_load(uint64_t key, std::vector<std::unique_ptr<Program>>& var
     }
     // (a compute program at its first pick: each variant without its code, in the file's order as before; one that does not
     // read that way, whole)
-#if !defined(_WIN32) && !defined(__PROSPERO__)   // (ps5: no posix_fadvise in a title's modules)
+#ifndef _WIN32
     // (two small reads a variant, anywhere in a file of gigabytes that is seldom in memory: all asked of the disk first, so
     // that it serves them together and not one after the other. A record's head is its first bytes, its descriptors its last)
     if (disk_in)
@@ -1899,7 +1896,6 @@ size_t program_cache_drop_modules() {
                 if (p->fallback && (st.vk_stage & (VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT)))
                     continue;
                 if (st.module) {
-                    if (lazy_tagged(st.module)) lazy_retire(st);   // (lot 87)
                     vkDestroyShaderModule(dev.device, st.module, nullptr);
                     st.module = VK_NULL_HANDLE;
                     dropped++;

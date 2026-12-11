@@ -69,9 +69,6 @@
 #include "host_shaders/astc_bc_comp_spv.h"
 #include "host_shaders/bc3_from_texels_comp_spv.h"
 #include "host_shaders/bc7_encoder_comp_spv.h"
-#include "host_shaders/astc_decoder_levels_comp_spv.h"       // (ps5 lot 61: RX_VK_BC_ONE_PASS)
-#include "host_shaders/bc_encoder_levels_comp_spv.h"
-#include "host_shaders/bc_encoder_levels_direct_comp_spv.h"
 #include "bc_levels.h"
 #include "astc_bc_policy.h"
 #include "astc_opaque.h"
@@ -88,16 +85,12 @@
 #include "tex_btree_get_fast.h"
 #include "wrote_regions.h"
 #include "keep_rendered.h"
-#include "load_peak.h"
-#include "tex_peaks.h"
 #include "guest_holes.h"
 #include "target_overlap.h"
-#include "tex_storage.h"
 #include "target_pool.h"
 #include "page_marks.h"   // (vw_ever: invalidate_quick)
 #include "dead_targets.h"
 #include "host_shaders/block_linear_unswizzle_2d_comp_spv.h"
-#include "vk_gputrail.h"   // (ps5: the GPU trail, RX_VK_GPU_TRAIL: uploads by the path they took, clears, images destroyed)
 #ifndef LONGSHOT_ENV_H   // (env_on: the switches' one rule)
 #include "longshot_env.h"
 #endif
@@ -117,7 +110,6 @@ extern "C" int64_t hos_ps5_free_estimate;
 #endif
 
 namespace mkwvk {
-uint64_t gpu_completed_now();   // (vk_replay.cpp: the replay's timeline as the GPU has it now; the staging below)
 namespace {
 
 uint64_t mix(uint64_t h, uint64_t v) {
@@ -293,16 +285,6 @@ template <class Set> void rendered_forget(const Set& gone) {   // (before the te
 }
 uint64_t frame_no = 1;
 uint64_t total_bytes = 0;
-// (ps5, 2026-11-15) what each present made (tex_peaks.h: the bursts of texture_frame), and the sampled textures the eviction let
-// go, by storage, size and format, with the present they went at and whether only the burst's shorter age let them go: one made
-// again within 600 presents is what that age costs (an upload, and an ASTC decode, it would not have needed)
-tex_peaks::MadeRing made_ring;
-struct SampledGone {
-    uint64_t frame;
-    bool early;
-};
-std::unordered_map<uint64_t, SampledGone> sampled_gone;
-uint64_t st_remade_n[2], st_remade_bytes[2];   // ([early]: made again within 600 presents of their eviction)
 
 // (RX_VK_LOG_REMADE=1) Textures evicted and made again within 600 frames, and those of them that were then sampled
 // empty (storage the GPU rendered, not uploaded): what the eviction's minimum age below is measured by
@@ -339,7 +321,6 @@ struct Dead {
     uint64_t pool_key = 0;                // (a render target's image: to the pool below, with its views, not destroyed)
     std::unordered_map<uint64_t, VkImageView> view_map;
     uint64_t bytes = 0;
-    uint64_t at = 0;                      // (the present it went at: RX_VK_DEAD_HOLD, texture_frame)
 };
 std::deque<Dead> dead;
 
@@ -687,8 +668,9 @@ size_t pool_trim() {
     static const uint64_t idle = target_pool::idle_presents(setting_number(settings_start().target_pool_idle_presents, 1).c_str(), reuse_memory_level(),
                                                             dev.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU);
     std::lock_guard lk(pool_mu);
-    const uint64_t cap = pool_pressed ? 0 : pool_cap();
-    const uint64_t hold = pool_hold();
+    const uint64_t full_cap = pool_cap();
+    const uint64_t cap = (pool_pressure >= 2) ? 0 : (pool_pressure == 1) ? (full_cap / 2) : full_cap;
+    const size_t most = (pool_pressure > 0) ? 64 : 16;
     size_t n = 0;
     // (over the bound: the oldest, held or not; then the idle ones from the oldest, but the images held for their shape stay:
     // RX_VK_TARGET_POOL_HOLD. Off: the walk never skips, so it always takes the oldest, as before)
@@ -837,19 +819,6 @@ VkResult texture_compute_pipeline(const VkComputePipelineCreateInfo& ci, VkPipel
     return extern_guarded_compute(VK_NULL_HANDLE, &ci, &out);
 }
 namespace {
-// (ps5, 2026-11-12) RX_VK_STAGING_RECHECK=1: before a new arena is made, the GPU's progress is read again (one timeline
-// query), and an arena whose submission it has finished since the present takes the uploads. The presents' value alone
-// (texture_frame) let a load's uploads pile into new arenas for as long as one present lasted: leaving Kokiri Forest one
-// present took seconds while the next scene's images were made (up to 15 arenas, 240 MiB, against the 64 kept between loads:
-// none of the loads that stopped on 2026-11-12 reached the 16 the line below tells), and one recording a submit
-// (RX_VK_BATCH_MAX=1) with the driver waiting for each draw (RADV_DEBUG=syncshaders) leaves each earlier submission done
-// within milliseconds. The arenas then given back are the same as ever (texture_frame, RX_VK_STAGING_KEEP_MB). Unset or 0: as
-// before. Read at the first need
-bool staging_recheck() {
-    static const bool on = getenv("RX_VK_STAGING_RECHECK") && atoi(getenv("RX_VK_STAGING_RECHECK")) > 0;
-    return on;
-}
-uint64_t st_arena_rechecked = 0;   // (arenas taken again thanks to it)
 Staging staging(uint64_t n, uint64_t align = 256) {
     // Separate slices may already be read by the submission's parts sent before. A flush must not share their cache atom.
     align = std::max<uint64_t>(align, dev.props.limits.nonCoherentAtomSize);
@@ -863,20 +832,11 @@ Staging staging(uint64_t n, uint64_t align = 256) {
             }
         }
     }
-    for (int pass = 0; pass < 2; pass++) {   // (the second: the GPU's progress read again, RX_VK_STAGING_RECHECK)
-        uint64_t done = completed_value;
-        if (pass == 1) {
-            if (!staging_recheck() || arenas.empty()) break;
-            done = gpu_completed_now();
-            if (done <= completed_value) break;
-        }
-        for (Arena& a : arenas) {
-            if (load_peak::arena_free(a.value, rec_value, done, a.size, n)) {
-                a.value = rec_value, a.used = n;
-                a.used_at = std::chrono::steady_clock::now();
-                st_arena_rechecked += pass;
-                return {a.buffer, 0, a.mapped, a.allocation};
-            }
+    for (Arena& a : arenas) {
+        if (a.value != rec_value && a.value <= completed_value && a.size >= n) {
+            a.value = rec_value, a.used = n;
+            a.used_at = std::chrono::steady_clock::now();
+            return {a.buffer, 0, a.mapped, a.allocation};
         }
     }
     Arena a;
@@ -897,11 +857,11 @@ Staging staging(uint64_t n, uint64_t align = 256) {
     // be made even for a 36 KB upload, the idle ones having been given back (texture_frame), and every upload failed until one
     // was free: BC3 textures drawn as noise (RX 5500M, 2.9 GB of RAM available)
     const uint64_t need = (n + 0xFFFFF) & ~0xFFFFFull;
-    if (!make(std::max(arena_bytes(), need))) {
-        const bool small = need < arena_bytes() && make(need);
+    if (!make(std::max(kArena, need))) {
+        const bool small = need < kArena && make(need);
         static std::atomic<int> told{0};
         if (told++ < 8)
-            logf("vk: staging: no %llu MB arena could be made (%zu kept); %s", (unsigned long long)(arena_bytes() >> 20), arenas.size(),
+            logf("vk: staging: no %llu MB arena could be made (%zu kept); %s", (unsigned long long)(kArena >> 20), arenas.size(),
                  small ? "one of the size asked for instead" : "the upload waits");
         if (!small) return {};
     }
@@ -920,17 +880,6 @@ Staging staging(uint64_t n, uint64_t align = 256) {
     static int logged;
     if (logged++ < 4 || arenas.size() % 16 == 0)
         logf("vk: staging arenas: %zu (%llu MB in this one)", arenas.size(), (unsigned long long)(a.size >> 20));
-    {   // (ps5, 2026-11-12) the most arenas held at once, each time it grows past 4: what a load's uploads held, which the line
-        // above told only at 16, 32... (none of the three stops of 2026-11-12 reached 16 in the load that stopped)
-        static size_t most = 4;
-        if (arenas.size() > most) {
-            most = arenas.size();
-            uint64_t held = 0;
-            for (const Arena& o : arenas) held += o.size;
-            logf("vk: staging arenas: %zu at once, the most so far (%llu MB in all; %llu taken again after the GPU's progress was "
-                 "read again, RX_VK_STAGING_RECHECK)", most, (unsigned long long)(held >> 20), (unsigned long long)st_arena_rechecked);
-        }
-    }
     return {a.buffer, 0, a.mapped, a.allocation};
 }
 
@@ -1353,120 +1302,6 @@ bool bc_ready() {
     return true;
 }
 
-// ---- (ps5 lot 61) one pass for all the levels of a single-layer BC3 texture ----
-// RX_VK_BC_ONE_PASS=1 (off by default). On the console a texture re-made as BC3 cost 0.72 ms of GPU (run 61-G: RX_VK_PASS_TIMING=1,
-// six reports on the crowded square, 0.64-0.73 each), nearly all of it between the barriers: one decode and one encode a level
-// (20 dispatches for 10 levels, each waited for by the driver's RADV_PS5_SYNC_CS=1) and one copy a level, which RADV makes a
-// draw into a raw view of the BC3 level. A frame that re-makes 40-46 of them asked ~33 ms of GPU for it, and the render thread
-// waited for that in vkQueueSubmit2: the ~60 ms frames of the square. Lot 60's groups (#1987) took the barriers from 30 to 6 a
-// texture but kept the 20 dispatches and the 10 copies, and gave nothing. Here, when every level the texture uploads fits in the
-// small scratch (bc_small_px a side, bc_small_layers() layers, side by side), the decoder (astc_decoder_levels_comp_spv.h) decodes
-// them all in one dispatch, each into a rectangle of its own, and the encoder (bc_encoder_levels_direct_comp_spv.h) encodes them
-// all in one, storing each block straight into its level through a view of the level as R32G32B32A32_UINT (a texel a block): two
-// dispatches, two full barriers and no copy a texture. Same decoder code, same encoder code, same texels: the BC3 bytes
-// are the level-by-level path's (tests/test_bc_levels_gpu.py, on a real GPU). The views are made for the upload and destroyed
-// once the GPU is past it (no view kept a texture). RX_VK_BC_ONE_PASS_COPY=1: the encoder writes the output buffer and one copy
-// with a region a level takes the blocks into the image, as the groups do (in case the stores into the BC3 image went wrong on
-// some driver). A texture whose levels do not fit (a level over the small scratch, more than 16 levels) goes as before, and the
-// log says so; a layer array, a BC7 or a resized one never asks.
-struct OnePassDecPush { uint32_t block_dims[2], level_count; };
-struct OnePassEncPush { uint32_t level_count; };
-constexpr uint32_t kOnePassLevels = 16;   // (the direct encoder's bindings: bc_encoder.comp's level0 to level15)
-constexpr uint32_t kOnePassTable = 16;    // (uint32_t a level in the table the two shaders read: 4 uvec4)
-VkPipelineLayout op_dec_layout = VK_NULL_HANDLE, op_enc_layout = VK_NULL_HANDLE, op_direct_layout = VK_NULL_HANDLE;
-VkPipeline op_dec_pipe = VK_NULL_HANDLE, op_enc_pipe = VK_NULL_HANDLE, op_direct_pipe = VK_NULL_HANDLE;
-bool bc_one_pass_on() {
-    static const bool on = env_on("RX_VK_BC_ONE_PASS");
-    return on;
-}
-bool bc_one_pass_copy() {
-    static const bool on = env_on("RX_VK_BC_ONE_PASS_COPY");
-    return on;
-}
-uint64_t st_one_pass = 0, st_one_pass_direct = 0, st_one_pass_left = 0;
-// (the direct encoder's views of the levels, with the recording that used them: destroyed once the GPU is past it)
-std::mutex op_views_mu;
-std::vector<std::pair<uint64_t, VkImageView>> op_views;
-void bc_one_pass_views_reap(uint64_t completed) {
-    std::lock_guard lk(op_views_mu);
-    size_t k = 0;
-    for (const auto& [value, view] : op_views) {
-        if (value <= completed) vkDestroyImageView(dev.device, view, nullptr);
-        else op_views[k++] = {value, view};
-    }
-    op_views.resize(k);
-}
-/// The one-pass pipelines, made at the first texture that asks (false: none; the texture goes level by level)
-bool bc_one_pass_ready() {
-    static int state = 0;   // 0 untried, 1 ready, -1 unavailable
-    if (state) return state > 0;
-    state = -1;
-    if (!bc_one_pass_on() || !bc_ready()) return false;
-    const auto t0 = std::chrono::steady_clock::now();
-    auto make_layout = [](const std::vector<std::pair<uint32_t, VkDescriptorType>>& bindings, uint32_t push, VkPipelineLayout& layout) {
-        std::vector<VkDescriptorSetLayoutBinding> b;
-        for (const auto& [n, type] : bindings) b.push_back({n, type, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
-        VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-        li.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
-        li.bindingCount = (uint32_t)b.size();
-        li.pBindings = b.data();
-        VkDescriptorSetLayout set = VK_NULL_HANDLE;
-        if (vkCreateDescriptorSetLayout(dev.device, &li, nullptr, &set) != VK_SUCCESS) return false;
-        const VkPushConstantRange pr{VK_SHADER_STAGE_COMPUTE_BIT, 0, push};
-        VkPipelineLayoutCreateInfo pi{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-        pi.setLayoutCount = 1;
-        pi.pSetLayouts = &set;
-        pi.pushConstantRangeCount = 1;
-        pi.pPushConstantRanges = &pr;
-        return vkCreatePipelineLayout(dev.device, &pi, nullptr, &layout) == VK_SUCCESS;
-    };
-    auto make_pipe = [](const uint32_t* code, size_t bytes, VkPipelineLayout layout, VkPipeline& pipe) {
-        VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-        mi.codeSize = bytes;
-        mi.pCode = code;
-        VkShaderModule m = VK_NULL_HANDLE;
-        IntelDriverGate gate;
-        if (extern_guarded_shader_module(&mi, &m) != VK_SUCCESS) return false;
-        VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
-        ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-        ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-        ci.stage.module = m;
-        ci.stage.pName = "main";
-        ci.layout = layout;
-        const VkResult r = extern_guarded_compute(VK_NULL_HANDLE, &ci, &pipe);
-        vkDestroyShaderModule(dev.device, m, nullptr);
-        return r == VK_SUCCESS;
-    };
-    constexpr VkDescriptorType SB = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, SI = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-    if (!make_layout({{0, SB}, {1, SI}, {2, SB}}, sizeof(OnePassDecPush), op_dec_layout) ||
-        !make_pipe(BUILTIN_SPV_ARGS(ASTC_DECODER_LEVELS_COMP_SPV), op_dec_layout, op_dec_pipe) ||
-        !make_layout({{0, SI}, {1, SB}, {2, SB}}, sizeof(OnePassEncPush), op_enc_layout) ||
-        !make_pipe(BUILTIN_SPV_ARGS(BC_ENCODER_LEVELS_COMP_SPV), op_enc_layout, op_enc_pipe)) {
-        logf("vk: BC3 one pass (RX_VK_BC_ONE_PASS=1): its pipelines could not be made; levels go one at a time");
-        return false;
-    }
-    // (the direct encoder pushes 2 + kOnePassLevels descriptors, 1 + kOnePassLevels of them storage images)
-    const char* direct = nullptr;
-    if (bc_one_pass_copy()) direct = "RX_VK_BC_ONE_PASS_COPY=1";
-    else if (dev.max_push_descriptors < 2 + kOnePassLevels || dev.props.limits.maxPerStageDescriptorStorageImages < 1 + kOnePassLevels)
-        direct = "too few push descriptors or storage images a stage";
-    else {
-        std::vector<std::pair<uint32_t, VkDescriptorType>> b{{0, SI}, {2, SB}};
-        for (uint32_t i = 0; i < kOnePassLevels; i++) b.push_back({3 + i, SI});
-        if (!make_layout(b, sizeof(OnePassEncPush), op_direct_layout) ||
-            !make_pipe(BUILTIN_SPV_ARGS(BC_ENCODER_LEVELS_DIRECT_COMP_SPV), op_direct_layout, op_direct_pipe)) {
-            op_direct_pipe = VK_NULL_HANDLE;
-            direct = "its pipeline could not be made";
-        }
-    }
-    state = 1;
-    logf("vk: BC3 one pass (RX_VK_BC_ONE_PASS=1): a single-layer texture's levels decode in one dispatch and re-encode in one, "
-         "%s%s%s; pipelines made in %.0f ms", direct ? "through the output buffer and one copy (" : "stored straight into the image",
-         direct ? direct : "", direct ? ")" : "",
-         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
-    return true;
-}
-
 /// (longshot-amd) the second scratch (see bc_scratch2; bc_mu held)
 bool bc_scratch2_make() {
     VkImageCreateInfo ii{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
@@ -1497,14 +1332,6 @@ bool bc_scratch2_make() {
 void bc_encode_resized(VkCommandBuffer cmd, uint32_t w, uint32_t h, uint32_t ow, uint32_t oh, uint32_t n, Texture& dst,
                        uint32_t level, uint32_t layer);
 
-/// (ps5 lot 60) RX_VK_BC_COPY_PITCH=0: the copies out of the BC encoder's buffer (bc_encode_into's, and a group's of levels)
-/// leave bufferRowLength and bufferImageHeight at 0, as before #2015: the driver works the pitch out from the extent. On a
-/// conforming driver the values are the same (Mesa's vk_image_buffer_copy_layout and RADV's meta copy round the extent up
-/// to whole blocks): a switch to undo #2015 on the console without another eboot, not a choice of the picture
-bool bc_copy_pitch() {
-    static const bool on = !getenv("RX_VK_BC_COPY_PITCH") || atoi(getenv("RX_VK_BC_COPY_PITCH")) != 0;
-    return on;
-}
 /// Encodes scratch layers [0, n) (a w x h region at its corner) and copies the blocks into dst's level and layers
 void bc_encode_into(VkCommandBuffer cmd, uint32_t w, uint32_t h, uint32_t n, Texture& dst, uint32_t level,
                     uint32_t layer, int dx, int dy, VkImageView from = VK_NULL_HANDLE) {
@@ -1521,7 +1348,6 @@ void bc_encode_into(VkCommandBuffer cmd, uint32_t w, uint32_t h, uint32_t n, Tex
     descriptors_disturbed();
     const BcPush pc{(w + 3) / 4, (h + 3) / 4, w, h, 1, 0};
     vkCmdPushConstants(cmd, bc_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
-    gt_note_tex(gt::BC_ENCODE, dst);
     vkCmdDispatch(cmd, (pc.blocks_x + 7) / 8, (pc.blocks_y + 7) / 8, n);
     full_barrier(cmd);
     // (the buffer's rows and layers given in whole blocks, as the encoder wrote them: blocks_x * blocks_y blocks a layer.
@@ -1679,7 +1505,7 @@ LevelGeo level_geo(const Texture& tex, uint32_t level) {   // (level: the image'
 }
 
 /// The guest bytes [gpu, gpu + n) in host memory: in place when contiguous, else copied into scratch
-const uint8_t* guest_bytes(uint64_t gpu, uint64_t n, ScratchBytes& scratch) {
+const uint8_t* guest_bytes(uint64_t gpu, uint64_t n, std::vector<uint8_t>& scratch) {
     uint64_t avail = 0;
     const uint8_t* p = host->gpu_ptr(gpu, &avail);
     // (below 1 TB the GPU address is the guest's: the storage as it was at the submit being replayed, where the game has
@@ -2193,171 +2019,6 @@ bool upload_texel_route(Texture& tex, VkCommandBuffer& cmd, const Staging& s, ui
     st_astc++;
     return true;
 
-}
-
-/// (ps5 lot 61, RX_VK_BC_ONE_PASS=1) A single-layer BC3 texture's levels, its ASTC blocks staged in s (staged bytes from the
-/// level tail0 starts at, tail a layer): all decoded in one dispatch into the small scratch, each level into a rectangle of its
-/// own (side by side in rows, a layer when one is full), then all encoded in one dispatch, into the image through a view of each
-/// level or into the output buffer and one copy (see bc_one_pass_ready). The levels the level-by-level path leaves out it leaves
-/// out too. False: nothing recorded (the levels do not fit), for the level-by-level path; true: done, or nothing to do
-bool bc_one_pass(VkCommandBuffer cmd, Texture& tex, const Staging& s, uint64_t staged, uint64_t tail, uint64_t tail0,
-                 uint64_t align) {
-    struct Planned { uint32_t level, w, h, blocks_x, blocks_y, out; };
-    Planned lv[kOnePassLevels];
-    uint32_t table[kOnePassLevels][kOnePassTable];
-    uint32_t n = 0, x = 0, y = 0, row = 0, layer = 0, dec_groups = 0, enc_groups = 0;
-    uint64_t out = 0;
-    const uint32_t side = bc_small_px;
-    const char* why = nullptr;
-    for (uint32_t level = 0; level < tex.levels && !why; level++) {
-        const LevelGeo g = level_geo(tex, level);
-        const uint64_t off = g.offset - tail0;
-        if (g.offset < tail0 || off >= tail || (off % align)) continue;   // (as the level-by-level path: not decoded)
-        const uint32_t w = std::max(1u, tex.width >> level), h = std::max(1u, tex.height >> level);
-        if (g.w != w || g.h != h) why = "a level decoded at another size than the image's";
-        else if (off & 15) why = "a level's blocks not 16-byte aligned";
-        else if (n == kOnePassLevels) why = "more than 16 levels";
-        else if (w > side || h > side) why = "a level larger than the small scratch";
-        if (why) break;
-        if (x + w > side) x = 0, y += row, row = 0;                 // (the next row of rectangles)
-        if (y + h > side) x = 0, y = 0, row = 0, layer++;            // (the next layer)
-        if (layer >= bc_small_layers()) {
-            why = "the levels do not fit in the small scratch";
-            break;
-        }
-        const uint32_t blocks_x = (w + 3) / 4, blocks_y = (h + 3) / 4;
-        const uint32_t dec_row = (g.tw + 7) / 8, enc_row = (blocks_x + 7) / 8;
-        const uint32_t x_shift = 9 + g.tile_h + g.tile_d;
-        const uint32_t t[kOnePassTable] = {
-            (uint32_t)(off / 16), ((g.tw * 16 + 63) >> 6) << x_shift, x_shift, g.tile_h,   // (as upload_astc_gpu's AstcPush)
-            g.tw, g.th, dec_groups, dec_row,
-            x, y, layer, enc_groups,
-            w, h, enc_row, (uint32_t)out};
-        std::memcpy(table[n], t, sizeof t);
-        lv[n] = {level, w, h, blocks_x, blocks_y, (uint32_t)out};
-        dec_groups += dec_row * ((g.th + 7) / 8);
-        enc_groups += enc_row * ((blocks_y + 7) / 8);
-        out += (uint64_t)blocks_x * blocks_y * 2;   // (8-byte units, as the encoder's out_offset)
-        x += w, row = std::max(row, h);
-        n++;
-    }
-    // (bc_out's size as bc_scratch_make made it, in 8-byte units)
-    const uint64_t out_cap = std::max<uint64_t>((uint64_t)(kBcDim / 4) * (kBcDim / 4) * bc_layers() * 16,
-                                                (uint64_t)(bc_small_px / 4) * (bc_small_px / 4) * bc_small_layers() * 16) / 8;
-    if (!why && out > out_cap) why = "the blocks do not fit in the output buffer";
-    if (!why && (dec_groups > dev.props.limits.maxComputeWorkGroupCount[0] || enc_groups > dev.props.limits.maxComputeWorkGroupCount[0]))
-        why = "too many workgroups";
-    if (why) {
-        static int told;
-        if (told++ < 8)
-            logf("vk: BC3 one pass: texture %#llx %ux%u, %u levels goes level by level: %s", (unsigned long long)tex.gpu,
-                 tex.width, tex.height, tex.levels, why);
-        st_one_pass_left++;
-        return false;
-    }
-    if (!n) return true;
-    // (the direct encoder's views of the levels: R32G32B32A32_UINT, a texel a BC3 block. Without them, through the buffer)
-    VkImageView views[kOnePassLevels] = {};
-    bool direct = op_direct_pipe && (tex.usage & VK_IMAGE_USAGE_STORAGE_BIT);
-    for (uint32_t i = 0; i < n && direct; i++) {
-        VkImageViewUsageCreateInfo uci{VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO};
-        uci.usage = VK_IMAGE_USAGE_STORAGE_BIT;
-        VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-        vi.pNext = &uci;
-        vi.image = tex.image;
-        vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
-        vi.format = VK_FORMAT_R32G32B32A32_UINT;
-        vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, lv[i].level, 1, 0, 1};
-        if (vkCreateImageView(dev.device, &vi, nullptr, &views[i]) != VK_SUCCESS) {
-            views[i] = VK_NULL_HANDLE;
-            for (uint32_t k = 0; k < i; k++) vkDestroyImageView(dev.device, views[k], nullptr), views[k] = VK_NULL_HANDLE;
-            direct = false;
-            static int told;
-            if (told++ < 4) logf("vk: BC3 one pass: no view of a level of texture %#llx as R32G32B32A32_UINT: through the buffer",
-                                 (unsigned long long)tex.gpu);
-        }
-    }
-    const Staging ts = staging((uint64_t)n * sizeof table[0], std::max<uint64_t>(256, dev.props.limits.minStorageBufferOffsetAlignment));
-    if (!ts.buffer) {
-        for (uint32_t i = 0; i < n; i++)
-            if (views[i]) vkDestroyImageView(dev.device, views[i], nullptr);
-        static int told;
-        if (told++ < 4) logf("vk: BC3 one pass: no staging memory for a level table: level by level");
-        st_one_pass_left++;
-        return false;
-    }
-    std::memcpy(ts.data, table, (size_t)n * sizeof table[0]);
-    flush_mapped_range(ts.allocation, ts.offset, (uint64_t)n * sizeof table[0]);
-    const VkDescriptorBufferInfo in{s.buffer, s.offset, staged}, levels{ts.buffer, ts.offset, (VkDeviceSize)n * sizeof table[0]};
-    const VkDescriptorBufferInfo blocks{bc_out, 0, VK_WHOLE_SIZE};
-    const VkDescriptorImageInfo scratch{VK_NULL_HANDLE, bc_small_view, VK_IMAGE_LAYOUT_GENERAL};
-    auto write = [](uint32_t binding, const VkDescriptorBufferInfo* b, const VkDescriptorImageInfo* i) {
-        VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-        w.dstBinding = binding, w.descriptorCount = 1;
-        w.descriptorType = b ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-        w.pBufferInfo = b, w.pImageInfo = i;
-        return w;
-    };
-    // (no barrier before the decode, as the level-by-level path has none: every use of the scratch and the output buffer ends
-    // with a full barrier, the last below, so whatever came since cannot have touched them)
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, op_dec_pipe);
-    const VkWriteDescriptorSet dw[3] = {write(0, &in, nullptr), write(1, nullptr, &scratch), write(2, &levels, nullptr)};
-    vkCmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, op_dec_layout, 0, 3, dw);
-    const OnePassDecPush dp{{(uint32_t)tex.block_w, (uint32_t)tex.block_h}, n};
-    vkCmdPushConstants(cmd, op_dec_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof dp, &dp);
-    gt_note_tex(gt::UP_ASTC_GPU, tex);
-    vkCmdDispatch(cmd, dec_groups, 1, 1);
-    full_barrier(cmd);
-    const OnePassEncPush ep{n};
-    if (direct) {
-        VkDescriptorImageInfo dst[kOnePassLevels];
-        VkWriteDescriptorSet ew[2 + kOnePassLevels] = {write(0, nullptr, &scratch), write(2, &levels, nullptr)};
-        for (uint32_t i = 0; i < kOnePassLevels; i++) {   // (every binding a view: those past the texture's levels are never stored to)
-            dst[i] = {VK_NULL_HANDLE, views[std::min(i, n - 1)], VK_IMAGE_LAYOUT_GENERAL};
-            ew[2 + i] = write(3 + i, nullptr, &dst[i]);
-        }
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, op_direct_pipe);
-        vkCmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, op_direct_layout, 0, 2 + kOnePassLevels, ew);
-        vkCmdPushConstants(cmd, op_direct_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof ep, &ep);
-        gt_note_tex(gt::BC_ENCODE, tex);
-        vkCmdDispatch(cmd, enc_groups, 1, 1);
-    } else {
-        const VkWriteDescriptorSet ew[3] = {write(0, nullptr, &scratch), write(1, &blocks, nullptr), write(2, &levels, nullptr)};
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, op_enc_pipe);
-        vkCmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, op_enc_layout, 0, 3, ew);
-        vkCmdPushConstants(cmd, op_enc_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof ep, &ep);
-        gt_note_tex(gt::BC_ENCODE, tex);
-        vkCmdDispatch(cmd, enc_groups, 1, 1);
-        full_barrier(cmd);
-        VkBufferImageCopy copies[kOnePassLevels];
-        for (uint32_t i = 0; i < n; i++)   // (the rows given in whole blocks, as the groups' copies, #2015)
-            copies[i] = VkBufferImageCopy{(VkDeviceSize)lv[i].out * 8, bc_copy_pitch() ? lv[i].blocks_x * 4 : 0,
-                                          bc_copy_pitch() ? lv[i].blocks_y * 4 : 0, {VK_IMAGE_ASPECT_COLOR_BIT, lv[i].level, 0, 1},
-                                          {0, 0, 0}, {lv[i].w, lv[i].h, 1}};
-        vkCmdCopyBufferToImage(cmd, bc_out, tex.image, VK_IMAGE_LAYOUT_GENERAL, n, copies);
-    }
-    descriptors_disturbed();
-    full_barrier(cmd);   // (the image is the draws'; the scratch and the buffer the next texture's)
-    if (direct) {
-        size_t held;
-        {
-            std::lock_guard lk(op_views_mu);
-            for (uint32_t i = 0; i < n; i++) op_views.push_back({rec_value, views[i]});
-            held = op_views.size();
-        }
-        // (presents can be seconds apart while a scene loads, hundreds of textures made between two: past 512 views, those the GPU
-        // is done with go now rather than at the present, so the views of a load never pile up in the host's heap)
-        if (held > 512) bc_one_pass_views_reap(gpu_completed_now());
-    }
-    st_one_pass++, st_one_pass_direct += direct;
-    static int told;
-    if (told++ < 2 || st_one_pass % 2000 == 0)
-        logf("vk: BC3 one pass: texture %#llx %ux%u, %u levels in %u scratch layer%s: 1 decode (%u workgroups), 1 encode (%u) %s; "
-             "%llu textures so far (%llu straight into the image), %llu left to the level-by-level path",
-             (unsigned long long)tex.gpu, tex.width, tex.height, n, layer + 1, layer ? "s" : "", dec_groups, enc_groups,
-             direct ? "into the image" : "into the buffer and 1 copy", (unsigned long long)st_one_pass,
-             (unsigned long long)st_one_pass_direct, (unsigned long long)st_one_pass_left);
-    return true;
 }
 
 bool upload_astc_gpu(Texture& tex, uint64_t total, const Ranges* dirty) {
@@ -2884,7 +2545,6 @@ bool upload_unswizzle_gpu(Texture& tex, uint64_t total, const Ranges* dirty) {
         vkCmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, unsw_layout, 0, 2, w);
         vkCmdPushConstants(cmd, unsw_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
         checkpoint_mark(cmd, tex.gpu, 'g');
-        gt_note_tex(gt::UP_UNSWIZZLE_GPU, tex);
         vkCmdDispatch(cmd, (g.tw + 31) / 32, (g.th + 31) / 32, tex.layers);
         st_bytes += (int64_t)g.swizzled * tex.layers;
     }
@@ -4397,7 +4057,6 @@ bool upload_all_zero(Texture& tex, uint64_t total, const Ranges* dirty, bool wid
         vkCmdClearDepthStencilImage(upload_cmd(), tex.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &z, 1, &range);
     } else {
         const VkClearColorValue z{};
-        gt_note_tex(gt::UP_ZERO_COLOR, tex);
         vkCmdClearColorImage(upload_cmd(), tex.image, VK_IMAGE_LAYOUT_GENERAL, &z, 1, &range);
     }
     if (told.fetch_add(1) < 4)
@@ -4445,7 +4104,6 @@ bool upload_inner(Texture& tex, const Ranges* dirty) {
     if (upload_never(tex)) return false;
     const uint64_t total = tex.guest_size;
     st_uploads++;
-    tex.mem_uploads++;   // (from here the storage is read: the storage report's "uploaded from memory")
     {   // RX_VK_LOG_UPLOADS=<present>: the uploads from that present on (200 of them; what churns)
         static const int64_t from = getenv("RX_VK_LOG_UPLOADS") ? atoll(getenv("RX_VK_LOG_UPLOADS")) : -1;
         static int logged;
@@ -4535,8 +4193,7 @@ bool upload_inner(Texture& tex, const Ranges* dirty) {
     const uint32_t copy_layers = tex.type == VK_IMAGE_TYPE_3D ? 1 : tex.layers;
     const VkImageAspectFlags aspect = tex.aspect;
     std::vector<VkBufferImageCopy> copies;
-    ScratchBytes scratch;   // (vk_internal.h: on the console, 1 MB and more out of the host heap)
-    std::vector<uint8_t> lin;
+    std::vector<uint8_t> scratch, lin;
     VkBuffer buffer = VK_NULL_HANDLE;
     UploadLayoutGuard up_guard;
     uint64_t astc_bad_blocks = 0;   // (illegal ASTC blocks decoded here, over every level and layer)
@@ -5408,7 +5065,6 @@ Texture* create(const Key& key, const nvn_tex* t, VkFormat vf, bool astc, int bw
         vkCmdClearDepthStencilImage(cmd, x.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &z, 1, &b.subresourceRange);
     } else if (!is_bc(x.format) && !is_astc(x.format)) {
         const VkClearColorValue z{};
-        gt_note_tex(gt::CLEAR_NEW_COLOR, x);
         vkCmdClearColorImage(cmd, x.image, VK_IMAGE_LAYOUT_GENERAL, &z, 1, &b.subresourceRange);
     }
     if (!is_bc(x.format) && !is_astc(x.format)) {
@@ -6344,7 +6000,7 @@ Texture* texture_touch(Texture* tex, bool for_sampling) {
                 uint64_t part = 0, nz = 0, readable = 0;
                 for (const auto& r : dirty) part += r.second - r.first;
                 if (partial) {   // (what the CPU wrote: how much of it is not zero, and in which levels)
-                    ScratchBytes b;   // (12-16 MB for a big texture the CPU rewrote: out of the console's heap too)
+                    std::vector<uint8_t> b;
                     char lv[96] = "";
                     int lvn = 0;
                     for (const auto& r : dirty) {
@@ -6793,8 +6449,12 @@ bool readback_begin() {
         ai.commandBufferCount = 1;
         VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
         if (vkAllocateCommandBuffers(dev.device, &ai, &rb_cmd) != VK_SUCCESS ||
-            vkCreateFence(dev.device, &fi, nullptr, &rb_fence) != VK_SUCCESS)
+            vkCreateFence(dev.device, &fi, nullptr, &rb_fence) != VK_SUCCESS) {
+            // (made again next time, not used half made: a null rb_cmd or rb_fence with rb_pool set)
+            vkDestroyCommandPool(dev.device, rb_pool, nullptr);
+            rb_pool = VK_NULL_HANDLE, rb_cmd = VK_NULL_HANDLE, rb_fence = VK_NULL_HANDLE;
             return false;
+        }
     }
     vkResetCommandPool(dev.device, rb_pool, 0);
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
@@ -6838,7 +6498,6 @@ bool readback_submit_wait() {
         if (memory_sparse_wait(&sparse_wait)) si.waitSemaphoreInfoCount = 1, si.pWaitSemaphoreInfos = &sparse_wait;
         if (vkQueueSubmit2(dev.queue, 1, &si, rb_fence) != VK_SUCCESS) return false;
     }
-    GtWait watched("a texture read-back's fence", 0);
     const VkResult r = vkWaitForFences(dev.device, 1, &rb_fence, VK_TRUE, 5000000000ull);
     rb_pending = r == VK_TIMEOUT, rb_lost = r != VK_SUCCESS && r != VK_TIMEOUT;
     return r == VK_SUCCESS;
@@ -6894,7 +6553,6 @@ bool flush_record(Flush& f, VkCommandBuffer cmd = VK_NULL_HANDLE) {
         r.imageExtent = {p.g.w, p.g.h, p.g.d};
         c.push_back(r);
     }
-    gt_note_tex_next(gt::READBACK, t);   // (the GPU trail: for the read-backs' own submit, readback_submit_wait)
     vkCmdCopyImageToBuffer(cmd, t.image, VK_IMAGE_LAYOUT_GENERAL, f.buf, (uint32_t)c.size(), c.data());
     return f.ok = true;
 }
@@ -7436,6 +7094,12 @@ VkDeviceSize sparse_added = 0;
 bool sparse_take(Texture* tex, VkDeviceSize n, VkDeviceMemory& mem, VkDeviceSize& off) {
     constexpr VkDeviceSize kChunk = 64ull << 20;
     n = (n + tex->sparse_align - 1) / tex->sparse_align * tex->sparse_align;
+    for (size_t i = 0; i < tex->sparse_free.size(); i++) {   // (a failed bind's memory first: a bind that keeps failing takes no more)
+        if (tex->sparse_free[i].size < n) continue;
+        mem = tex->sparse_free[i].memory, off = tex->sparse_free[i].offset;
+        tex->sparse_free.erase(tex->sparse_free.begin() + (std::ptrdiff_t)i);
+        return true;
+    }
     if (tex->sparse_chunks.empty() || tex->chunk_used + n > kChunk) {
         VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
         ai.allocationSize = std::max(kChunk, n);
@@ -7455,6 +7119,33 @@ bool sparse_take(Texture* tex, VkDeviceSize n, VkDeviceMemory& mem, VkDeviceSize
     off = tex->chunk_used;
     tex->chunk_used += n;
     return true;
+}
+
+/// The queued binds that were not made: their blocks and mip tails marked unbound again, so the next write to them
+/// queues them anew rather than writing into unbacked memory (their memory goes to the texture's free list, for the retry)
+void sparse_unqueue(Texture* tex) {
+    const VkSparseImageMemoryRequirements& r = tex->sparse_req;
+    const VkExtent3D g = r.formatProperties.imageGranularity;
+    for (const VkSparseImageMemoryBind& b : sparse_binds) {
+        const uint32_t level = b.subresource.mipLevel, layer = b.subresource.arrayLayer;
+        if (level >= tex->levels || layer >= tex->layers || !g.width || !g.height) continue;
+        std::vector<uint8_t>& map = tex->tiles[(size_t)layer * tex->levels + level];
+        const uint32_t lw = std::max(1u, tex->width >> level);
+        const size_t i = (size_t)(b.offset.y / g.height) * ((lw + g.width - 1) / g.width) + b.offset.x / g.width;
+        if (i < map.size()) map[i] = 0;
+        tex->sparse_free.push_back({b.memory, b.memoryOffset, tex->sparse_align});
+    }
+    const bool single = r.formatProperties.flags & VK_SPARSE_IMAGE_FORMAT_SINGLE_MIPTAIL_BIT;
+    for (const VkSparseMemoryBind& b : sparse_opaque) {
+        const VkDeviceSize layer = single || !r.imageMipTailStride ? 0 : (b.resourceOffset - r.imageMipTailOffset) / r.imageMipTailStride;
+        if (layer < tex->tail_bound.size()) tex->tail_bound[layer] = 0;
+        const VkDeviceSize a = tex->sparse_align ? tex->sparse_align : 1;
+        tex->sparse_free.push_back({b.memory, b.memoryOffset, (b.size + a - 1) / a * a});
+    }
+    total_bytes += sparse_added;
+    sparse_added = 0;
+    sparse_binds.clear();
+    sparse_opaque.clear();
 }
 
 bool sparse_flush(Texture* tex) {
@@ -7480,7 +7171,10 @@ bool sparse_flush(Texture* tex) {
         tex->sparse_tl = signaled;
         if (++binds % 200 == 0) logf("vk: %lld sparse binds", (long long)binds);
     } else {
-        logf("vk: sparse texture %#llx: binding failed (%d)", (unsigned long long)tex->gpu, (int)res);
+        static int failed;   // (retried on the next write: capped like the other sparse messages)
+        if (failed++ < 8) logf("vk: sparse texture %#llx: binding failed (%d)", (unsigned long long)tex->gpu, (int)res);
+        sparse_unqueue(tex);
+        return false;
     }
     static int logged;
     static uint64_t next_mb = 0;
@@ -7612,6 +7306,49 @@ struct TexelViews {
 std::mutex texel_views_mu;
 std::map<VkBuffer, TexelViews> texel_views;
 uint64_t texel_registry_failed_frame = UINT64_MAX;
+
+int texel_kind(VkFormat f) {   // 0 float, 1 unsigned integer, 2 signed integer (the numeric type a shader reads it as)
+    switch (f) {
+    case VK_FORMAT_R8_UINT: case VK_FORMAT_R8G8_UINT: case VK_FORMAT_R8G8B8_UINT: case VK_FORMAT_R8G8B8A8_UINT:
+    case VK_FORMAT_A8B8G8R8_UINT_PACK32: case VK_FORMAT_A2B10G10R10_UINT_PACK32: case VK_FORMAT_R16_UINT:
+    case VK_FORMAT_R16G16_UINT: case VK_FORMAT_R16G16B16_UINT: case VK_FORMAT_R16G16B16A16_UINT: case VK_FORMAT_R32_UINT:
+    case VK_FORMAT_R32G32_UINT: case VK_FORMAT_R32G32B32_UINT: case VK_FORMAT_R32G32B32A32_UINT: return 1;
+    case VK_FORMAT_R8_SINT: case VK_FORMAT_R8G8_SINT: case VK_FORMAT_R8G8B8_SINT: case VK_FORMAT_R8G8B8A8_SINT:
+    case VK_FORMAT_A8B8G8R8_SINT_PACK32: case VK_FORMAT_A2B10G10R10_SINT_PACK32: case VK_FORMAT_R16_SINT:
+    case VK_FORMAT_R16G16_SINT: case VK_FORMAT_R16G16B16_SINT: case VK_FORMAT_R16G16B16A16_SINT: case VK_FORMAT_R32_SINT:
+    case VK_FORMAT_R32G32_SINT: case VK_FORMAT_R32G32B32_SINT: case VK_FORMAT_R32G32B32A32_SINT: return 2;
+    default: return 0;
+    }
+}
+
+/// Without robustness2's nullDescriptor a texel buffer descriptor must not be VK_NULL_HANDLE
+/// (VUID-VkWriteDescriptorSet-descriptorType-02995): a view of 16 zero bytes in R32_SFLOAT, R32_UINT or R32_SINT (the
+/// numeric type of the format it stands for; uniform and storage texel buffers of all three are mandatory), made once
+VkBufferView dummy_texel_view(VkFormat f) {
+    static std::mutex mu;
+    static VkBuffer buffer = VK_NULL_HANDLE;
+    static VmaAllocation alloc = nullptr;
+    static VkBufferView views[3]{};
+    static bool tried = false;
+    std::lock_guard lk(mu);
+    if (!tried) {
+        tried = true;
+        void* mapped = nullptr;
+        if (create_buffer(16, VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT, true, buffer,
+                          alloc, &mapped)) {
+            if (mapped) std::memset(mapped, 0, 16);
+            const VkFormat formats[3] = {VK_FORMAT_R32_SFLOAT, VK_FORMAT_R32_UINT, VK_FORMAT_R32_SINT};
+            for (int i = 0; i < 3; i++) {
+                VkBufferViewCreateInfo ci{VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO};
+                ci.buffer = buffer, ci.format = formats[i], ci.offset = 0, ci.range = 16;
+                if (vkCreateBufferView(dev.device, &ci, nullptr, &views[i]) != VK_SUCCESS) views[i] = VK_NULL_HANDLE;
+            }
+        } else {
+            buffer = VK_NULL_HANDLE, alloc = nullptr;
+        }
+    }
+    return views[texel_kind(f)];
+}
 } // namespace
 
 void release_texel_buffer_views(VkBuffer buffer) {
@@ -7630,6 +7367,15 @@ VkBufferView texel_buffer_view(const nvn_tex* t, const nvn_view* v, bool storage
     const int nf = view_nvn_format(t, v);
     VkFormat f = vk_format(nf).format;
     if (f == VK_FORMAT_UNDEFINED) return VK_NULL_HANDLE;
+    {   // (a format the device has no texel buffers of, e.g. some 3-component ones: no view rather than an invalid one; a
+        // dummy view where the device has no null descriptor)
+        if (!(format_props(f).bufferFeatures & (storage ? VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT : VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT))) {
+            static std::atomic<int> logged{0};
+            if (logged.fetch_add(1, std::memory_order_relaxed) < 8)
+                logf("vk: texel buffer of format %d (%s) not supported by the device: unbound", (int)f, storage ? "storage" : "uniform");
+            return dev.null_descriptor ? VK_NULL_HANDLE : dummy_texel_view(f);
+        }
+    }
     int bw = 1, bh = 1;
     const int bpb = nvn_block_size(nf, &bw, &bh);
     if (bpb <= 0) return VK_NULL_HANDLE;
@@ -8621,7 +8367,7 @@ void texture_frame(uint64_t completed) {
             static const int64_t burst_s = getenv("RX_VK_STAGING_BURST_S") ? atoll(getenv("RX_VK_STAGING_BURST_S")) : 2;
             const bool recent = burst_s && !pool_pressure && now_t - it->used_at < std::chrono::seconds(burst_s);
             const uint64_t allowed = recent ? std::max<uint64_t>(keep, 256ull << 20) : keep;
-            if (idle && (it->size > arena_bytes() || kept + it->size > allowed || stale || linux_entered_pressure)) {
+            if (idle && (it->size > kArena || kept + it->size > allowed || (stale && kept + it->size > kArena * 2) || linux_entered_pressure)) {
                 destroy_buffer(it->buffer, it->allocation);
                 it = arenas.erase(it);
                 continue;
@@ -8694,13 +8440,6 @@ void texture_frame(uint64_t completed) {
 #endif
     }
     bc_scratch_idle();
-    // (ps5, 2026-11-10) RX_VK_DEAD_HOLD=<presents>: a dead image is kept that many presents more, whatever the timeline says.
-    // The console's driver unmaps and releases an image's memory the moment it is destroyed (no kernel keeps a buffer alive for
-    // the commands that still read it, as amdgpu does), and since each image has a memory object of its own
-    // (RX_VK_IMAGE_DEDICATED_KB) that memory is gone at once, where a block stayed mapped. Two runs with the 3D at 100% (GPU
-    // time 12 ms a frame, 9 at 50%) ended on a GPU that stopped, both after seconds of textures retired by the hundred. Unset
-    // or 0: as before. Read at the first frame: the console's settings file is read in main.
-    static const uint64_t hold = getenv("RX_VK_DEAD_HOLD") ? (uint64_t)std::max(0, atoi(getenv("RX_VK_DEAD_HOLD"))) : 0;
     compact_step(completed);   // (longshot, RX_VK_COMPACT: while its pass is open nothing of the textures' pool is freed)
     for (auto it = dead.begin(); it != dead.end();) {
         // Nothing is freed or pooled while a compaction pass is open.
@@ -8996,7 +8735,7 @@ void texture_frame(uint64_t completed) {
         hold_to = evict_to;
         // (and a reserve under that line, for the textures long unused: vram_compact.h. The pass below takes the others only
         // for the hold's own line)
-        const uint64_t reserve = vram_compact::held_budget(budget, total_bytes, used, reclaim, allowed, vram_compact::reserve_pct(pct));
+        const uint64_t reserve = vram_compact::held_budget(budget, total_bytes, used, reclaim, allowed, vram_compact::reserve_pct(pct), active_floor);
         if (reserve < budget) budget = evict_to = reserve;
     }
     // (longshot) not while VMA's blocks hold an eighth of the allowance free: new images take that space, the driver's count does
@@ -9112,7 +8851,7 @@ void texture_frame(uint64_t completed) {
                     if (igpu) {
                         budget = std::min(budget, held);
                         rule_budget = std::min(rule_budget, held);
-                        pool_pressed = true;
+                        pool_pressure = 2;   // (the hold on an iGPU: the pool given back, as before)
                         compact.pressed = true;
                         if (compact.next_check > frame_no + vram_compact::rest(true))
                             compact.next_check = frame_no + vram_compact::rest(true);
@@ -9149,8 +8888,6 @@ void texture_frame(uint64_t completed) {
     if (frame_no % 600 == 0) {
         vma_log_heaps();
         vma_log_image_blocks();
-        void lazy_modules_report();   // (vk_progcache.cpp)
-        lazy_modules_report();   // (ps5, lot 87: the packed SPIR-V of the lazy shader modules, vk_progcache.cpp)
         {
             std::lock_guard lk(pool_mu);
             logf("vk: render target images: %llu reused from the pool, %llu made new, %llu destroyed from it, %llu reused by size "
@@ -9239,7 +8976,6 @@ void texture_frame(uint64_t completed) {
                  (unsigned long long)(big[i]->bytes >> 20), (unsigned long long)big[i]->gpu, big[i]->width, big[i]->height,
                  big[i]->depth, big[i]->layers, big[i]->levels, big[i]->nvn_format, big[i]->astc ? " ASTC" : "",
                  big[i]->gpu_written ? " rendered" : "", (unsigned long long)(frame_no - big[i]->last_frame));
-        storage_report();   // (ps5: what their storage holds of the game's memory, above)
     }
     if (verify_dim().first && frame_no % 300 == 0) {
         int checked = 0, changed = 0, missed = 0;
@@ -9264,8 +9000,6 @@ void texture_frame(uint64_t completed) {
         logf("vk: verify %ux%u: %d textures, %d changed since uploaded, %d of them unnoticed", verify_dim().first,
              verify_dim().second, checked, changed, missed);
     }
-    const uint64_t budget_unpressed = budget;
-    if (pressed) budget = 0;   // (ps5: under memory pressure everything old and unused goes, see pressure_mb above)
     static const bool no_evict = env_on("RX_VK_NO_EVICT");   // (an experiment: nothing evicted)
     // (longshot) under the budget, every 600 presents: the render targets drawn over since (below), unused for 120
     const bool sweep = total_bytes <= budget;
@@ -9278,7 +9012,7 @@ void texture_frame(uint64_t completed) {
     // new ones. Every 10 presents a burst of ten frames' dead targets came back at once, went over the pool's bound and were
     // destroyed, and the next frames made new ones (target_pool.h). The choice is cheap: 1930 textures ordered in 0.3 ms, 251
     // chosen in 0.2 (RTX 5070, Ryzen 7 9800X3D). This pass itself runs at every tenth present only (dead_targets.h): on the
-    // presents between, dead_targets_sweep above lets them go. (ps5: 10 unless set, dead_every_presents)
+    // presents between, dead_targets_sweep above lets them go
     static const uint64_t dead_every = dead_every_presents();
     if (no_evict || (sweep && frame_no % dead_every)) return;
     std::vector<std::pair<uint64_t, Texture*>> order;
@@ -9341,7 +9075,6 @@ void texture_frame(uint64_t completed) {
     // time), VRAM at the driver's limit; the GPU's own use is checked below (last_value). dead_target_unused_presents=<frames>, 1 (3
     // before: with the GPU's own wait on top, a dead target came back to the pool four or five frames late, and the game had made
     // a new one of its shape every frame meanwhile; 80 % of the images made new had last frame's one of their shape alive and unused)
-    // (ps5: 3 unless set, as before #994, dead_min_unused_presents; RX_VK_DEAD_MIN_UNUSED=1: upstream's)
     static const uint64_t dead_min_unused = dead_min_unused_presents();
     // (longshot) a small texture the GPU drew in one frame that the game has finalized, with nothing drawn over its storage
     // since: the game may make a texture over that storage again and sample it without drawing it. The game's terrain does that with its
@@ -9408,10 +9141,9 @@ void texture_frame(uint64_t completed) {
     const uint64_t need_unused = sweep ? std::max<uint64_t>(120, min_unused) : min_unused;
     const uint64_t need_dead = std::min(need_unused, dead_min_unused);
     static uint64_t n_dead, b_dead, dead_logged_at;
-    static uint64_t burst_early_n, burst_early_bytes;   // (ps5: what only the burst's shorter age let go, so far)
     // (longshot) the textures to go are chosen first and destroyed after; the write-backs among them go to the GPU in a few
     // batches (flush_textures), not one submission and one wait each: a sweep of 500 at a scene load stalled for seconds
-    struct Evict { Texture* tex; bool flush, shifted, overwritten, for_pressure, early; };   // (ps5: the last two, the pressure's and the burst's)
+    struct Evict { Texture* tex; bool flush, shifted, overwritten; };
     std::vector<Evict> evict;
     // (chosen below, their bytes not yet off total_bytes; and the retiring ones', whose copies are on the GPU: retire_record)
     uint64_t pending_bytes = evict_retire::pending(retiring_bytes, total_bytes);
@@ -9506,58 +9238,6 @@ void texture_frame(uint64_t completed) {
         evict.push_back({tex, !overwritten && tex->gpu_written && !tex->released && flushable(*tex), shifted, overwritten || obsolete});
         pending_bytes += tex->bytes + tex->pad;
         if (by_hold && !overwritten && !obsolete) hold_live += tex->bytes + tex->pad;
-    }
-    // (ps5, lot 63) RX_VK_EVICT_KEEP_FREE_MB (above): of the sampled textures the pass chose, the most recently used stay while
-    // the free direct memory as the pass would leave it allows: tex_peaks.h's KeepRule and KeepPass. What the pass chose it chose
-    // by its own rules, as before; the render targets and all else it chose go. Under memory pressure's own rule
-    // (RX_VK_EVICT_PRESSURE_MB) or the compaction's hold: none
-    std::vector<Texture*> keep_list;
-    uint64_t keep_bytes = 0;
-    static uint64_t keep_again_n, keep_again_b, keep_gave_n, keep_gave_b, keep_offs, keep_logged_at, keep_ids_at;
-    static std::unordered_set<uint32_t> keep_ids;   // (the ids it holds, and the present it chose them at)
-    if (keep_free_mb) {
-        const bool can = !pressed && !compact_on();
-        if (!keep_ids.empty())   // (one it held that the game drew again since: an upload and its conversion saved)
-            for (auto& kv : textures) {
-                const Texture* t = kv.second.get();
-                if (t->last_frame > keep_ids_at && keep_ids.count(t->id)) keep_again_n++, keep_again_b += t->bytes + t->pad;
-            }
-        tex_peaks::KeepPass<Texture> look;
-        if (can)
-            for (const Evict& e : evict) look.chosen(e.tex, frame_no, keep_unused);
-        const bool was_on = keep_rule.on;
-        const uint64_t room = keep_rule.room(can ? keep_free_now : -1, look.let_go, keep_free_mb, keep_hyst, keep_cap);
-        keep_bytes = look.pick(room, keep_list);
-        if (!keep_list.empty()) {
-            const std::unordered_set<const Texture*> held(keep_list.begin(), keep_list.end());
-            evict.erase(std::remove_if(evict.begin(), evict.end(), [&](const Evict& e) { return held.count(e.tex) != 0; }),
-                        evict.end());
-        }
-        // (what it held at its last pass and lets go now: given back)
-        for (const Evict& e : evict)
-            if (keep_ids.count(e.tex->id)) keep_gave_n++, keep_gave_b += e.tex->bytes + e.tex->pad;
-        keep_ids.clear();
-        for (const Texture* t : keep_list) keep_ids.insert(t->id);
-        keep_ids_at = frame_no;
-        keep_held = keep_bytes;
-        if (was_on && !keep_rule.on) keep_offs++;
-        if (was_on != keep_rule.on || !keep_logged_at || frame_no >= keep_logged_at + 300) {
-            keep_logged_at = frame_no;
-            logf("vk: textures kept while memory is free: %s; %zu held (%llu MB; room %llu MB, at most %llu) at present %llu; "
-                 "direct memory free %lld MiB now, %llu once the pass let go of all it chose (threshold %llu, back on at %llu); "
-                 "so far drawn again while held %llu (%llu MB), given back %llu (%llu MB), off %llu times; sampled textures made "
-                 "again within 600 presents of their eviction %llu (%llu MB) (RX_VK_EVICT_KEEP_FREE_MB)",
-                 keep_rule.on ? "on" : !can ? "off (another rule has the pass)" : keep_free_now < 0 ? "off (free memory not known)"
-                                                                                       : "off (under the threshold)",
-                 keep_list.size(), (unsigned long long)(keep_bytes >> 20), (unsigned long long)(room >> 20),
-                 (unsigned long long)(keep_cap >> 20), (unsigned long long)frame_no, (long long)keep_free_now,
-                 (unsigned long long)(keep_free_now < 0 ? 0 : (uint64_t)keep_free_now + (look.let_go >> 20)),
-                 (unsigned long long)keep_free_mb, (unsigned long long)(keep_free_mb + keep_hyst),
-                 (unsigned long long)keep_again_n, (unsigned long long)(keep_again_b >> 20), (unsigned long long)keep_gave_n,
-                 (unsigned long long)(keep_gave_b >> 20), (unsigned long long)keep_offs,
-                 (unsigned long long)(st_remade_n[0] + st_remade_n[1]),
-                 (unsigned long long)((st_remade_bytes[0] + st_remade_bytes[1]) >> 20));
-        }
     }
     {   // (longshot) nor one whose storage another image was drawn into after its own last drawing (evict_reason.h's
         // write_back_stale): its write-back puts old texels over memory that is the other image's now, and marks those pages
@@ -9665,92 +9345,6 @@ void texture_frame(uint64_t completed) {
         char why[160];
         evict_reason::describe(tally, why, sizeof why);
         logf("vk: %zu textures retired (%zu left, %llu MB): %s", n, textures.size(), (unsigned long long)(total_bytes >> 20), why);
-    }
-    // (ps5, 2026-11-15) in a burst (above), every 30 presents at most: what the textures still held after this pass are, by how
-    // long unused, the sampled ones apart from those the GPU drew; what keeps the ones unused 8 presents and more (recorded work
-    // that may still read them, the rules for what the GPU drew, the finalized ones kept, or their age: the 60 presents, or the
-    // burst's shorter one); and the renderer's other images. The console's log gave only the 600-present report for this
-    static uint64_t burst_logged_at;
-    if (burst_seen && (!burst_logged_at || frame_no >= burst_logged_at + 30)) {
-        burst_logged_at = frame_no;
-        char keep_note[96] = "";   // (ps5, lot 63: what RX_VK_EVICT_KEEP_FREE_MB held at this pass, in "left" above; nothing without it)
-        if (keep_free_mb)
-            snprintf(keep_note, sizeof keep_note, "; kept while memory is free %llu MB (%zu textures)",
-                     (unsigned long long)(keep_bytes >> 20), keep_list.size());
-        uint64_t by_age[2][4] = {};   // ([the GPU drew it][unused < 8, 8-19, 20-59, 60+ presents])
-        uint64_t in_work = 0, kept_drawn = 0, kept_final = 0, waiting = 0, free_to_go = 0;
-        for (auto& kv : textures) {
-            const Texture* t = kv.second.get();
-            const uint64_t b = t->bytes + t->pad, a = frame_no - t->last_frame;
-            by_age[t->gpu_written ? 1 : 0][a < 8 ? 0 : a < 20 ? 1 : a < 60 ? 2 : 3] += b;
-            if (a < 8) continue;
-            const uint64_t need = tex_peaks::need_unused(need_unused, burst_unused, burst && !pressed, !sweep, t->gpu_written,
-                                                         frame_no - t->made_frame, burst_made ? burst_made : need_unused);
-            if (t->last_value > completed) in_work += b;
-            else if (t->gpu_written && !t->released) kept_drawn += b;
-            else if (finalized_kept && keep_finalized(t)) kept_final += b;
-            else if (a < need) waiting += b;
-            else free_to_go += b;   // (left by the 7/8 line, or a rule this list does not name)
-        }
-        uint64_t pooled_b = 0, pooled_n = 0, staged = 0;
-        {
-            std::lock_guard lk(pool_mu);
-            pooled_b = pool_bytes, pooled_n = pool_n;
-        }
-        for (const auto& a : arenas) staged += a.size;
-        const auto mb = [](uint64_t b) { return (unsigned long long)(b >> 20); };
-        logf("vk: textures in a burst (%llu MB sampled and %llu MB of render targets made over the last 60 presents, present "
-             "%llu): %zu textures, %llu MB; unused <8 / 8-19 / 20-59 / 60+ presents: sampled %llu / %llu / %llu / %llu MB, "
-             "drawn by the GPU %llu / %llu / %llu / %llu MB; of those unused 8+: in recorded work %llu MB, drawn and not "
-             "finalized (kept) %llu, finalized and kept %llu, waiting for their age %llu, left %llu; target pool %llu images "
-             "(%llu MB), %zu dead images, staging %llu MB in %zu arenas; the burst's shorter age let go %llu (%llu MB) so far, "
-             "made again within 600 presents %llu (%llu MB); the others made again %llu (%llu MB)%s",
-             mb(made_sampled), mb(made_ring.sum(frame_no, 60, true)), (unsigned long long)frame_no, textures.size(),
-             mb(total_bytes), mb(by_age[0][0]), mb(by_age[0][1]), mb(by_age[0][2]), mb(by_age[0][3]), mb(by_age[1][0]),
-             mb(by_age[1][1]), mb(by_age[1][2]), mb(by_age[1][3]), mb(in_work), mb(kept_drawn), mb(kept_final), mb(waiting),
-             mb(free_to_go), (unsigned long long)pooled_n, mb(pooled_b), dead.size(), mb(staged), arenas.size(),
-             (unsigned long long)burst_early_n, mb(burst_early_bytes), (unsigned long long)st_remade_n[1], mb(st_remade_bytes[1]),
-             (unsigned long long)st_remade_n[0], mb(st_remade_bytes[0]), keep_note);
-    }
-    // (ps5, 2026-11-12) under memory pressure (RX_VK_EVICT_PRESSURE_MB), at its first pass and then every 60 presents of it: the
-    // largest textures still held, with what keeps them. Leaving Kokiri Forest nothing said whether the forest's shadow map
-    // (288 MB, rendered, not finalized: the pass keeps it 600 presents) still lived while the next scene's images were made;
-    // the list of the 600-present report comes too seldom while a load shows one present a second. A log line, nothing more
-    if (pressed) {
-        static uint64_t listed_at = 0;
-        if (!listed_at || frame_no >= listed_at + 60) {
-            listed_at = frame_no;
-            std::vector<const Texture*> big;
-            big.reserve(textures.size());
-            for (auto& kv : textures) big.push_back(kv.second.get());
-            const size_t k = std::min<size_t>(6, big.size());
-            std::partial_sort(big.begin(), big.begin() + (ptrdiff_t)k, big.end(),
-                              [](const Texture* a, const Texture* b) { return a->bytes > b->bytes; });
-            for (size_t i = 0; i < k; i++)
-                logf("vk:   under pressure, held: %llu MB #%u %#llx %ux%ux%u x%u NVN %#x%s%s%s, made %llu and last used %llu "
-                     "presents ago", (unsigned long long)(big[i]->bytes >> 20), big[i]->id, (unsigned long long)big[i]->gpu,
-                     big[i]->width, big[i]->height, big[i]->depth, big[i]->layers, big[i]->nvn_format, big[i]->astc ? " ASTC" : "",
-                     big[i]->gpu_written ? " rendered" : "", big[i]->released ? " finalized" : "",
-                     (unsigned long long)(frame_no - big[i]->made_frame), (unsigned long long)(frame_no - big[i]->last_frame));
-        }
-    }
-    // (ps5, 2026-11-12) RX_VK_EVICT_FREE_NOW=1: the images this pass let go are destroyed before it returns, not at the next
-    // present. The pass takes nothing recorded work may still read (last_value above), so the GPU is past every one of them,
-    // and the destruction is the one the next present would have made with the same rule (reap_dead, RX_VK_DEAD_HOLD as ever).
-    // The console's presents are seconds apart while a scene loads, and its memory is gone the moment an image is made:
-    // leaving Kokiri Forest the pass let go of 110 textures (253 MB) 3 ms before the title ended at its memory floor on a
-    // 16 MiB allocation, with those images still held (essai-lot20-1, 298.84 s). Unset or 0: as before. Read at the first pass
-    static const bool free_now = getenv("RX_VK_EVICT_FREE_NOW") && atoi(getenv("RX_VK_EVICT_FREE_NOW")) > 0;
-    if (free_now && n) {
-        uint64_t freed = 0;
-        bc_one_pass_views_reap(completed);   // (ps5 lot 61: before their images)
-        const size_t k = reap_dead(completed, hold, &freed);
-        static uint64_t passes, total_k, total_b;
-        total_k += k, total_b += freed, passes++;
-        if (passes <= 12 || (freed >> 20) >= 16 || passes % 100 == 0)
-            logf("vk: %zu evicted images destroyed by the pass that let them go (%llu MB), not at the next present "
-                 "(RX_VK_EVICT_FREE_NOW); so far %llu (%llu MB) in %llu passes", k, (unsigned long long)(freed >> 20),
-                 (unsigned long long)total_k, (unsigned long long)(total_b >> 20), (unsigned long long)passes);
     }
 }
 

@@ -438,8 +438,7 @@ void memory_replayed_through(uint64_t value);
 // (longshot) The recording being made, as vk_replay.cpp numbers them (Recording::part), and the newest of them in which
 // the GPU reads guest memory in place (a pool bound with no mirror, a mirror's dirty pages copied from guest memory, a
 // mirror made): a CPU read of GPU results that returned before such a part let the game write what that part still reads
-/// (mapped: a recording's part, which submit_recording puts on the recordings' timeline; false: a parallel replay's segment)
-void memory_recording_part(uint64_t part, bool mapped = true);
+void memory_recording_part(uint64_t part);
 uint64_t memory_in_place_part();
 /// (longshot) The buffer pools have VRAM mirrors (vk_memory.cpp mirror_on): the GPU reads the copies the replay makes of guest
 /// memory, not guest memory itself (but for a pool bound in place: memory_in_place_part)
@@ -452,6 +451,8 @@ bool memory_has_shadow(uint64_t guest, uint64_t n);
 /// A read of guest memory by the replay as the submission being recorded had it: the pages a kept capture holds from
 /// there (the game writes several submits ahead of the replay), the rest from guest memory. False when unreadable
 bool memory_read_as_submitted(uint64_t gpu, void* dst, uint64_t n);
+struct SubmittedRead { uint64_t gpu; void* dst; uint64_t n; };
+void memory_read_as_submitted_many(const SubmittedRead* reads, size_t count);   // (pools_mu once for all of them)
 bool pools_mirrored();   // (vk_memory.cpp mirror_on: the buffer pools have VRAM mirrors)
 bool memory_sparse_wait(VkSemaphoreSubmitInfo* w);   // (vk_memory.cpp, RX_VK_MIRROR_SPARSE: a submission's wait for the sparse binds; dev.present_mu held)
 VkResult memory_sparse_bind(const VkBindSparseInfo& si, bool idle, uint64_t* signaled);   // (vk_memory.cpp: a sparse texture's binds on that timeline; takes dev.present_mu)
@@ -474,29 +475,8 @@ void memory_stamp_gpu(uint64_t guest, uint64_t size);   // (a GPU write: memory_
 void memory_protect_gpu(uint64_t guest, uint64_t size);  // (RX_VK_PROTECT_BARE=1: pages a shader writes through a table pointer)
 /// (vk_replay.cpp) guest memory as the stream's place sees it: as submitted, the stream's uniform updates before it over it
 bool ub_read(uint64_t addr, void* dst, uint64_t n);
-/// (hookshot, ps5, 2026-11-15) The bytes an upload reads a texture's storage into (vk_texture.cpp's scratch: a whole 16 MB
-/// level where the texture shadow has a page of it). On the console a buffer of 1 MB or more is a block of direct memory of its
-/// own (hos_ps5_block), given back when the vector lets it go: from the host heap, each was a 32 MB block mapped for one
-/// upload, and the small allocations that landed in its other half kept it. Smaller ones, a block refused and every other
-/// platform: the heap, as std::allocator. RX_VK_SCRATCH_BLOCKS=0: the heap always (vk_memory.cpp)
-void* scratch_take(size_t bytes);
-void scratch_give(void* p, size_t bytes);
-template <class T>
-struct ScratchAlloc {
-    using value_type = T;
-    ScratchAlloc() = default;
-    template <class U>
-    ScratchAlloc(const ScratchAlloc<U>&) {}
-    T* allocate(size_t n) { return static_cast<T*>(scratch_take(n * sizeof(T))); }
-    void deallocate(T* p, size_t n) { scratch_give(p, n * sizeof(T)); }
-    template <class U>
-    bool operator==(const ScratchAlloc<U>&) const { return true; }
-    template <class U>
-    bool operator!=(const ScratchAlloc<U>&) const { return false; }
-};
-using ScratchBytes = std::vector<uint8_t, ScratchAlloc<uint8_t>>;
 /// [guest, guest + n) as of the submit being replayed: live itself, or scratch holding it with the kept pages over it
-const uint8_t* memory_as_submitted(uint64_t guest, const uint8_t* live, uint64_t n, ScratchBytes& scratch);
+const uint8_t* memory_as_submitted(uint64_t guest, const uint8_t* live, uint64_t n, std::vector<uint8_t>& scratch);
 void memory_drop_shadow(uint64_t guest, uint64_t size);   // (a write the capture did not take: the copies go)
 /// (EvilBoyce) the newest submission value whose write-back reaches into [guest, guest + size) (0: none ever); *ever set
 /// when any write-back ever did

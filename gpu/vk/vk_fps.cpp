@@ -10,6 +10,7 @@
 #include "vk_fps.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <mutex>
 
 #include "vk_draw.h"
@@ -18,6 +19,7 @@
 namespace mkwvk {
 
 std::atomic<int> fps_level_now{0};
+const bool fps_traced = getenv("RX_VK_FRAME_TRACE") && atoi(getenv("RX_VK_FRAME_TRACE"));
 int64_t gpu_time_ns();     // (vk_replay.cpp: the GPU's time in the timed recordings so far)
 int64_t slot_wait_ns();    // (and the replay's waits for a recording slot: inside the renderer's entries, on this thread)
 
@@ -43,6 +45,7 @@ thread_local int64_t rt_waited = 0, rt_waited_kind[fs::kRtParts];   // (in all, 
 
 std::mutex ring_mu;
 fs::Ring<fs::kRing> ring;
+fs::Frame last_frame;   // (the frame trace's: fps_last_frame, on the presenting thread)
 
 }   // namespace
 
@@ -100,7 +103,11 @@ fs::Frame fps_last_frame() {
 }
 
 void fps_presented() {
-    const int level = fps_level_now.load(std::memory_order_relaxed);
+    static const bool perf_ticked = perf_report_init();   // (the launcher's tick, read at the first present)
+    const bool perf = perf_ticked && perf_measure.load(std::memory_order_relaxed);   // (off again if unticked in play)
+    // (the frame trace measures as the Breakdown does, whatever the counter shows)
+    const int level = fps_traced ? std::max<int>(fps_level_now.load(std::memory_order_relaxed), fs::kBreakdown)
+                                 : fps_level_now.load(std::memory_order_relaxed);
     // (the last frame's state, for the next one: on the presenting thread only)
     static int64_t last_at = 0, last_render = 0, last_wait[fs::kParts] = {}, last_slept[2] = {}, last_gpu = 0, last_pipes = 0,
                    last_left = 0, last_slot = 0;
@@ -110,15 +117,15 @@ void fps_presented() {
     if (hold_gap.exchange(false, std::memory_order_acq_rel)) last_at = 0;   // (a hold in the background: no frame across it)
     {   // (the host times its sleeps only while the Breakdown shows: told when that changes)
         static int told = 0;
-        const int on = level >= fs::kBreakdown;
+        const int on = level >= fs::kBreakdown || perf;
         if (on != told && host->fps_timing) host->fps_timing(on), told = on;
     }
-    if (level < fs::kFrameTime) {
+    if (level < fs::kFrameTime && !perf) {
         last_at = 0, last_level = level;
         return;
     }
     const int64_t now = fps_clock();
-    const bool breakdown = level >= fs::kBreakdown;
+    const bool breakdown = level >= fs::kBreakdown || perf;
     int64_t slept[2] = {0, 0}, gpu = 0, pipes = 0, left = 0, slot = 0;
     double wait_ms = 0;   // (the draws' waits for a translation, in all: the performance summary's too)
     int64_t waits = 0;   // (how many draws waited; the perf summary's per-cause detail)
@@ -134,7 +141,7 @@ void fps_presented() {
         f.at_ns = now;
         const double ms = (now - last_at) / 1e6;
         f.ms = (float)ms;   // (the Breakdown's first frame: its time, without parts)
-        if (breakdown && last_level >= fs::kBreakdown) {   // (the parts from the Breakdown's first whole frame on)
+        if (breakdown && (last_level >= fs::kBreakdown || perf)) {   // (the parts from the Breakdown's first whole frame on)
             const auto d = [](int64_t a, int64_t b) { return std::max<int64_t>(a - b, 0) / 1e6; };
             // (the recording slots' waits are inside the renderer's entries, timed by the replay itself: moved to the GPU's)
             const double slots = d(slot, last_slot);
@@ -160,7 +167,8 @@ void fps_presented() {
         if (perf && f.ms > 0) perf_frame(f, wait_ms, waits);   // (two presents in the same clock tick: not a frame)
         {
             std::lock_guard lk(ring_mu);
-            ring.push(f);
+            last_frame = f;
+            if (f.ms > 0) ring.push(f);   // (two presents in the same clock tick: not a frame)
         }
     }
     last_at = now, last_level = level;

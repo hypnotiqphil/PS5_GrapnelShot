@@ -66,7 +66,6 @@
 #endif
 #include "vk_builtin_spv.h"   // (RX_VK_SHADER_DIR)
 #include "shaders/wb_diff_comp_spv.h"
-#include "vk_gputrail.h"   // (ps5: the GPU trail, RX_VK_GPU_TRAIL: imports made and given back, sparse binds, mirror copies)
 #include "shaders/late_fix_comp_spv.h"
 #include "vram_pressure.h"
 #ifndef LONGSHOT_ENV_H   // (env_on: the switches' one rule)
@@ -253,7 +252,7 @@ std::map<uint64_t, Pool>::node_type imported_take(std::map<uint64_t, Pool>::iter
 }
 #ifdef _WIN32
 struct SrwMutex {   // (a slim reader/writer lock: half std::mutex's cost, taken for every buffer a draw binds)
-    SRWLOCK l = SRWLOCK_INIT;   // (ps5: a futex word since 2026-11-10, host/posix/windows.h)
+    SRWLOCK l = SRWLOCK_INIT;
     void lock() { AcquireSRWLockExclusive(&l); }
     void unlock() { ReleaseSRWLockExclusive(&l); }
 };
@@ -410,13 +409,9 @@ bool import_dma_buf_pieces(uint64_t lo, uint64_t hi, uint64_t piece, Pool& p) {
         {   // (on the queue, as the sparse textures' binds: nothing uses the new buffer yet, so no wait for earlier work)
             std::lock_guard qk(dev.present_mu);
             queue_flush_locked();
-            gt_note_num_next(gt::SPARSE_BIND, 0);   // (the GPU trail: for the call written next)
-            const uint64_t trail = gt_submit(gt::E_SPARSE, nullptr, 0, 0, 0, 0, 0, 0, 0, true);
             res = vkQueueBindSparse(dev.queue, 1, &si, fence);
-            gt_back(trail, (int)res);
         }
         if (res == VK_SUCCESS) {
-            GtWait watched("a pool's sparse bind's fence", 0);
             res = vkWaitForFences(dev.device, 1, &fence, VK_TRUE, UINT64_MAX);
             vkResetFences(dev.device, 1, &fence);
         }
@@ -589,7 +584,6 @@ bool import_pool(uint64_t lo, uint64_t hi, Pool& p) {
 #ifdef __linux__
     if (import_dma_buf(lo, hi, p)) {
         t1 = t2 = t3 = t4 = clk::now();
-        gt_note_num(gt::IMPORT, bytes);
         return true;
     }
 #endif
@@ -657,7 +651,6 @@ bool import_pool(uint64_t lo, uint64_t hi, Pool& p) {
         destroy_import_buffer(p.buffer);
         if (allocated == VK_SUCCESS) vkFreeMemory(dev.device, p.memory, nullptr);
         p.buffer = VK_NULL_HANDLE, p.memory = VK_NULL_HANDLE;
-        gt_note_num(gt::IMPORT_REFUSED, bytes);
         import_remember_failure(lo, hi);
         return false;
     }
@@ -668,7 +661,6 @@ bool import_pool(uint64_t lo, uint64_t hi, Pool& p) {
         logf("vk: addr import %#llx..%#llx at gpu %#llx..%#llx", (unsigned long long)lo, (unsigned long long)hi,
              (unsigned long long)p.address, (unsigned long long)(p.address + (hi - lo)));
     t4 = clk::now();
-    gt_note_num(gt::IMPORT, bytes);   // (the GPU trail: with the next submit, whichever thread imported)
     return true;
 }
 
@@ -1405,7 +1397,10 @@ bool stage_get(Capture& c, size_t need) {   // (a block of at least need bytes i
         }
     }
     const size_t sz = (need + (1u << 20) - 1) & ~size_t((1u << 20) - 1);   // (rounded to 1 MB: blocks of near sizes fit each other)
-    c.stage.reset(new (std::nothrow) uint8_t[sz]);
+    {
+        const NewNothrow nothrow;   // (a refusal: no staging block, as before the new_handler, not its wait and stop)
+        c.stage.reset(new (std::nothrow) uint8_t[sz]);
+    }
     c.stage_bytes = c.stage ? sz : 0;
     return c.stage != nullptr;
 }
@@ -2113,57 +2108,16 @@ ShadowSlabs& shadow_slabs() {   // (shadow_mu; never destroyed: the shadow's ent
     return *s;
 }
 struct ShadowPage {
-    uint8_t* b = nullptr;                  // (its 4 KB: a slot of a block, or a heap allocation with RX_VK_SHADOW_BLOCKS=0)
-    uint32_t slot = ShadowSlabs::kNone;    // (the slot, in the blocks)
+    std::unique_ptr<uint8_t[]> b;
     uint64_t seq = 0;   // (the capture that took it)
-    std::unique_ptr<uint8_t[]> check;      // (RX_VK_SHADOW_VERIFY: the same bytes, the old way)
-    ShadowPage() = default;
-    ShadowPage(const ShadowPage&) = delete;
-    ShadowPage& operator=(const ShadowPage&) = delete;
-    ~ShadowPage() {   // (shadow_mu held: every erase of an entry is under it)
-        if (slot != ShadowSlabs::kNone) shadow_slabs().give(slot);
-        else delete[] b;
-    }
 };
-/// Room for page's copy in a new entry; false when there is none (no block could be made: the page is read from guest
-/// memory, as when the shadow is full). shadow_mu held
-bool shadow_page_make(ShadowPage& s, uint32_t page) {
-    if (shadow_blocks_on()) {
-        const uint32_t slot = shadow_slabs().take(page);
-        if (slot == ShadowSlabs::kNone) return false;
-        s.slot = slot, s.b = shadow_slabs().at(slot);
-    } else {
-        s.b = new uint8_t[4096];
-    }
-    if (shadow_verify_on()) s.check.reset(new uint8_t[4096]);
-    return true;
-}
 std::unordered_map<uint32_t, ShadowPage> shadow;   // guest page -> its 4 KB as the last capture taken had it
-/// (after a take: the block holding the fewest copies emptied into the others' room, RX_VK_SHADOW_MOVES pages a take at most,
-/// 128 by default; 0: never. shadow_mu held) The pages the game rewrites every frame are copied again at every take, into the
-/// lowest block with room; the ones it does not rewrite stay where they were put, and below 8,192 copies nothing sweeps them:
-/// without the moves, a few such pages could hold every block a scene's peak made
-void shadow_compact() {
-    static const uint32_t budget = getenv("RX_VK_SHADOW_MOVES") ? (uint32_t)std::max(0, atoi(getenv("RX_VK_SHADOW_MOVES"))) : 128u;
-    if (!budget) return;
-    shadow_slabs().compact(budget, [](uint32_t page, uint32_t, uint32_t to) {
-        auto it = shadow.find(page);
-        if (it == shadow.end()) return;   // (cannot be: a slot's owner is an entry)
-        it->second.slot = to;
-        it->second.b = shadow_slabs().at(to);
-    });
-}
 std::unordered_map<uint32_t, uint32_t> shadow_regions;   // (2 MB region -> its pages in the shadow)
 std::atomic<size_t> shadow_n{0};
 uint64_t shadow_seq = 0;   // (captures taken)
 // (256 MB: past it the pages no capture took in the last 64 go, the oldest first: those the game rewrites every frame
 // stay; if none can go, a page is read from guest memory as before)
-// (RX_VK_TEX_SHADOW_MB=<n>: the cap in MB; PS5 64, where it held 134 MiB of the heap when direct memory ran out)
-size_t shadow_max() {
-    constexpr size_t kDefaultMb = 256;   // (hookshot-ps5: heydemoura PR #49 has 64 on PS5; kept at 256 here, RX_VK_TEX_SHADOW_MB=64 tries it)
-    static const size_t pages = (getenv("RX_VK_TEX_SHADOW_MB") ? (size_t)atoi(getenv("RX_VK_TEX_SHADOW_MB")) : kDefaultMb) << 8;
-    return pages;
-}
+constexpr size_t kShadowMax = 65536;
 std::map<uint64_t, std::pair<uint64_t, uint64_t>> tex_spans;   // lo -> (hi, the present a texture was last uploaded from it)
 std::vector<std::pair<uint64_t, uint64_t>> tex_merged;          // (tex_spans merged; shadow_mu)
 bool tex_spans_changed = false;
@@ -2424,7 +2378,6 @@ bool overlay_off() {
     return off.load(std::memory_order_relaxed);
 }
 std::atomic<int64_t> st_overlaid{0}, st_differed{0};   // (pages read from the shadow; of them, ones guest memory had changed)
-std::atomic<int64_t> st_checked{0}, st_check_bad{0};   // (RX_VK_SHADOW_VERIFY: copies compared; of them, ones that differed)
 
 // ---- (hookshot, ps5, 2026-11-15) the uploads' scratch bytes: vk_internal.h's ScratchAlloc ----
 // (the console's blocks this hands out, to know them from heap allocations when they come back: a block refused, or the
@@ -2501,25 +2454,16 @@ const uint8_t* memory_as_submitted(uint64_t guest, const uint8_t* live, uint64_t
             }
             const uint64_t a = std::max(p << 12, guest), b = std::min((p + 1) << 12, guest + n);
             st_overlaid++;
-            if (std::memcmp(scratch.data() + (a - guest), it->second.b + (a - (p << 12)), b - a)) st_differed++;
-            std::memcpy(scratch.data() + (a - guest), it->second.b + (a - (p << 12)), b - a);
-            if (it->second.check) {   // (RX_VK_SHADOW_VERIFY: the block's copy against the one kept the old way)
-                st_checked++;
-                if (std::memcmp(it->second.b, it->second.check.get(), 4096)) st_check_bad++;
-            }
+            if (std::memcmp(scratch.data() + (a - guest), it->second.b.get() + (a - (p << 12)), b - a)) st_differed++;
+            std::memcpy(scratch.data() + (a - guest), it->second.b.get() + (a - (p << 12)), b - a);
         }
     }
     static std::atomic<int64_t> served{0};
-    if (any && served.fetch_add(1) % 2000 == 0) {
+    if (any && served.fetch_add(1) % 2000 == 0)
         logf("vk: texture storage read as submitted (%lld times; %lld pages from the copies, %lld of them rewritten in "
              "guest memory since their submit; %zu pages kept, %zu spans, %llu MB)", (long long)served.load(),
              (long long)st_overlaid.load(), (long long)st_differed.load(), shadow.size(), tex_spans.size(),
              (unsigned long long)(tex_merged_bytes >> 20));
-        if (shadow_verify_on())
-            logf("vk: texture shadow check (RX_VK_SHADOW_VERIFY): %lld copies read, %lld of them not the bytes kept the old way; "
-                 "%llu pages moved between blocks so far", (long long)st_checked.load(), (long long)st_check_bad.load(),
-                 (unsigned long long)(shadow_blocks_on() ? shadow_slabs().moves() : 0));
-    }
     return any ? scratch.data() : live;
 }
 
@@ -2674,8 +2618,8 @@ void wb_pages_note(uint64_t guest_lo, uint64_t guest_hi, uint64_t value, uint64_
     wb_ever.mark(guest_lo >> kPageShift, (guest_hi - 1) >> kPageShift);
     for (uint64_t p = guest_lo >> kPageShift; p <= (guest_hi - 1) >> kPageShift; p++) {
         wb_pages.set(p, value);
-        if (stored || !wb_parts.empty()) wb_parts.set(p, stored);
-        if (!part || in_place) wb_direct.set(p, value);
+        if (part || !wb_parts.empty()) wb_parts.set(p, part);
+        if (!part) wb_direct.set(p, value);
     }
     if (wb_writers_hook) wb_writers_hook(guest_lo, guest_hi, value, part);
 }
@@ -2688,13 +2632,11 @@ bool memory_writeback_ever(uint64_t guest, uint64_t size) {
 /// The newest write-back value of the range's pages (0: none; *ever: whether any page was ever written back). With part
 /// and whole: *part is the newest part that wrote any of them back from a mirror (0: none), *whole the newest value among
 /// the pages with no part (written in place: their whole submission is what a read waits for; 0: none)
-uint64_t memory_writeback_value(uint64_t guest, uint64_t size, bool* ever, uint64_t* part, uint64_t* whole,
-                                uint64_t* in_place_part) {
+uint64_t memory_writeback_value(uint64_t guest, uint64_t size, bool* ever, uint64_t* part, uint64_t* whole) {
     uint64_t v = 0;
     if (ever) *ever = false;
     if (part) *part = 0;
     if (whole) *whole = 0;
-    if (in_place_part) *in_place_part = 0;
     if (!size) return 0;
     if (wb_learn_fast_on() && !memory_writeback_ever(guest, size)) return 0;
     std::lock_guard lk(wb_pages_mu);
@@ -2891,14 +2833,12 @@ void copy_helper_main() {
     SetThreadDescription(GetCurrentThread(), L"mkw_vk capture copy");
     for (;;) {
         CopyPart w;
-        VK_CPU_MARK(1);   // (ps5, lot 40: HOOKSHOT_PS5_THREAD_TIMES; outside the helpers' lock)
         {
             std::unique_lock lk(copy_helpers.mu);
             copy_helpers.cv.wait(lk, [] { return !copy_helpers.parts.empty(); });
             w = copy_helpers.parts.front();
             copy_helpers.parts.pop_front();
         }
-        VK_CPU_MARK(0);
         copy_part(w);
         std::lock_guard lk(copy_helpers.mu);
         if (--*w.left == 0) copy_helpers.done.notify_all();
@@ -3236,7 +3176,7 @@ void note_in_place_read(bool outside = false) {
     while (seen < part && !mem_in_place_part.compare_exchange_weak(seen, part)) {}
 }
 } // namespace
-void memory_recording_part(uint64_t part, bool mapped) { mem_rec_part.store(part), mem_rec_part_mapped.store(mapped); }
+void memory_recording_part(uint64_t part) { mem_rec_part.store(part); }
 uint64_t memory_in_place_part() { return mem_in_place_part.load(); }
 
 // ---- (longshot) Who wrote a page the CPU reads back, as the replay records: RX_VK_READBACK_EARLY and RX_VK_LOG_RB_WRITERS ----
@@ -3422,23 +3362,6 @@ void memory_recording_value(uint64_t value, uint64_t completed) {
     mem_rec_value = value;
     if (value > mem_rec_high) mem_rec_high = value;
     if (completed > mem_completed) mem_completed = completed;
-}
-// (hookshot, ps5, 2026-11-15) A capture put back for the next one (spare, eight at most) keeps its page lists' capacity, the
-// largest capture's, for good: four lists of 4 bytes a page. Lists of more than RX_VK_CAPTURE_LIST_KEEP_KB (1024 KB, 262,144
-// pages, by default; 0: all kept, as before) are let go when it is put back. The take's 600th line after says what they hold
-uint64_t capture_list_keep() {
-    static const uint64_t v = (getenv("RX_VK_CAPTURE_LIST_KEEP_KB") ? (uint64_t)atoll(getenv("RX_VK_CAPTURE_LIST_KEEP_KB")) : 1024) << 10;
-    return v;
-}
-uint64_t capture_lists_bytes(const Capture& c) {
-    return (uint64_t)(c.pages.capacity() + c.copied.capacity() + c.slots.capacity() + c.late.capacity()) * sizeof(uint32_t);
-}
-uint64_t st_lists_let_go = 0;   // (cap_mu)
-void capture_lists_trim(Capture& c) {   // (cap_mu held)
-    const uint64_t keep = capture_list_keep();
-    if (!keep) return;
-    for (std::vector<uint32_t>* v : {&c.pages, &c.copied, &c.slots, &c.late})
-        if (v->capacity() * sizeof(uint32_t) > keep) std::vector<uint32_t>().swap(*v), st_lists_let_go++;
 }
 /// (longshot, RX_VK_FRAME_TRACE) The time the replay has waited for the GPU in take_capture, for the pages a submission still
 /// on the GPU writes back: part of the trace's memsync_ms, and the part that is a wait. Frames of 36-201 ms of memory sync in a
@@ -4444,7 +4367,7 @@ bool take_capture(std::unique_ptr<Capture> c, uint64_t value, uint64_t completed
                     shadow_erase(p);
                     continue;
                 }
-                if (shadow_n.load(std::memory_order_relaxed) >= shadow_max() && !shadow.count(p)) {
+                if (shadow_n.load(std::memory_order_relaxed) >= kShadowMax && !shadow.count(p)) {
                     if (swept) break;
                     swept = true;
                     for (auto it = shadow.begin(); it != shadow.end();) {
@@ -4454,26 +4377,19 @@ bool take_capture(std::unique_ptr<Capture> c, uint64_t value, uint64_t completed
                         it = shadow.erase(it);
                         shadow_n--;
                     }
-                    if (shadow_n.load(std::memory_order_relaxed) >= shadow_max()) break;
+                    if (shadow_n.load(std::memory_order_relaxed) >= kShadowMax) break;
                 }
                 ShadowPage& slot = shadow[p];
                 if (!slot.b) {
-                    if (!shadow_page_make(slot, p)) {   // (no block could be made: read from guest memory, as when full)
-                        shadow.erase(p);
-                        break;
-                    }
+                    slot.b.reset(new uint8_t[4096]);
                     shadow_regions[p >> 9]++;
                     shadow_n++;
                 }
                 slot.seq = shadow_seq;
                 // (the staging, ordinary RAM, when it holds the page; else the capture buffer, maybe write-combined)
                 const int32_t sx = c->sidx.empty() ? -1 : c->sidx[c->slots[i]];
-                const uint8_t* const from = sx >= 0 ? (const uint8_t*)c->stage.get() + (uint64_t)sx * 4096
-                                                    : (const uint8_t*)c->map + (uint64_t)c->slots[i] * 4096;
-                if (sx >= 0) from_stage++;
-                else from_map++;
-                pairs.push_back({slot.b, from});   // (slot.b: a slot of a shadow block, or its own 4 KB with RX_VK_SHADOW_BLOCKS=0)
-                if (slot.check) pairs.push_back({slot.check.get(), from});   // (RX_VK_SHADOW_VERIFY: the same bytes, the old way)
+                if (sx >= 0) pairs.push_back({slot.b.get(), (const uint8_t*)c->stage.get() + (uint64_t)sx * 4096}), from_stage++;
+                else pairs.push_back({slot.b.get(), (const uint8_t*)c->map + (uint64_t)c->slots[i] * 4096}), from_map++;
             }
             // (shadow_mu still held: no slot taken here goes before its copy; the sweep above drops only older ones)
             if (!pairs.empty()) copy_pairs(pairs.data(), (int64_t)pairs.size());
@@ -4486,17 +4402,6 @@ bool take_capture(std::unique_ptr<Capture> c, uint64_t value, uint64_t completed
             }
             for (; i < c->copied.size(); i++)   // (the shadow full: the copied pages not replaced lose their old copies)
                 if (in_tex.in((uint64_t)c->copied[i] << 12)) shadow_erase(c->copied[i]);
-        }
-        if (shadow_blocks_on()) {   // (the blocks kept packed, after copy_pairs above wrote into them; what they hold, every 600 takes)
-            shadow_compact();
-            if (shadow_seq % 600 == 0) {
-                const ShadowSlabs& s = shadow_slabs();
-                logf("vk: texture shadow blocks: %llu copies (%llu MB) in %u blocks of 4 MB (%llu MB, peak %llu); %llu blocks made, "
-                     "%llu given back, %llu refused; %llu copies moved", (unsigned long long)s.pages(),
-                     (unsigned long long)(s.pages() >> 8), s.blocks(), (unsigned long long)(s.bytes() >> 20),
-                     (unsigned long long)(s.peak_bytes() >> 20), (unsigned long long)s.made(), (unsigned long long)s.given_back(),
-                     (unsigned long long)s.refused(), (unsigned long long)s.moves());
-            }
         }
     }
     const auto tk1 = std::chrono::steady_clock::now();
@@ -4520,14 +4425,9 @@ bool take_capture(std::unique_ptr<Capture> c, uint64_t value, uint64_t completed
     cap_view_bump();
     stage_put(*c);   // (the shadow's copies from it are done: copy_pairs returned)
     if (c->map) cap_buf_free(c->buffer, c->alloc, c->map, c->bsize), c->buffer = VK_NULL_HANDLE, c->map = nullptr;
-    static uint64_t st_pages_max;   // (the largest capture of the last 600 takes, in pages written)
-    st_pages_max = std::max<uint64_t>(st_pages_max, c->pages.size());
     {
         std::lock_guard lk(cap_mu);
-        if (spare.size() < 8) {
-            capture_lists_trim(*c);
-            spare.push_back(std::move(c));
-        }
+        if (spare.size() < 8) spare.push_back(std::move(c));
     }
     {   // (every 600 takes: where a take's time went)
         const auto tk2 = std::chrono::steady_clock::now();
@@ -4541,18 +4441,6 @@ bool take_capture(std::unique_ptr<Capture> c, uint64_t value, uint64_t completed
                  cap_bufs.size(), (unsigned long long)(cap_bytes >> 20), cap_free.size(), shadow_n.load(std::memory_order_relaxed),
                  (unsigned long long)(shadow_n.load(std::memory_order_relaxed) >> 8));
             st_tk_all = st_tk_stamp = st_tk_copy = st_tk_late = st_tk_lock = 0, st_tk_late_n = 0;
-            uint64_t spare_bytes = 0;
-            size_t spares = 0, queued = 0;
-            uint64_t let_go = 0;
-            {
-                std::lock_guard lk(cap_mu);
-                for (const auto& s : spare) spare_bytes += capture_lists_bytes(*s);
-                spares = spare.size(), queued = captures.size(), let_go = st_lists_let_go;
-            }
-            logf("vk: the captures' page lists: %zu put back hold %llu KB, %zu waiting; the largest of the last 600 takes %llu pages; "
-                 "%llu lists let go (RX_VK_CAPTURE_LIST_KEEP_KB)", spares, (unsigned long long)(spare_bytes >> 10), queued,
-                 (unsigned long long)st_pages_max, (unsigned long long)let_go);
-            st_pages_max = 0;
             if (late_defer_on()) {   // (and the late pages left to their reads; a copy no read came for, gone with its capture)
                 std::erase_if(late_defer, [](const auto& kv) { return !cap_bufs.count(kv.second.gen); });
                 logf("vk: late pages left to their reads (600 takes): %lld pages in %lld takes (%lld kept with their capture), %lld "
@@ -4767,7 +4655,6 @@ void bg_drain() {
     for (auto& [lo, p] : ready) {
         auto imp = imported.find(lo);
         if (imp != imported.end() && imp->second.hi >= p.hi) {
-            gt_note_num(gt::IMPORT_BACK, p.hi - p.lo);
             destroy_import_buffer(p.buffer);
             vkFreeMemory(dev.device, p.memory, nullptr);
             for (VkDeviceMemory m : p.pieces) vkFreeMemory(dev.device, m, nullptr);
@@ -4786,7 +4673,6 @@ void bg_drain() {
         }
         if (overlap) {
             st_prefetch_dropped++;
-            gt_note_num(gt::IMPORT_BACK, p.hi - p.lo);
             destroy_import_buffer(p.buffer);
             vkFreeMemory(dev.device, p.memory, nullptr);
             for (VkDeviceMemory m : p.pieces) vkFreeMemory(dev.device, m, nullptr);
@@ -6017,7 +5903,6 @@ void mirror_sync(Pool& p) {
     vkCmdCopyBuffer(upload_command_buffer(), p.buffer, p.mirror, (uint32_t)runs.size(), runs.data());
     shadow_sync_copy(upload_command_buffer(), p.buffer, p, runs);
     for (const VkBufferCopy& r : runs) st_sync_bytes += (int64_t)r.size, gp.bytes += r.size;
-    gt_note_num(gt::MIRROR_SYNC, gp.bytes);
     st_sync_copies += (int64_t)runs.size();
 }
 
@@ -6711,10 +6596,7 @@ void note_direct_write(Pool& p, uint64_t off, uint64_t size) {   // (pools_mu he
     p.direct_write_epoch = mirror_epoch;
     early_in_place_write(p.lo + off, p.lo + std::min(off + size, p.hi - p.lo), mem_rec_value);   // (RX_VK_READBACK_EARLY)
     if (size <= (1u << 20))   // (EvilBoyce: GPU results written in place; small ones: the readbacks are)
-        // (ps5-overlap: its part only while a recording's part is open (mirror_upload); one bound outside belongs to no
-        // part begun yet, and keeps the whole submission's wait)
-        wb_pages_note(p.lo + off, p.lo + std::min(off + size, p.hi - p.lo), mem_rec_value,
-                      readback_in_place_part_on() && mirror_upload && mem_rec_part_mapped.load() ? mem_rec_part.load() : 0, true);
+        wb_pages_note(p.lo + off, p.lo + std::min(off + size, p.hi - p.lo), mem_rec_value, 0);
 }
 
 BufferRef gpu_buffer_bind(uint64_t gpu, uint64_t size, bool written) {
@@ -6914,7 +6796,6 @@ void reap_mirrors() {   // (pools_mu held)
         dead_mirrors.pop_front();
     }
     while (!dead_imports.empty() && dead_imports.front().value <= mem_completed) {
-        gt_note_num(gt::IMPORT_BACK, dead_imports.front().bytes);
         destroy_import_buffer(dead_imports.front().buffer);
         vkFreeMemory(dev.device, dead_imports.front().memory, nullptr);
         for (VkDeviceMemory m : dead_imports.front().pieces) vkFreeMemory(dev.device, m, nullptr);
@@ -8995,7 +8876,6 @@ void memory_end_submission(VkCommandBuffer cmd, uint64_t part) {
             checkpoint_mark(cmd, p->lo, 'b');
             uint64_t run_bytes = 0;
             for (const VkBufferCopy& r : runs) run_bytes += r.size;
-            gt_note_num(gt::WRITE_BACK, run_bytes);
             if (diff && !p->shadow && (run_bytes >= (256u << 10) || late_shadow_wanted(p->lo))) {   // (or one the late pages' fix wants)
                 // (a pool whose write-back is worth one, as VRAM allows; wanted stays after VRAM takes it, for shadows_check_room)
                 p->shadow_wanted = true;

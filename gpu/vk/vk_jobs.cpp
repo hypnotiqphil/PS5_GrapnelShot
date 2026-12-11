@@ -2,7 +2,6 @@
 // virtual cores, and the replay thread is one of the busiest.
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <exception>
 #include <condition_variable>
 #include <deque>
@@ -69,7 +68,6 @@ void worker() {
     ub_thread_off();
     for (;;) {
         std::function<void()> fn;
-        VK_CPU_MARK(1);   // (ps5, lot 40: HOOKSHOT_PS5_THREAD_TIMES; outside the queue's lock)
         {
             std::unique_lock lk(mu);
             work_cv.wait(lk, [] { return !queue.empty() || !late.empty(); });
@@ -133,7 +131,7 @@ void jobs_push_serial(std::function<void()> fn, std::function<void()> on_failure
     std::lock_guard lk(smu);
     if (!sstarted) {
         sstarted = true;
-        CompileThread([] {
+        std::thread([] {
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
             SetThreadDescription(GetCurrentThread(), L"mkw_vk serial builds");
 #ifdef TRACY_ENABLE
@@ -142,7 +140,6 @@ void jobs_push_serial(std::function<void()> fn, std::function<void()> on_failure
             ub_thread_off();
             for (;;) {
                 std::function<void()> fn;
-                VK_CPU_MARK(1);
                 {
                     std::unique_lock lk(smu);
                     scv.wait(lk, [] { return !sq.empty() || !sq_first.empty(); });
@@ -181,7 +178,7 @@ bool jobs_wait(const std::atomic<bool>& flag) {
 #endif
     bool ran = false;
     for (std::deque<Entry>* q : {&queue, &late}) {   // (a late job a draw waits for after all: run here too)
-        if (!steal || ran || flag.load(std::memory_order_acquire)) break;
+        if (!steal || ran || flag.load(std::memory_order_acquire)) break;   // (steal: false only on the console, above)
         for (auto it = q->begin(); it != q->end(); ++it)
             if (it->flag == &flag) {
                 std::function<void()> fn = std::move(it->fn);
@@ -219,22 +216,10 @@ bool jobs_hurry(const std::atomic<bool>& flag) {
         }
     return false;
 }
-// Waits at most ms for flag, without running a queued job on this thread. (ps5, 2026-11-12) The job is not run here: a build
-// the waiting thread took could not be left when the time is up (the driver compiled one pipeline for up to 2.7 s on the
-// console). Still queued, it goes to the front instead, so the next free worker takes it
 bool jobs_wait_for(const std::atomic<bool>& flag, double ms) {
-    std::unique_lock lk(mu);
     if (flag.load(std::memory_order_acquire)) return true;
-    for (auto it = queue.begin(); it != queue.end(); ++it)
-        if (it->flag == &flag) {
-            if (it != queue.begin()) {
-                Entry e = std::move(*it);
-                queue.erase(it);
-                queue.push_front(std::move(e));
-            }
-            break;
-        }
     if (ms <= 0) return false;
+    std::unique_lock lk(mu);
     return done_cv.wait_for(lk, std::chrono::duration<double, std::milli>(ms),
                             [&] { return flag.load(std::memory_order_acquire); });
 }

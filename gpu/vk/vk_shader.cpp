@@ -789,7 +789,7 @@ Shader::HostTranslateInfo host_info() {
 }
 
 /// The pools a translation's IR lives in, with small block chunks (the default chunk of 8192 IR::Blocks of 8 KB each
-/// committed 68 MB a stage). (ps5: the 32 the console took since 2026-11-10, e0e88b0: its heap maps a chunk whole)
+/// committed 68 MB a stage)
 struct Pools {
     Shader::ObjectPool<Shader::IR::Inst> insts{8192};
     Shader::ObjectPool<Shader::IR::Block> blocks{32};
@@ -1273,6 +1273,7 @@ std::atomic<int64_t> st_translated, st_failed, st_translate_ns;
 // were counted nowhere
 constexpr int64_t kFailNamed = 30;
 std::atomic<int64_t> st_left_out, st_not_translated, st_mesh_not_translated, st_stage_failed;
+std::atomic<int64_t> st_translate_wait_ns;   // (the translations a draw waited for, program_pick: the performance summary's hitches)
 
 } // namespace
 
@@ -2991,6 +2992,9 @@ void shader_fail_lines() {
 }
 double shader_translate_ms() {
     return st_translate_ns.load() / 1e6;
+}
+double shader_translate_wait_ms() {
+    return st_translate_wait_ns.load() / 1e6;
 }
 
 void program_released(const nvn_prog* p) {

@@ -67,6 +67,7 @@
 #endif
 
 #include "vk_loader.h"
+#include "vk_new.h"   // (NewNothrow: the ring's and the arena's nothrow new keep their null at the commit limit)
 #if __has_include("longshot_env.h")
 #include "longshot_env.h"   // (env_on: the switches' one rule; the checks paste it ahead of this file themselves)
 #endif
@@ -126,7 +127,6 @@ inline const char* op_name(uint32_t op) {
 #define RX_REC_NAME(f) #f,
         RX_REC_CALLS(RX_REC_NAME, RX_REC_NAME)
 #undef RX_REC_NAME
-        "vkEndCommandBuffer (deferred)",
     };
     return op < OP_COUNT ? names[op] : op == OP_PART ? "a part's end and submit"
          : op == OP_UPDATE_SET ? "descriptor set template update+bind"
@@ -328,7 +328,11 @@ struct Arena {
             }
             const size_t cap = n + align > kChunk ? n + align : kChunk;
             if (nchunks == kMaxChunks || cap > g_hard_budget || capacity > g_hard_budget - cap) return nullptr;
-            void* p = ::operator new(cap, std::align_val_t(64), std::nothrow);
+            void* p;
+            {
+                const NewNothrow nothrow;   // (a refusal: the null below at once, not the new_handler's wait and stop)
+                p = ::operator new(cap, std::align_val_t(64), std::nothrow);
+            }
             if (!p) return nullptr;
             chunks[nchunks++] = {static_cast<uint8_t*>(p), cap};
             capacity += cap;
@@ -697,7 +701,10 @@ inline bool Recorder::start() {   // (the producer, its first packet)
     if (!base) {
         size_t c = 4096;
         while (c < g_ring_bytes && c < (size_t(1) << 30)) c <<= 1;
-        base = static_cast<uint8_t*>(::operator new(c, std::align_val_t(64), std::nothrow));
+        {
+            const NewNothrow nothrow;   // (a refusal: every call made directly, below, not the new_handler's wait and stop)
+            base = static_cast<uint8_t*>(::operator new(c, std::align_val_t(64), std::nothrow));
+        }
         if (!base) {
             broken.store(true);
             ::mkwvk::logf("vk: RX_VK_RECORDER=thread: no memory for the recorder's ring (%zu KB): every call made directly", c >> 10);
@@ -1219,12 +1226,6 @@ inline void boundary(Bound k) {
         else if (t_own_slot && own_slot_call(k)) return;   // (RX_VK_RECORDER_OWN: a slot's own resets, OwnSlot)
         else if (t_retired && retired_call(k)) return;   // (a pooled target's destroys, the recorder past its mark: Retired)
         else if (Recorder* g = t_prod) g->wait_idle(k);
-        // (longshot, PS5 2026-11-18) a thread without the replay lock too: a pipeline-build worker's vkDestroyPipeline of the
-        // quick build its full one replaces, while the replay held a packet that binds it, freed the pipeline before the
-        // recorder ran the bind; the driver read its shader address from freed memory and the GPU fetched instructions at
-        // 0xead028000 (SQC Inst fault, the title ended on entering an area). It waits until the recorder has run what was
-        // published when it came, as a direct call on the replay thread would have been made after those binds
-        else g_rec.foreign_wait();
     }
 }
 
@@ -2047,22 +2048,5 @@ RX_REC_PACKER void pk_vkCmdSetCheckpointNV(VkCommandBuffer cb, const void* marke
     e.emit(OP_vkCmdSetCheckpointNV, [=] { ::vkx::vkCmdSetCheckpointNV(cb, marker); }, [&] { ::vkx::vkCmdSetCheckpointNV(cb, marker); });
 }
 inline constexpr auto& rx_vkCmdSetCheckpointNV = Route<::vkx::vkCmdSetCheckpointNV, pk_vkCmdSetCheckpointNV>::call;
-
-/// (THREAD, ps5-overlap, RX_VK_RECORDER_END=1) vkEndCommandBuffer of a recording's own command buffers at its submit
-/// (vk_replay.cpp submit_recording), as a packet the recorder runs after the commands before it, not a wait for the ring. On PS5
-/// the replay waited for the recorder at each part's ends 5,476 times in 10 s, 301 ms of the 423 it waited in all. What needs
-/// the end done waits for the ring anyway: the submit (vkQueueSubmit2, a boundary, on the producer or on a thread flushing a
-/// held batch, foreign_wait), and a reset of the command buffer's pool (a boundary; with RX_VK_RECORDER_OWN, slot_begin checks
-/// the recorder is past the slot's last end, rec_end_pos taken after this packet). Off, or the mode not THREAD: the boundary
-/// and the call, as the vk_work.h macro makes them. The end's result was never looked at
-inline void end_deferred(VkCommandBuffer cb) {
-    const auto direct = [&] {
-        boundary(B_vkEndCommandBuffer);
-        ::vkx::vkEndCommandBuffer(cb);
-    };
-    if (!g_end_deferred || mode() != THREAD || !t_prod) return direct();   // (not the ring's producer: as before)
-    Enc e;
-    e.emit(OP_END_DEFERRED, [=] { ::vkx::vkEndCommandBuffer(cb); }, direct);
-}
 
 } // namespace mkwvk::rec

@@ -586,7 +586,8 @@ void make_uniform_layout() {
     g.slot_pyramid = round_up(sizeof(PyramidConstants));
     g.slot_of = round_up(sizeof(OfConstants));
     g.slot_of_spd = round_up(sizeof(OfSpdConstants));
-    g.frame_stride = g.slot_fi + 2 * g.slot_pyramid + (kOfLevels + 1) * g.slot_of + g.slot_of_spd;
+    // (a cbFI for each made frame: they differ in its interpolation_t)
+    g.frame_stride = kMaxMade * g.slot_fi + 2 * g.slot_pyramid + (kOfLevels + 1) * g.slot_of + g.slot_of_spd;
 }
 
 /// Records one pass: its descriptors pushed at the binding numbers its GLSL fixes them to, then the
@@ -757,7 +758,7 @@ bool optical_flow_half_res(uint32_t width, uint32_t height, bool integrated) {
 }
 
 bool prepare(uint32_t width, uint32_t height, uint32_t render_width, uint32_t render_height,
-             VkFormat present_format) {
+             VkFormat present_format, uint32_t made_frames) {
     if (!capable() || g.failed) return false;
     if (!width || !height || !render_width || !render_height) return false;
     if (present_format == VK_FORMAT_UNDEFINED) return false;
@@ -875,9 +876,9 @@ bool prepare(uint32_t width, uint32_t height, uint32_t render_width, uint32_t re
                               pyramid_h, pyramid_levels);
     made = made && make_image(g.fi_previous_source, present_format, uw, uh);
     made = made && make_image(g.fi_distortion_field, VK_FORMAT_R8G8_UNORM, 1, 1);
-    for (uint32_t i = 0; i < n && made; i++)
-        made = made && make_image(g.made[i], present_format, uw, uh);
-    for (uint32_t i = n; i < kMaxMade; i++) drop_image(g.made[i]);
+    // (the made frames of the size before: made again at this one, as many as asked, by ensure_made below)
+    for (Image& t : g.made) drop_image(t);
+    g.ready = g.general = 0;
     if (!made) {
         g.failed = true;
         for (Image* t : all_images()) drop_image(*t);
@@ -889,7 +890,7 @@ bool prepare(uint32_t width, uint32_t height, uint32_t render_width, uint32_t re
     g.width = uw, g.height = uh, g.render_width = rw, g.render_height = rh;
     g.of_half_res = half_res, g.of_width = of_w, g.of_height = of_h, g.of_levels = of_levels;
     g.present_format = present_format;
-    g.ready = n;
+    g.sized = true;
     g.in_general = false;
     g.render_in_general = false;
     g.first_frame = true;
@@ -901,23 +902,23 @@ bool prepare(uint32_t width, uint32_t height, uint32_t render_width, uint32_t re
     return ensure_made(made_frames);
 }
 
-bool generate(VkCommandBuffer cmd, const Inputs& in) {
+uint32_t generate(VkCommandBuffer cmd, const Inputs& in, const float* times, uint32_t count) {
     free_dead();
-    if (!frames_wanted()) return false;
-    if (!in.color || !in.color_image || !in.depth || !in.motion) return false;
-    if (in.color_format == VK_FORMAT_UNDEFINED) return false;
-    if (!in.width || !in.height || !in.render_width || !in.render_height) return false;
-    if (!(in.camera.device_to_view_depth[1] > 0.0f)) return false;   // (no camera: vk_fsr3_inputs.cpp)
+    if (!frames_wanted()) return 0;
+    if (!in.color || !in.color_image || !in.depth || !in.motion) return 0;
+    if (in.color_format == VK_FORMAT_UNDEFINED) return 0;
+    if (!in.width || !in.height || !in.render_width || !in.render_height) return 0;
+    if (!(in.camera.device_to_view_depth[1] > 0.0f)) return 0;   // (no camera: vk_fsr3_inputs.cpp)
+    if (count && !times) return 0;
     if (in.native_pq && (!std::isfinite(in.max_luminance) || in.max_luminance <= 0.0f || in.max_luminance > 10000.0f))
-        return false;
-    if (!prepare(in.width, in.height, in.render_width, in.render_height, in.color_format))
-        return false;
-
-    Image& out = g.made[0];
-    if (!out.image) return false;
+        return 0;
+    // (at least one made frame's image even for a set with none: the history below is kept for the next set either way)
+    if (!prepare(in.width, in.height, in.render_width, in.render_height, in.color_format, std::max(1u, count)))
+        return 0;
+    count = std::min(count, g.ready);   // (as many as could be made: ensure_made)
 
     const UniformUpload uniforms = uniform_upload(g.frame_stride);
-    if (!uniforms.binding) return false;
+    if (!uniforms.binding) return 0;
 
     // Everything this backend owns starts UNDEFINED and lives in GENERAL from here on, as the rest
     // of this renderer's compute resources do. A made frame's image made since (a set asked for more) is taken there alone.
@@ -959,7 +960,7 @@ bool generate(VkCommandBuffer cmd, const Inputs& in) {
         for (const Image* t : all)
             if (t->image)
                 vkCmdClearColorImage(cmd, t->image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &ALL_LEVELS);
-        vkCmdFillBuffer(cmd, g.counters, 0, kCountersBytes, 0);
+        if (all_of_them) vkCmdFillBuffer(cmd, g.counters, 0, kCountersBytes, 0);
         memory_barrier(cmd, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                        VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
@@ -1017,6 +1018,7 @@ bool generate(VkCommandBuffer cmd, const Inputs& in) {
     k.jitter[0] = in.jitter[0], k.jitter[1] = in.jitter[1];
     k.motion_vector_scale[0] = in.motion_scale[0] / (float)rw;
     k.motion_vector_scale[1] = in.motion_scale[1] / (float)rh;
+    k.interpolation_t = 0.5f;   // (each made frame's own below; a set with none: AMD's midpoint, for the setup on a reset)
 
     // The two inpainting pyramids downsample different rectangles -- the game vector field's is at
     // the render size and the frame's is at the display size -- so each gets its own block.
@@ -1058,12 +1060,17 @@ bool generate(VkCommandBuffer cmd, const Inputs& in) {
     // This evaluation owns its constants until its recording has completed.
     const VkDeviceSize base = uniforms.binding.offset;
     uint8_t* const mapped = uniforms.mapped;
-    const VkDeviceSize at_fi = 0;
-    const VkDeviceSize at_game_pyramid = at_fi + g.slot_fi;
+    const VkDeviceSize at_fi = 0;   // (made frame i's cbFI at at_fi + i * slot_fi: make_uniform_layout)
+    const VkDeviceSize at_game_pyramid = at_fi + kMaxMade * g.slot_fi;
     const VkDeviceSize at_frame_pyramid = at_game_pyramid + g.slot_pyramid;
     const VkDeviceSize at_of = at_frame_pyramid + g.slot_pyramid;
     const VkDeviceSize at_of_spd = at_of + (kOfLevels + 1) * g.slot_of;
-    memcpy(mapped + at_fi, &k, sizeof k);
+    for (uint32_t i = 0; i < std::max(1u, count); i++) {
+        Constants made = k;
+        // (its place between the two frames; the ends are the game's own frames, not made ones)
+        if (i < count) made.interpolation_t = std::clamp(times[i], 0.01f, 0.99f);
+        memcpy(mapped + at_fi + (VkDeviceSize)i * g.slot_fi, &made, sizeof made);
+    }
     memcpy(mapped + at_game_pyramid, &game_pyramid, sizeof game_pyramid);
     memcpy(mapped + at_frame_pyramid, &frame_pyramid, sizeof frame_pyramid);
     memcpy(mapped + at_of, &of, sizeof of);   // (slot 0: prepare_luma / luminance_pyramid / scd at full uw x uh)
@@ -1080,6 +1087,10 @@ bool generate(VkCommandBuffer cmd, const Inputs& in) {
     flush_mapped_range(uniforms.memory, uniforms.binding.offset, uniforms.binding.size);
 
     const Resource cb_fi{VK_NULL_HANDLE, uniforms.binding.buffer, base + at_fi, g.slot_fi};
+    // (made frame i's block; the passes once a game frame take the first's, cb_fi: the blocks differ only in t)
+    const auto cb_fi_of = [&](uint32_t made) {
+        return Resource{VK_NULL_HANDLE, uniforms.binding.buffer, base + at_fi + (VkDeviceSize)made * g.slot_fi, g.slot_fi};
+    };
     const Resource cb_game_pyramid{VK_NULL_HANDLE, uniforms.binding.buffer, base + at_game_pyramid,
                                    g.slot_pyramid};
     const Resource cb_frame_pyramid{VK_NULL_HANDLE, uniforms.binding.buffer, base + at_frame_pyramid,
@@ -1104,8 +1115,8 @@ bool generate(VkCommandBuffer cmd, const Inputs& in) {
     }
     // The nearest-depth scratch is cleared every frame, to zero because the depth is reversed and
     // the SDK clears it to the far value, which under a reversed depth is zero.
+    // (the made frame's estimated depth too, once a made frame: below)
     clear_images(cmd, {&g.fi_reconstructed_depth_previous});
-    if (!reset) clear_images(cmd, {&g.fi_reconstructed_depth_interpolated});
     if (reset) {
         // A cut, a load or a resize: every history the flow and the scene-change detector carry
         // belongs to a scene that is gone, and the SDK clears exactly this set.
@@ -1240,21 +1251,21 @@ bool generate(VkCommandBuffer cmd, const Inputs& in) {
         {
             const Resource res[]{tex(g.fi_dilated_motion_vectors), tex(g.fi_dilated_depth), color,
                                  tex(g.fi_distortion_field),
-                                 tex(g.fi_reconstructed_depth_interpolated), cb_fi};
+                                 tex(g.fi_reconstructed_depth_interpolated), cb};
             record_pass(cmd, P_FI_RECONSTRUCT_PREVIOUS_DEPTH, res, 6, render_x, render_y);
         }
         {
             const Resource res[]{tex(g.fi_dilated_motion_vectors), tex(g.fi_dilated_depth),
                                  tex(g.fi_previous_source),        color,
                                  tex(g.fi_distortion_field),       tex(g.fi_game_mv_x),
-                                 tex(g.fi_game_mv_y),              cb_fi};
+                                 tex(g.fi_game_mv_y),              cb};
             record_pass(cmd, P_FI_GAME_MOTION_VECTOR_FIELD, res, 8, render_x, render_y);
         }
         {
             const Resource res[]{tex(g.fi_game_mv_x), tex(g.fi_game_mv_y), counters,
                                  pyramid(0),  pyramid(1),  pyramid(2),  pyramid(3),  pyramid(4),
                                  pyramid(5),  pyramid(6),  pyramid(7),  pyramid(8),  pyramid(9),
-                                 pyramid(10), pyramid(11), pyramid(12), cb_fi, cb_game_pyramid};
+                                 pyramid(10), pyramid(11), pyramid(12), cb, cb_game_pyramid};
             record_pass(cmd, P_FI_GAME_VECTOR_FIELD_PYRAMID, res, 18, game_groups[0],
                         game_groups[1]);
         }
@@ -1262,7 +1273,7 @@ bool generate(VkCommandBuffer cmd, const Inputs& in) {
             const Resource res[]{tex(g.of_vector),           tex(g.of_confidence),
                                  tex(g.fi_dilated_depth),    tex(g.fi_previous_source),
                                  color,                      tex(g.fi_of_mv_x),
-                                 tex(g.fi_of_mv_y),          cb_fi};
+                                 tex(g.fi_of_mv_y),          cb};
             record_pass(cmd, P_FI_OPTICAL_FLOW_VECTOR_FIELD, res, 8, flow_x, flow_y);
         }
         {
@@ -1274,7 +1285,7 @@ bool generate(VkCommandBuffer cmd, const Inputs& in) {
                                  tex(g.fi_inpainting_pyramid),
                                  tex(g.fi_distortion_field),
                                  tex(g.fi_disocclusion_mask),
-                                 cb_fi};
+                                 cb};
             record_pass(cmd, P_FI_DISOCCLUSION_MASK, res, 9, render_x, render_y);
         }
         {   // The frame itself. Where it could not decide a colour it leaves the alpha low, and the two
@@ -1324,10 +1335,10 @@ bool generate(VkCommandBuffer cmd, const Inputs& in) {
     // the interpolation wrote is the current frame over a previous frame that is not there yet.
     // Everything above still ran, which is what gives the next frame its luma pair and its previous
     // source; this one is refused, and the caller's own colour interpolation takes it.
-    return !reset;
+    return reset ? 0u : count;
 }
 
-VkImage made_image() { return g.ready ? g.made[0].image : VK_NULL_HANDLE; }
+VkImage made_image(uint32_t i) { return i < g.ready ? g.made[i].image : VK_NULL_HANDLE; }
 
 void reset() { g.first_frame = true; }
 

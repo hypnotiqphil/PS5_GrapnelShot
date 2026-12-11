@@ -30,24 +30,6 @@ static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 #define UNLOCK() pthread_mutex_unlock(&lock)
 #endif
 
-/* (the switches of longshot a4c77174, read as its env_on reads them: unset, empty, 0, false, off or no, any case, spaces around
-   it not counted, is off; any other value is on. This branch has no env_on) */
-static int switch_on(const char *name) {
-    static const char *const off[] = {"0", "false", "off", "no"};
-    const char *a = getenv(name), *b;
-    if (!a) return 0;
-    while (*a == ' ' || *a == '\t') a++;
-    for (b = a; *b; b++) {}
-    while (b > a && (b[-1] == ' ' || b[-1] == '\t' || b[-1] == '\r' || b[-1] == '\n')) b--;
-    if (a == b) return 0;
-    for (unsigned i = 0; i < sizeof off / sizeof off[0]; i++) {
-        unsigned k = 0;
-        while (a + k < b && off[i][k] && (a[k] | 0x20) == off[i][k]) k++;
-        if (a + k == b && !off[i][k]) return 0;
-    }
-    return 1;
-}
-
 uint64_t hos_heap_size, hos_heap_used, hos_total_memory, hos_program_size;
 static uint64_t sys_next = HOS_SYSTEM_BASE;
 static uint64_t mapped_bytes, mapped_peak, mapped_logged;
@@ -307,8 +289,6 @@ static void discard_pages(uint64_t addr, uint64_t size) {
 #endif
 }
 
-static uint64_t pages_forget_locked(uint64_t a, uint64_t n);   /* (below, with the count of the game's mapped pages) */
-
 /* (longshot) the address regions (hos_region_alloc's), at most cap of them into out ({start, end}); how many there are. For
    host/prompts.c: where the game keeps its resources */
 int hos_regions(uint64_t (*out)[2], int cap) {
@@ -477,7 +457,7 @@ HLE(_ZN2nn2os17FreeAddressRegionEm) {
    so that pages mapped twice or freed twice count once. HOS_PAGES_LIMIT=1: past the console's total (heap + pages),
    AllocateMemoryPages fails as it would there; unset, only counted and logged.
    The bits are kept a GB of the window at a time (32 KB each), allocated when a page in that GB is first mapped: one array for
-   the whole 512 GB window would be 16 MB of static data */
+   the whole 512 GB window would be 16 MB of static data, which Windows charges to the commit this change is about */
 #define PAGES_LEAF_SHIFT 30   /* (a GB of the window: 2^18 pages, 4096 words of bits) */
 #define PAGES_LEAF_PAGES (1ULL << (PAGES_LEAF_SHIFT - 12))
 static uint64_t *mapped_bits[(HOS_GUEST_SPACE + (1ULL << PAGES_LEAF_SHIFT) - 1) >> PAGES_LEAF_SHIFT];
@@ -511,18 +491,12 @@ static void pages_report_locked(void) {
                 (unsigned long long)(hos_heap_size >> 20), (unsigned long long)(hos_total_memory >> 20));
     }
 }
-/* (this branch's, not a4c77174's) an address region given back (hos_region_free) takes the pages still mapped in it out of the
-   count: discard_pages gives their memory back, and counted they would be told to the game as used for good. Whether OoT ever
-   frees a region with pages still in it is not known (hos_region_free says so when it does); the bytes taken out */
-static uint64_t pages_forget_locked(uint64_t a, uint64_t n) {
-    const uint64_t left = (uint64_t)pages_count_locked(a, n, 0);
-    mapped_bytes -= left;
-    pages_report_locked();
-    return left;
-}
 
-/* HOS_MEMINFO_OLD=1: the used memory told as before (read at first use: the console's settings file is read in main) */
-static int meminfo_old(void) {
+/* (longshot) what the game is told it uses: base (its program, and the system's share) plus the heap and its mapped pages;
+   base alone with HOS_MEMINFO_OLD=1. QueryMemoryInfo below, and svc GetInfo's used memory (hos_svc.c). Never more than the
+   console's total: nothing refuses AllocateMemoryPages by default (HOS_PAGES_LIMIT), and past the total the game's
+   free = total - used would wrap to a huge figure and it would map without limit again */
+uint64_t hos_used_memory(uint64_t base) {
     static int old = -1;
     if (old < 0) old = env_on("HOS_MEMINFO_OLD");
     if (old) return base;
@@ -590,7 +564,7 @@ HLE(_ZN2nn2os19AllocateMemoryPagesEmm) {
     }
     {
         static int limit = -1;
-        if (limit < 0) limit = switch_on("HOS_PAGES_LIMIT");
+        if (limit < 0) limit = env_on("HOS_PAGES_LIMIT");
         LOCK();
         if (limit && hos_heap_size + mapped_bytes + output_boot_bytes + (uint64_t)pages_count_locked(a, n, 2) > hos_total_memory) {
             UNLOCK();

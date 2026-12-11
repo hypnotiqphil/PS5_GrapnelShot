@@ -13,47 +13,6 @@ layout (local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout (set = 0, binding = 0, rgba8) uniform readonly image2DArray source;
 
-#ifdef BC_LEVELS
-// (hookshot-ps5 lot 61, bc_encoder_levels*_comp_spv.h: compiled with -DBC_LEVELS, and -DBC_LEVELS_DIRECT for the second) Every
-// level of a single-layer texture in one dispatch, BC3 only: a workgroup is an 8x8 tile of one level's blocks, the level's
-// texels are its rectangle of the scratch image (astc_decoder.comp's ASTC_LEVELS wrote them there), and its numbers are in the
-// decoder's table (4 uvec4 a level, gpu/vk/vk_texture.cpp's bc_one_pass):
-//   [2] the rectangle's origin x and y, the scratch layer, this encoder's first workgroup for the level;
-//   [3] the level's width and height in texels, its workgroups a row, its blocks' place in the output buffer (8-byte units).
-// BC_LEVELS_DIRECT: each block is stored straight into the level of the BC3 image, through a view of it as R32G32B32A32_UINT
-// (one texel a block), binding 3 + the level's index in the table; otherwise into the buffer, as one dispatch a level does.
-// The blocks are made by the same functions from the same texels as one dispatch a level: only main() differs.
-layout (std430, set = 0, binding = 2) readonly buffer LevelTable {
-    uvec4 level_table[];
-};
-
-#ifdef BC_LEVELS_DIRECT
-layout (set = 0, binding = 3, rgba32ui) uniform writeonly uimage2D level0;
-layout (set = 0, binding = 4, rgba32ui) uniform writeonly uimage2D level1;
-layout (set = 0, binding = 5, rgba32ui) uniform writeonly uimage2D level2;
-layout (set = 0, binding = 6, rgba32ui) uniform writeonly uimage2D level3;
-layout (set = 0, binding = 7, rgba32ui) uniform writeonly uimage2D level4;
-layout (set = 0, binding = 8, rgba32ui) uniform writeonly uimage2D level5;
-layout (set = 0, binding = 9, rgba32ui) uniform writeonly uimage2D level6;
-layout (set = 0, binding = 10, rgba32ui) uniform writeonly uimage2D level7;
-layout (set = 0, binding = 11, rgba32ui) uniform writeonly uimage2D level8;
-layout (set = 0, binding = 12, rgba32ui) uniform writeonly uimage2D level9;
-layout (set = 0, binding = 13, rgba32ui) uniform writeonly uimage2D level10;
-layout (set = 0, binding = 14, rgba32ui) uniform writeonly uimage2D level11;
-layout (set = 0, binding = 15, rgba32ui) uniform writeonly uimage2D level12;
-layout (set = 0, binding = 16, rgba32ui) uniform writeonly uimage2D level13;
-layout (set = 0, binding = 17, rgba32ui) uniform writeonly uimage2D level14;
-layout (set = 0, binding = 18, rgba32ui) uniform writeonly uimage2D level15;
-#else
-layout (std430, set = 0, binding = 1) writeonly buffer Output {
-    uvec2 blocks[];
-};
-#endif
-
-layout (push_constant) uniform PushConstants {
-    uint level_count;
-};
-#else
 layout (std430, set = 0, binding = 1) writeonly buffer Output {
     uvec2 blocks[];
 };
@@ -66,7 +25,6 @@ layout (push_constant) uniform PushConstants {
     uint bc3;
     uint out_offset; // in 8-byte units
 };
-#endif
 
 uint Pack565(vec3 color) {
     const uvec3 q = uvec3(round(clamp(color, 0.0, 1.0) * vec3(31.0, 63.0, 31.0)));
@@ -198,67 +156,6 @@ uvec2 EncodeAlpha(in vec4 texels[16]) {
     return uvec2(bits_lo, bits_hi);
 }
 
-#ifdef BC_LEVELS
-void main() {
-    // (the workgroup's level: the last one whose first workgroup is at or before it)
-    const uint group = gl_WorkGroupID.x;
-    uint level = 0u;
-    for (uint i = 1u; i < level_count; i++) {
-        if (group >= level_table[i * 4u + 2u].w) {
-            level = i;
-        }
-    }
-    const uvec4 lv_rect = level_table[level * 4u + 2u];
-    const uvec4 lv_size = level_table[level * 4u + 3u];
-    const uint blocks_x = (lv_size.x + 3u) / 4u;
-    const uint blocks_y = (lv_size.y + 3u) / 4u;
-    const uint tile = group - lv_rect.w;
-    const uvec2 id = uvec2(tile % lv_size.z, tile / lv_size.z) * 8u + gl_LocalInvocationID.xy;
-    if (id.x >= blocks_x || id.y >= blocks_y) {
-        return;
-    }
-    vec4 texels[16];
-    const ivec2 base = ivec2(id) * 4;
-    const ivec2 last = ivec2(lv_size.xy) - 1;
-    const ivec2 origin = ivec2(lv_rect.xy);
-    for (int y = 0; y < 4; ++y) {
-        for (int x = 0; x < 4; ++x) {
-            // Edge blocks repeat the last row/column so padding doesn't widen the endpoints.
-            const ivec2 coord = min(base + ivec2(x, y), last);
-            texels[y * 4 + x] = imageLoad(source, ivec3(origin + coord, int(lv_rect.z)));
-        }
-    }
-    const uvec2 alpha = EncodeAlpha(texels);
-    const uvec2 color = EncodeColor(texels, false);
-#ifdef BC_LEVELS_DIRECT
-    // (a BC3 block's 16 bytes: the alpha block's 8, then the colour block's 8, as the buffer holds them)
-    const uvec4 bc = uvec4(alpha, color);
-    const ivec2 at = ivec2(id);
-    switch (level) {
-    case 0u: imageStore(level0, at, bc); break;
-    case 1u: imageStore(level1, at, bc); break;
-    case 2u: imageStore(level2, at, bc); break;
-    case 3u: imageStore(level3, at, bc); break;
-    case 4u: imageStore(level4, at, bc); break;
-    case 5u: imageStore(level5, at, bc); break;
-    case 6u: imageStore(level6, at, bc); break;
-    case 7u: imageStore(level7, at, bc); break;
-    case 8u: imageStore(level8, at, bc); break;
-    case 9u: imageStore(level9, at, bc); break;
-    case 10u: imageStore(level10, at, bc); break;
-    case 11u: imageStore(level11, at, bc); break;
-    case 12u: imageStore(level12, at, bc); break;
-    case 13u: imageStore(level13, at, bc); break;
-    case 14u: imageStore(level14, at, bc); break;
-    default: imageStore(level15, at, bc); break;
-    }
-#else
-    const uint block = id.y * blocks_x + id.x;
-    blocks[lv_size.w + block * 2u] = alpha;
-    blocks[lv_size.w + block * 2u + 1u] = color;
-#endif
-}
-#else
 void main() {
     const uvec3 id = gl_GlobalInvocationID;
     if (id.x >= blocks_x || id.y >= blocks_y) {
@@ -284,4 +181,3 @@ void main() {
         blocks[out_offset + block] = EncodeColor(texels, any_transparent);
     }
 }
-#endif

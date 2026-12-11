@@ -1,8 +1,5 @@
 /* (linux) The Win32 calls of host/posix/windows.h, on POSIX. Built into the executable and, on its own, into
-   hookshot_vk.so (each its own copy, -Bsymbolic: the executable exports nothing of it).
-   (ps5) The same file on the console (RX_TARGET=ps5, __PROSPERO__): one copy in eboot.bin for the runtime and the renderer.
-   Where Linux has a system call, a /proc file or dlopen the console lacks, the __PROSPERO__ branches call host/posix/ps5.h
-   (ps5_platform.c). */
+   longshot_vk.so (each its own copy, -Bsymbolic: the executable exports nothing of it). */
 #define _GNU_SOURCE
 #include <windows.h>
 #include <mmsystem.h>
@@ -39,11 +36,7 @@
 
 /* the guest window (builder/rt/a64.h A64_HOST_BASE, host/hos.h HOS_GUEST_SPACE): one mapping, all of it
    readable and writable, which VirtualQuery reports as committed without asking the kernel */
-#ifdef A64_HOST_BASE   /* (ps5: 0x80_0000_0000, given by nx2/build.py: the console grants nothing at or above 1 TiB) */
-#define GUEST_LO ((uint64_t)A64_HOST_BASE)
-#else
 #define GUEST_LO 0x100000000000ULL
-#endif
 #define GUEST_HI (GUEST_LO + (1ULL << 39))
 
 /* ---- errors ---- */
@@ -97,10 +90,8 @@ static void monitor_init(pthread_mutex_t *mu, pthread_cond_t *cv) {
         struct timespec until_ = abs_after_ms(ms);                                                                    \
         (result) = WAIT_OBJECT_0;                                                                                     \
         while (!(pred)) {                                                                                             \
-            HOS_CPU_MARK(1);                                                                                          \
             if ((ms) == INFINITE) pthread_cond_wait((cv), (mu));                                                      \
-            else if (pthread_cond_timedwait((cv), (mu), &until_) == ETIMEDOUT && !(pred)) { HOS_CPU_MARK(0); (result) = WAIT_TIMEOUT; break; } \
-            HOS_CPU_MARK(0);                                                                                          \
+            else if (pthread_cond_timedwait((cv), (mu), &until_) == ETIMEDOUT && !(pred)) { (result) = WAIT_TIMEOUT; break; } \
         }                                                                                                             \
     } while (0)
 
@@ -241,9 +232,7 @@ void hos_posix_wake_atomic32(volatile uint32_t *word, int all) {
 void Sleep(DWORD ms) {
     if (!ms) { sched_yield(); return; }
     struct timespec ts = rel_ms(ms);
-    HOS_CPU_MARK(1);
     while (nanosleep(&ts, &ts) && errno == EINTR) {}
-    HOS_CPU_MARK(0);
 }
 void GetSystemTimeAsFileTime(FILETIME *ft) {
     struct timespec ts;
@@ -296,6 +285,7 @@ static void thread_unref(HThread *t) {
    notice's thread is started after a host allocation kept failing, when this one may be refused too) */
 static HThread *thread_new(void) {
     HThread *t = (HThread *)calloc(1, sizeof *t);
+    if (!t) return NULL;
     t->h.type = H_THREAD;
     monitor_init(&t->mu, &t->cv);
     return t;
@@ -486,7 +476,7 @@ static HThread *thread_self(void) {
     if (!self_thread) {   /* (a thread this file did not start: the main thread, a library's) */
         HThread *t = thread_new();
         t->th = pthread_self();
-        t->tid = posix_tid();
+        t->tid = (pid_t)syscall(SYS_gettid);
         t->refs = 1;   /* (kept for the thread's life) */
         self_thread = t;
 #ifdef __PROSPERO__
@@ -538,6 +528,7 @@ static void *thread_entry(void *p) {
     pthread_mutex_lock(&t->mu);
     if (!t->pinned) apply_process_affinity(t->th);
     pthread_mutex_unlock(&t->mu);
+#endif
 #if defined(__x86_64__)
     /* (the default MXCSR, as a Windows thread starts: pthread_create passes its maker's on, and a game thread's may
        flush (FTZ and DAZ) by its FPCR.FZ: hos_thread.c's a64_fpn_mxcsr) */
@@ -588,6 +579,10 @@ static SIZE_T stack_want(SIZE_T stack) {
 HANDLE CreateThread(void *attr, SIZE_T stack, LPTHREAD_START_ROUTINE fn, void *arg, DWORD flags, DWORD *id) {
     (void)attr;
     HThread *t = thread_new();
+    if (!t) {
+        last_error = ERROR_NOT_ENOUGH_MEMORY;
+        return NULL;
+    }
     t->fn = fn, t->arg = arg, t->refs = 2;   /* (the handle's and the thread's own) */
     pthread_attr_t a;
     pthread_attr_init(&a);
@@ -779,6 +774,7 @@ HRESULT SetThreadDescription(HANDLE h, PCWSTR name) {
     pthread_setname_np(t->th, shortname);
 #ifdef TRACY_ENABLE
     if (pthread_equal(t->th, pthread_self())) HT_THREAD_NAME(t->name);   /* (LONGSHOT_TRACY: the whole name) */
+#endif
 #endif
     return S_OK;
 }
@@ -1909,7 +1905,7 @@ static void on_signal(int sig, siginfo_t *si, void *uctx) {
     rec.ExceptionAddress = (void *)(uintptr_t)ctx.Rip;
     if (sig == SIGSEGV || sig == SIGBUS) {
         rec.NumberParameters = 2;
-        rec.ExceptionInformation[0] = FAULT_WRITE(uc);   /* (1: a write) */
+        rec.ExceptionInformation[0] = (uc->uc_mcontext.gregs[REG_ERR] & 2) ? 1 : 0;   /* (1: a write) */
         rec.ExceptionInformation[1] = (ULONG_PTR)si->si_addr;
     }
     EXCEPTION_POINTERS ep = {&rec, &ctx};

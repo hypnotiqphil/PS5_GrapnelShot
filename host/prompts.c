@@ -104,7 +104,6 @@ static int asset_dir(char *out, size_t cap) {
 }
 
 static int made_dir(char *out, size_t cap) {
-    if (!ps5_prompts()) return 0;   /* (ps5, the switch off: no cache/ folder on the console, the game's own icons) */
     char game[MAX_PATH];
     if (!game_dir(game, sizeof game)) return 0;
     if (snprintf(out, cap, "%scache", game) >= (int)cap) return 0;

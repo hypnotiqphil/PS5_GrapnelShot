@@ -5,9 +5,7 @@
    guest main thread, run every module's DT_INIT in rtld's order (the SDK crt's _init: TLS registration with musl,
    then the module's constructors), then nninitStartup and nnMain.
 
-   Usage: <game>.exe [image.bin] [--romfs <dir> | --nup <file.nup>] [--user <dir>] [--trace] [--prepare-shaders] [--compile-shaders all|most]
-   (hookshot-ps5) --nup: the RomFS read in place from the user's .nup package (host/nup_fs.c); started with nothing, the game
-   takes game.nup beside image.bin when no romfs/ folder is there (game_main: rom_from_package)
+   Usage: <game>.exe [image.bin] [--romfs <dir>] [--user <dir>] [--trace] [--prepare-shaders] [--compile-shaders all|most]
    Environment: HOS_TRACE=1 (log HLE calls), HOS_MEMORY_MB (memory the game is told it has),
                 HOS_NVN_CONTINUE=1 (go on past nvnBootstrapLoader). */
 #include "hos.h"
@@ -350,7 +348,6 @@ static int reserve_guest(void) {
            needed. system/memory-settings:guest_memfd On (HOS_GUEST_MEMFD=1): the memfd all the same; Off (=0): anonymous) */
         const int asked = HOS_SETTING_START(guest_memfd, 0);   /* (0 Auto, 1 Off, 2 On) */
         int usable = 0;
-        unsigned long long limit_mb = 0;
         {
             const int u = open("/dev/udmabuf", O_RDWR | O_CLOEXEC);
             if (u < 0 && (errno == EACCES || errno == EPERM)) {
@@ -370,11 +367,11 @@ static int reserve_guest(void) {
                    default, 64 MB, when it can't (gpu/vk/vk_memory.cpp import_dma_buf), and a limit too small only makes more
                    dma-bufs. A Flatpak's or Steam's container shows /dev/udmabuf but not /sys/module */
                 FILE *f = fopen("/sys/module/udmabuf/parameters/size_limit_mb", "r");
-                if (f) {
-                    if (fscanf(f, "%llu", &limit_mb) != 1) limit_mb = 0;
+                if (f)
                     fclose(f);
-                }
-                usable = limit_mb > 0;
+                else
+                    hos_log("mem: udmabuf's size_limit_mb cannot be read (in a container?): its default, 64 MB, assumed");
+                usable = 1;
             }
             if (!usable && !asked)
                 hos_log("mem: guest memory stays host-pointer imports for the GPU (slow submissions on AMD): "
@@ -441,9 +438,7 @@ static void call_guest_args(Ctx *c, uint64_t addr, uint64_t sp, const char *what
     c->x[31] = sp;
     void hos_mem_checkpoint(const char *what);
     hos_mem_checkpoint(what);
-    HOS_TRAIL("guest: %s at %#llx: entering (lifted code)", what, (unsigned long long)addr);
     f(c);
-    HOS_TRAIL("guest: %s returned", what);
 }
 static void call_guest(Ctx *c, uint64_t addr, uint64_t sp, const char *what) {
     c->x[0] = c->x[1] = 0;
@@ -1019,7 +1014,6 @@ static int game_main(int argc, char **argv) {
     hos_prepare_args_env(argc, argv);   /* (longshot) a supervised preparation's journal, skips and limit: prepare_args.h */
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--romfs") && i + 1 < argc) hos_romfs_dir = argv[++i];
-        else if (!strcmp(argv[i], "--nup") && i + 1 < argc) nup = argv[++i];   /* (hookshot-ps5: the RomFS from the package) */
         else if (!strcmp(argv[i], "--compile-shaders") && i + 1 < argc) i++;   /* (taken above) */
         else if (hos_prepare_arg_switch(argv[i]) && i + 1 < argc) i++;         /* (taken above) */
         else if (!strcmp(argv[i], "--user") && i + 1 < argc) i++;   /* (the builder's choice: user_dir_early) */
@@ -1058,13 +1052,12 @@ static int game_main(int argc, char **argv) {
             snprintf(beside_romfs, HOS_PATH_CAP, "%s" SEP_S "romfs", dir);
             if (GetFileAttributesA(beside_image) != INVALID_FILE_ATTRIBUTES) {
                 image = beside_image;
-                snprintf(game_folder, MAX_PATH, "%s", dir);   /* (rom_from_package: romfs/ or game.nup in it) */
                 if (!hos_romfs_dir) hos_romfs_dir = beside_romfs;
             }
         }
     }
     if (!image) {
-        fprintf(stderr, "usage: %s [image.bin] [--romfs <dir> | --nup <file.nup>] [--user <dir>] [--trace] [--prepare-shaders] [--compile-shaders all|most]\n",
+        fprintf(stderr, "usage: %s [image.bin] [--romfs <dir>] [--user <dir>] [--trace] [--prepare-shaders] [--compile-shaders all|most]\n",
                 argv[0]);
         return 2;
     }
@@ -1122,11 +1115,9 @@ static int game_main(int argc, char **argv) {
     }
     size_t n = (size_t)got;
 #else
-    HOS_TRAIL("game: image.bin: opening %s", image);
     FILE *f = fopen(image, "rb");
     if (!f) {
         fprintf(stderr, "cannot open %s\n", image);
-        HOS_TRAIL("game: image.bin: CANNOT OPEN %s: the game stops", image);
         return 1;
     }
     /* exactly the file's size: a read into "the rest of the guest window" (~4 GB) made Windows commit physical memory
@@ -1172,8 +1163,6 @@ static int game_main(int argc, char **argv) {
     if (IMAGE_BASE + n != hos_image_end) {
         fprintf(stderr, "%s: %zu bytes, the lifted code expects %#llx: lift and image do not match\n", image, n,
                 (unsigned long long)(hos_image_end - IMAGE_BASE));
-        HOS_TRAIL("game: image.bin: %zu bytes, the lifted code expects %#llx: lift and image do NOT match: the game stops", n,
-                  (unsigned long long)(hos_image_end - IMAGE_BASE));
         return 1;
     }
     hos_start_mark("image");
@@ -1543,8 +1532,7 @@ int main(int argc, char **argv) {
 #endif
     driver_cache_room();
     driver_cache_folder();
-    driver_env_choose();   /* (Linux's Steam Deck Game Mode variable; not on the console) */
-#endif
+    driver_env_choose();
     game_argc = argc, game_argv = argv;
     int prepare_shaders = 0;
     for (int i = 1; i < argc; i++) {
@@ -1567,7 +1555,6 @@ int main(int argc, char **argv) {
 #endif
     /* The builder's preparation worker needs Vulkan, but no SDL display. */
     const int window = prepare_shaders ? 0 : hos_display_init();
-    HOS_TRAIL("main: hos_display_init: %s; the game's thread next (64 MiB of stack)", window > 0 ? "an SDL window" : "no window");
     if (window < 0) {
         hos_log_flush();
         return 1;
@@ -1575,7 +1562,6 @@ int main(int argc, char **argv) {
     HANDLE t = CreateThread(NULL, 64u << 20, game_thread, NULL, 0, NULL);
     if (!t) {
         fprintf(stderr, "cannot start the game's thread\n");
-        HOS_TRAIL("main: the game's thread: CreateThread FAILED: the game stops");
         return 1;
     }
     SetThreadDescription(t, L"Game");

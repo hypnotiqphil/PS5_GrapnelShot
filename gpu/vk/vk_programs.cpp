@@ -25,7 +25,6 @@
 #endif
 
 #include "vk_internal.h"
-#include "vk_paths.h"   // (console_name: the console's file names)
 #include "vk_draw.h"
 #include "vk_new.h"   // (NewNothrow)
 #include "vk_shader.h"
@@ -515,7 +514,7 @@ void programs_index(std::vector<NoteRef> notes, const std::unordered_set<uint64_
         if (!workers_started) {
             workers_started = true;
             const int n = workers_cap(true);
-            for (int i = 0; i < n; i++) CompileThread([i] { load_worker(i); }).detach();   // (ps5: they build pipelines: compile threads)
+            for (int i = 0; i < n; i++) std::thread(load_worker, i).detach();
         }
     }
     logf("vk: programs: load at create: %zu notes of %zu programs indexed, %zu type signatures, %zu compute programs listed, in "

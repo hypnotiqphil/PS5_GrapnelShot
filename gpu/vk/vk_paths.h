@@ -19,6 +19,7 @@
 #undef max
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <string>
 
 namespace mkwvk {
