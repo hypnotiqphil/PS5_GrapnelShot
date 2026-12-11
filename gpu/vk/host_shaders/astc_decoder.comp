@@ -1321,4 +1321,3 @@ void main() {
     DecodeAt(pos);
 #endif
 }
-#endif
