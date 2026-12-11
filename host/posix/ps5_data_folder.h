@@ -42,7 +42,11 @@
 #ifndef PS5_DATA_PARENT
 #define PS5_DATA_PARENT "/data"
 #endif
-#define PS5_DATA_NAME "grapnel"
+/* (Grapnel Shot Next, title GRPN00002) its own folder, /data/grapnel-next, beside Grapnel Shot's /data/grapnel, which it never
+   reads nor writes: the two titles keep their own game file, saves, settings and caches. Nothing is taken over
+   (PS5_DATA_TAKES_OVER 0): a /data/hookshot is left as it is; the folder is there, or made */
+#define PS5_DATA_NAME "grapnel-next"
+#define PS5_DATA_TAKES_OVER 0
 #define PS5_DATA_OLD_NAME "hookshot"
 #define PS5_DATA_DIR PS5_DATA_PARENT "/" PS5_DATA_NAME
 #define PS5_DATA_OLD_DIR PS5_DATA_PARENT "/" PS5_DATA_OLD_NAME
@@ -87,10 +91,10 @@ static inline enum ps5_data_how ps5_data_folder_choose(const char *parent, const
     if (ops->is_dir(now)) {
         snprintf(root, root_cap, "%s", now);
         snprintf(line, line_cap, "%s, there already%s", now,
-                 ops->is_dir(old) ? " (" PS5_DATA_OLD_DIR " is there too: left as it is, not read)" : "");
+                 PS5_DATA_TAKES_OVER && ops->is_dir(old) ? " (" PS5_DATA_OLD_DIR " is there too: left as it is, not read)" : "");
         return PS5_DATA_THERE;
     }
-    const int old_there = ops->is_dir(old);
+    const int old_there = PS5_DATA_TAKES_OVER && ops->is_dir(old);
     if (ops->exists(now)) {   /* (a file, or a link to nothing, of the new name: never renamed over, never removed) */
         if (old_there) {
             snprintf(root, root_cap, "%s", old);

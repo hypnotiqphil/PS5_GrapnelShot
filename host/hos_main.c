@@ -1472,8 +1472,11 @@ int main(int argc, char **argv) {
         static const char elf[] = "/app0/hookshot-broker.elf";
         const char *want = getenv("HOOKSHOT_PS5_BROKER");
         struct stat st;
-        if (want && !strcmp(want, "0"))
-            ps5_stage("ps5: stage 5 broker: off (HOOKSHOT_PS5_BROKER=0 in hookshot_env.txt): the title writes by itself");
+        /* (Grapnel Shot Next: off unless HOOKSHOT_PS5_BROKER=1. The broker answers on one port for the whole console, and
+           the one Grapnel Shot starts serves /data/grapnel only: this title writes by itself, apart from it) */
+        if (!want || strcmp(want, "1"))
+            ps5_stage("ps5: stage 5 broker: off (Grapnel Shot Next: HOOKSHOT_PS5_BROKER=1 in hookshot_env.txt turns it on): the "
+                      "title writes by itself");
         else if (!hb_serves_root(hos_ps5_data_root()))
             ps5_stage("ps5: stage 5 broker: off: the data root is %s, not %s or %s (the broker writes only there): the title "
                       "writes by itself", hos_ps5_data_root(), PS5_DATA_DIR, PS5_DATA_OLD_DIR);

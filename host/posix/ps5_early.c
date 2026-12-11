@@ -415,7 +415,7 @@ static void early(const char *by) {
     size_t was = 0;
     const char *why = "the data root";
     if (stat(PS5_DATA_DIR, &st) == 0 && S_ISDIR(st.st_mode)) trail_fd = open_trail(PS5_DATA_DIR, trail_path, sizeof trail_path, &was);
-    else if (stat(PS5_DATA_OLD_DIR, &st) == 0 && S_ISDIR(st.st_mode)) {
+    else if (PS5_DATA_TAKES_OVER && stat(PS5_DATA_OLD_DIR, &st) == 0 && S_ISDIR(st.st_mode)) {
         why = "the data root before lot 80: taken over as " PS5_DATA_DIR " at the start, the file with it (unless that rename fails)";
         trail_fd = open_trail(PS5_DATA_OLD_DIR, trail_path, sizeof trail_path, &was);
     }
