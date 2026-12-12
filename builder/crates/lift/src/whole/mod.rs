@@ -39,6 +39,9 @@ pub const KEY_FILE: &str = "lift.key";
 pub const UNITS_FILE: &str = "units.txt";
 /// The changed functions in gen/ ([`edits::Edits::list_text`]): `<entry> <edits' key> <what changes it>` a line.
 pub const EDITS_FILE: &str = "edits.txt";
+/// (Grapnel Shot Next) The PS5's guest window base, for a PS5 build's lift (llvm `abi::MEMORY_BASE_PS5`).
+pub const PS5_MEMORY_BASE: u64 = llvm::abi::MEMORY_BASE_PS5;
+
 
 /// What the guest profile does in this lift.
 #[derive(Clone, Debug, Default, PartialEq)]

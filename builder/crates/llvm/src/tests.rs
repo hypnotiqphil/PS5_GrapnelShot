@@ -816,6 +816,11 @@ fn the_abi_is_the_runtime_s_a64_config_h() {
         }
     };
     assert_eq!(define("A64_HOST_BASE"), abi::MEMORY_BASE);
+    // (the console's, in the header's __PROSPERO__ branch: the second A64_HOST_BASE)
+    let ps5 = h.lines().filter(|l| l.starts_with("#define A64_HOST_BASE ")).nth(1).expect("the console's A64_HOST_BASE");
+    let ps5 = ps5.split_whitespace().nth(2).unwrap().trim_end_matches("ULL").trim_start_matches("0x");
+    assert_eq!(u64::from_str_radix(ps5, 16).unwrap(), abi::MEMORY_BASE_PS5);
+    assert!(Options { memory_base: abi::MEMORY_BASE_PS5, ..Options::default() }.abi_differs().is_empty());
     assert_eq!(define("A64_DIRTY_PAGES"), abi::DIRTY_PAGES);
     assert_eq!(define("A64_MARK_BITMAP") == 1, abi::MARK_BITMAP);
     assert_eq!(define("A64_POLLING") == 1, abi::POLLS);

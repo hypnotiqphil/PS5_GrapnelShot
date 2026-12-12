@@ -4,7 +4,14 @@
    ABI id hashes this file. Do not define these on the command line. */
 #ifndef A64_CONFIG_H
 #define A64_CONFIG_H
+#ifndef __PROSPERO__
 #define A64_HOST_BASE 0x100000000000ULL   /* where guest address 0 is */
+#else
+/* (Grapnel Shot Next) the console's: its user address space ends below 1 TiB, so the window is at 512 GiB, as Grapnel's
+   (nx2/toolchain_ps5.py GUEST_BASE). Its lift is written with the same (builder/crates/llvm abi::MEMORY_BASE_PS5, which
+   the build takes with RX_TARGET=ps5); its game is linked whole into the title, never a module loaded by another runtime */
+#define A64_HOST_BASE 0x8000000000ULL
+#endif
 #define A64_DIRTY_PAGES 0x8000000ULL   /* the page marks' table: a byte per 4 KB page */
 #define A64_WRITE_TRACK 1   /* (stores mark their pages: always) */
 #define A64_MARK_BITMAP 1   /* only stores whose first or last byte is on a GPU page mark */

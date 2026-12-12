@@ -36,7 +36,11 @@
 
 /* the guest window (builder/rt/a64.h A64_HOST_BASE, host/hos.h HOS_GUEST_SPACE): one mapping, all of it
    readable and writable, which VirtualQuery reports as committed without asking the kernel */
+#ifdef __PROSPERO__
+#define GUEST_LO 0x8000000000ULL   /* (Grapnel Shot Next: the console's, builder/rt/a64_config.h) */
+#else
 #define GUEST_LO 0x100000000000ULL
+#endif
 #define GUEST_HI (GUEST_LO + (1ULL << 39))
 
 /* ---- errors ---- */

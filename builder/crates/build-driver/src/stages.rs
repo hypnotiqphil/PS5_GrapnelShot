@@ -335,6 +335,11 @@ fn lift_options_from(ask: &LiftAsk, env: &dyn Fn(&str) -> Option<String>) -> Res
     // (a development build's write-watch, LONGSHOT_WATCH_STORES=1: every guest store tests the watched range
     // (docs/dev/reference/reverse-engineering.md). Off, the IR and every key as without it)
     o.codegen.watch_stores = env("LONGSHOT_WATCH_STORES").is_some_and(|v| v == "1");
+    // (Grapnel Shot Next: the PS5's guest window is at 512 GiB, where the console's address space has room: the IR is
+    // written for it, as its runtime is compiled (builder/rt/a64_config.h). In the lift's key, so a PC lift is not reused)
+    if env("RX_TARGET").as_deref() == Some("ps5") {
+        o.codegen.memory_base = lift::whole::PS5_MEMORY_BASE;
+    }
     // (the float fast paths without their check, MXCSR following FPCR.FZ: on unless LONGSHOT_FP_NATIVE is an off word)
     o.fp_native = fp_native_on(env("LONGSHOT_FP_NATIVE").as_deref());
     // (the skip list is not even read with the switch off, the default)

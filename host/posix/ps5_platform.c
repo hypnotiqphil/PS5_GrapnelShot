@@ -1038,7 +1038,14 @@ void hos_ps5_start(void) {
             (unsigned)w.whole_result, w.pieces, (unsigned long long)(w.space_end >> 30));
 }
 /* (PS5_Vulkan's CRT calls it when main returns, in place of exit: tooling/native/app_crt.cpp) */
-void catchReturnFromMain(int status) { hos_ps5_exit(status); }
+/* (Grapnel Shot Next) main returned: its log's queued lines written first (hos_log batches up to 250 ms), so a start that
+   ends early says why in hookshot_log.txt (the reason main gave there went with the title otherwise). Here alone, not in
+   hos_ps5_exit, which a fault's handler reaches too, where the log's lock may be held */
+void hos_log_flush(void);
+void catchReturnFromMain(int status) {
+    hos_log_flush();
+    hos_ps5_exit(status);
+}
 void hos_ps5_exit(int code) {
     hos_ps5_trail("exit: hos_ps5_exit(%d): the title asks the shell to close it", code);
     fprintf(stderr, "ps5: exit %d: the shell closes the title\n", code);
