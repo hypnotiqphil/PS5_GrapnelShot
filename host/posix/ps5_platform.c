@@ -140,14 +140,27 @@ static void acc_give(void) { __atomic_store_n(&acc_lock, 0, __ATOMIC_RELEASE); }
    function's address kept on the stack still counts as a word.) */
 extern const char __eh_frame_hdr_start[];
 int hos_ps5_guest_fault2(const void *p, int write);   /* (ps5_window.c) */
+int32_t sceKernelQueryMemoryProtection(void *address, void **start, void **end, uint32_t *protection);
+/* (Grapnel Shot Next) where a scan of the stack up from sp may read to: the end of sp's 64 KiB unit (a host thread's stack top
+   is at one) and the end of the readable mapping the kernel says holds sp, for a thread whose stack is not the host's (the
+   driver's, the system's) and ends inside a unit: the first launch to make its swapchain went off such a stack in acc_words,
+   on a thread with no host name, at its direct memory's call. sp itself (no scan) when the kernel does not answer */
+static uintptr_t stack_scan_end(uintptr_t sp) {
+    const uintptr_t unit_end = (sp | 0xffff) + 1;
+    void *ms = NULL, *me = NULL;
+    uint32_t prot = 0;
+    if (sceKernelQueryMemoryProtection((void *)sp, &ms, &me, &prot) != 0 || !(prot & 1) || (uintptr_t)ms > sp) return sp;
+    return (uintptr_t)me < unit_end ? (uintptr_t)me : unit_end;
+}
 static void acc_words(const void *frame, int skip, uintptr_t out[ACC_DEPTH]) {
     const uintptr_t here = (uintptr_t)&acc_words, lo = here - (1u << 20), hi = (uintptr_t)__eh_frame_hdr_start;
     const uintptr_t sp = (uintptr_t)frame;
     int n = 0;
     for (int i = 0; i < ACC_DEPTH; i++) out[i] = 0;
     if (!sp || (sp & 7)) return;
+    const uintptr_t end = stack_scan_end(sp);
     for (int i = 1; i < 1024 && n < ACC_DEPTH + skip; i++) {
-        if (((sp + (uintptr_t)i * 8) >> 16) != (sp >> 16)) break;   /* (to the end of the stack's 64 KiB unit, no further) */
+        if (sp + (uintptr_t)i * 8 + 8 > end) break;   /* (to the end of the stack's unit or its mapping, no further) */
         const uintptr_t v = ((const uintptr_t *)sp)[i];
         if (v > lo && v < hi && n++ >= skip) out[n - 1 - skip] = v;
         /* (2026-11-10: nothing past the window's fault handler. What lies above it on the stack is whatever the faulting
@@ -492,9 +505,10 @@ static inline __attribute__((always_inline)) void *heap_map_counted(size_t bytes
             stack[0] = 0;
             const uintptr_t here = (uintptr_t)&__wrap_ps5p_heap_map, lo = 4u << 20, hi = here + (64u << 20);
             const uintptr_t sp = (uintptr_t)__builtin_frame_address(0);
+            const uintptr_t end = sp && !(sp & 7) ? stack_scan_end(sp) : sp;
             if (sp && !(sp & 7))
                 for (int i = 0; i < 2048 && n < 440; i++) {
-                    if (((sp + (uintptr_t)i * 8) >> 16) != (sp >> 16)) break;   /* (to the end of the stack's 64 KiB unit, no further) */
+                    if (sp + (uintptr_t)i * 8 + 8 > end) break;   /* (to the end of the stack's unit or its mapping, no further) */
                     const uintptr_t v = ((const uintptr_t *)sp)[i];
                     if (v > lo && v < hi) n += snprintf(stack + n, sizeof stack - (size_t)n, " %#lx", (unsigned long)v);
                 }
