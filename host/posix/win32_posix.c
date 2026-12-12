@@ -1856,19 +1856,33 @@ static void ps5_trail_signal(const char *what, int sig, const siginfo_t *si, con
     /* (the eboot is loaded low, its code first: from 4 MiB to 64 MiB past this function. The eighth run's range went below
        zero and found nothing) */
     const uintptr_t lo = 4u << 20, hi = here + (64u << 20);
-    if (rsp && !(rsp & 7))
-        for (int i = 0; i < 4096 && n < 640; i++) {
-            /* (the thread's own stack above rsp, up to the end of its 64 KiB unit: a stack's top is at a unit's end, and the
-               run that read 8 KiB past rsp without asking went off a 2 MiB stack's end and ended the game itself) */
-            if ((((uintptr_t)rsp + (uintptr_t)i * 8) >> 16) != ((uintptr_t)rsp >> 16)) break;
-            const uintptr_t v = ((const uintptr_t *)rsp)[i];
-            if (v > lo && v < hi) n += snprintf(stack + n, sizeof stack - (size_t)n, " %#lx", (unsigned long)v);
-        }
     const int tid = hos_ps5_tid();
     char name[64] = "?";
     for (int i = 0; i < registry_n; i++) {   /* (no lock: a handler; the names are read, never followed) */
         HThread *t = registry[i];
         if (t && t->tid == tid) { memcpy(name, t->name, sizeof name), name[sizeof name - 1] = 0; break; }
+    }
+    /* (Grapnel Shot Next) the signal itself first, before anything below reads memory: what took the game down once was
+       this function's own scan, on a thread whose stack (not the host's: no name) ends inside a 64 KiB unit, and the
+       signal it was saying went with it */
+    hos_ps5_trail("crash: %s: signal %d (code %d) on thread %d (%s): rip %#lx (the eboot's %#lx), address %p, rsp %#lx", what,
+                  sig, si ? si->si_code : 0, tid, name, (unsigned long)rip, (unsigned long)(rip >= lo ? rip - lo : 0),
+                  si ? si->si_addr : NULL, (unsigned long)rsp);
+    if (rsp && !(rsp & 7)) {
+        /* (the thread's own stack above rsp: to the end of its 64 KiB unit, a host thread's stack top being at a unit's end
+           (the run that read 8 KiB past rsp without asking went off a 2 MiB stack's end), and to the end of the readable
+           mapping the kernel says holds rsp, for a thread whose stack is not the host's and ends inside a unit) */
+        uintptr_t end = (rsp | 0xffff) + 1;
+        void *ms = NULL, *me = NULL;
+        uint32_t prot = 0;
+        if (sceKernelQueryMemoryProtection((void *)rsp, &ms, &me, &prot) != 0 || !(prot & 1) || (uintptr_t)ms > rsp)
+            end = rsp;   /* (not answered, or not readable: no scan) */
+        else if ((uintptr_t)me < end)
+            end = (uintptr_t)me;
+        for (int i = 0; i < 4096 && n < 640 && rsp + (uintptr_t)i * 8 + 8 <= end; i++) {
+            const uintptr_t v = ((const uintptr_t *)rsp)[i];
+            if (v > lo && v < hi) n += snprintf(stack + n, sizeof stack - (size_t)n, " %#lx", (unsigned long)v);
+        }
     }
     char err[1600];
     if (sig != SIGUSR2) {
@@ -1876,10 +1890,8 @@ static void ps5_trail_signal(const char *what, int sig, const siginfo_t *si, con
         usleep(50000);   /* (what the aborting code just wrote is still in the pipe: its reader's turn) */
     }
     hos_ps5_stderr_tail(err, sizeof err);
-    hos_ps5_trail("crash: %s: signal %d (code %d) on thread %d (%s): rip %#lx, address %p, rsp %#lx; image: ps5_trail_signal at %#lx; the "
-                  "stack's words into the eboot:%s",
-                  what, sig, si ? si->si_code : 0, tid, name, (unsigned long)rip, si ? si->si_addr : NULL, (unsigned long)rsp,
-                  (unsigned long)here, stack);
+    hos_ps5_trail("crash: thread %d: image: ps5_trail_signal at %#lx (the eboot loaded at %#lx, its addresses less that); the "
+                  "stack's words into the eboot:%s", tid, (unsigned long)here, (unsigned long)lo, stack);
     static volatile int tails;
     if (sig != SIGUSR2 || !__atomic_fetch_add(&tails, 1, __ATOMIC_RELAXED))
         hos_ps5_trail("crash: standard error's last lines that are not the log's: %s", err[0] ? err : "(none)");
