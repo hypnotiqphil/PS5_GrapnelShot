@@ -718,6 +718,12 @@ static int narrow_paths_ok(int argc, char **argv) {
    too: the game never works those out itself (game/game.h game_builder_started). There is no other start, in an
    AppContainer or not. docs/dev/reference/build.md, "Only the builder starts the game" */
 static int started_by_builder(void) {
+#ifdef __PROSPERO__
+    /* (Grapnel Shot Next) a title: the console's shell starts it, from the home screen, and no builder ever does; there is
+       no channel to claim. What the builder would say has its defaults on the console: the saves in the data folder's user/
+       (below, at the user folder), the settings at their defaults (host/options_path.c) */
+    return 1;
+#endif
     if (bc_claim() == 1) {
         if (game_builder_started()) return 1;
         fprintf(stderr, "longshot: the builder's channel could not be used (the line above says why): the game does not start\n");
@@ -1069,6 +1075,14 @@ static int game_main(int argc, char **argv) {
         void hos_hle_stats_start(void);
         hos_hle_stats_start();
     }
+#ifdef __PROSPERO__
+    if (!hos_user_dir) {   /* (Grapnel Shot Next: the data folder's user/, /data/grapnel-next/user: the working folder is the
+                              title's /app0, which a title cannot write) */
+        static char data_user[HOS_PATH_CAP];
+        snprintf(data_user, sizeof data_user, "%s/user", hos_ps5_data_root());
+        hos_user_dir = data_user;
+    }
+#endif
     if (!hos_user_dir) hos_user_dir = "user";   /* (no folder said: a start that keeps no saves) */
     /* (longshot) The run's save folder: the builder's choice, said in its hello (the profile's saves/, made and tried:
        build_core::user_folder saves_of). One it refused is a plain fatal error, never a fall back to the user folder's
