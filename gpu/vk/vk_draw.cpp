@@ -14443,8 +14443,11 @@ void precompile_warm(void (*progress)(size_t done, size_t total)) {
         if (fscanf(f, "%d", &ended_inside) != 1) ended_inside = 1;
         fclose(f);
     }
+    PREP_CRUMB("warm: begins");
     pcache_init();
+    PREP_CRUMB("warm: the notes' references next");
     const std::vector<NoteRef> refs = start_note_refs(false);
+    PREP_CRUMB("warm: %zu references", refs.size());
     if (ended_inside >= 2) {
         remove(warming.c_str());
         precompile_built_write(refs.size(), compute_warm_plan().coverage());
@@ -14478,6 +14481,7 @@ void precompile_warm(void (*progress)(size_t done, size_t total)) {
     auto log_at = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     std::chrono::steady_clock::time_point save_at{};   // (warm_save_tick: the cache written as it goes)
     const unsigned threads = prepare_pipeline_threads(std::min(usable_cpus(), 16u), "the noted pipelines");
+    PREP_CRUMB("warm: %zu programs, %zu notes, %u threads", progs.size(), total, threads);
     warm_bounded::run(progs.size(), threads, [&](size_t i) {
         static thread_local bool off = (ub_thread_off(), true);   // (a background thread: see ub_thread_off)
         static thread_local FILE* in = fopen(notes_path.c_str(), "rb");
@@ -14502,8 +14506,16 @@ void precompile_warm(void (*progress)(size_t done, size_t total)) {
     }, [] { return prepare_stopped(); }, [&](size_t) {
         if (progress) progress(done.load(), all_n);
         prepare_progress_log("noted pipelines", done.load(), total, t0, log_at);
+        {
+            static auto crumb_w = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+            if (std::chrono::steady_clock::now() >= crumb_w) {
+                crumb_w += std::chrono::seconds(30);
+                PREP_CRUMB("warm: %zu of %zu notes done (%zu built, %zu failed)", done.load(), total, built.load(), failed.load());
+            }
+        }
         warm_save_tick(save_at);
     });
+    PREP_CRUMB("warm: the graphics notes are done (%zu of %zu); the computes next", done.load(), total);
     // Build the selected compute pipelines into the cache after the graphics notes.
     std::atomic<size_t> computes_done{0}, computes_built{0}, computes_failed{0};
     const auto c0 = std::chrono::steady_clock::now();
@@ -14530,6 +14542,7 @@ void precompile_warm(void (*progress)(size_t done, size_t total)) {
         prepare_progress_log("compute pipelines", computes_done.load(), computes.size(), c0, log_at);
         warm_save_tick(save_at);
     });
+    PREP_CRUMB("warm: the computes are done; the cache saved next");
     const bool all = done == total && computes_done == computes.size();
     static const bool prepare_only = env_on("LONGSHOT_PREPARE_ONLY");   // (a --prepare-shaders run: vk_main.cpp)
     if (all && !prepare_stopped()) {
@@ -14795,8 +14808,11 @@ static bool pcache_in_file() {
 
 void precompile_run(void (*progress)(size_t done, size_t total)) {
     // (the texture pipelines first, into the start's pipeline cache: not compiled inside a frame of play, vk_texture.cpp)
+    PREP_CRUMB("precompile: begins (the cache opened, the texture pipelines next)");
     { pcache_init(); }
+    PREP_CRUMB("precompile: the cache opened; the texture pipelines");
     texture_pipelines_warm();
+    PREP_CRUMB("precompile: the texture pipelines done");
     // (longshot, RX_VK_LOAD=create: only once every note has been built into the pipeline cache, so that a load from the
     // caches alone never meets a pipeline the prepare should have compiled. The first start after a preparation builds them
     // there and lets each go, precompile_warm: before the game, and never more of them alive than workers)
@@ -14813,7 +14829,11 @@ void precompile_run(void (*progress)(size_t done, size_t total)) {
         const bool warms = !precompile_covers_notes();
         const bool then = warms && !env_on("LONGSHOT_PREPARE_ONLY");
         start_steps::begin(progress, then, then ? program_cache_fallback_steps() : 0);
-        if (warms) precompile_warm(progress ? start_steps::warm : nullptr);
+        PREP_CRUMB("precompile: load at create; the warm is %s", warms ? "needed (the notes are not marked built)" : "not needed");
+        if (warms) {
+            precompile_warm(progress ? start_steps::warm : nullptr);
+            PREP_CRUMB("precompile: the warm is over");
+        }
         if (precompile_covers_notes()) {
             precompile_at_create(progress ? start_steps::create : nullptr);
             return start_steps::end();
@@ -14848,7 +14868,9 @@ void precompile_run(void (*progress)(size_t done, size_t total)) {
     // (stopped: the window was closed, and the close puts the file back, crash_markers::close)
     struct Done { const std::string& path; ~Done() { if (!prepare_stopped()) crash_markers::end(path); } } done_marker{running};
     pcache_init();
+    PREP_CRUMB("precompile: reading the notes");
     std::vector<std::unique_ptr<PipeNote>> notes = pipe_notes_read();
+    PREP_CRUMB("precompile: %zu notes read", notes.size());
     // (the notes file and the state list opened now, before play, with the notes just read: pipeline_note and state_record opened
     // them at the first new pipeline in play, on the thread replaying, 150 ms and more)
     if (!env_on("RX_VK_NO_PROGRAM_CACHE")) {
@@ -14896,6 +14918,7 @@ void precompile_run(void (*progress)(size_t done, size_t total)) {
             logf("vk: precompile: compute programs: %zu held to 32 lanes (%zu of them for their shared memory alone), %zu at the lanes "
                  "the driver chooses (RX_VK_COMPUTE_PIN=all or lanes)", pinned, shared_alone, computes.size() - pinned);
     }
+    PREP_CRUMB("precompile: the programs read (%zu of them, %zu computes, %zu fallbacks); the pipelines next", programs_n, computes.size(), fallbacks.size());
     const double read_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     const size_t total = notes.size() + computes.size() + fallbacks.size();
     // (the workers' state on the heap: a start whose last pipelines never finish (two of 4926 on an RX 5700 XT, "stuck at
@@ -14993,8 +15016,14 @@ void precompile_run(void (*progress)(size_t done, size_t total)) {
     auto log_at = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     std::chrono::steady_clock::time_point save_at{};   // (warm_save_tick: the cache written as it goes)
     const auto built0 = std::chrono::steady_clock::now();
+    auto crumb_at = built0 + std::chrono::seconds(30);
+    PREP_CRUMB("precompile: %u workers start on %zu pipelines", workers, total);
     while (done.load() < total && !prepare_stopped()) {
         if (progress) progress(done.load(), total);
+        if (std::chrono::steady_clock::now() >= crumb_at) {
+            crumb_at += std::chrono::seconds(30);
+            PREP_CRUMB("precompile: %zu of %zu pipelines done", done.load(), total);
+        }
         prepare_progress_log("noted pipelines", done.load(), total, built0, log_at);
         warm_save_tick(save_at);
         Sleep(100);
@@ -15020,6 +15049,7 @@ void precompile_run(void (*progress)(size_t done, size_t total)) {
             }
         }
     }
+    PREP_CRUMB("precompile: the loop is over (%zu of %zu done); the workers next", done.load(), total);
     size_t cs_cached = 0, cs_compiled = 0, cs_failed = 0;
     const auto compute_counts = [&] {
         cs_cached = pre->computes_cached.load(), cs_compiled = pre->computes_compiled.load(), cs_failed = pre->computes_failed.load();
@@ -15034,6 +15064,7 @@ void precompile_run(void (*progress)(size_t done, size_t total)) {
         if (progress && !prepare_stopped()) progress(pre->done.load(), total);
         delete pre;
     }
+    PREP_CRUMB("precompile: the workers are done");
     logf("vk: precompile: %zu programs, %zu graphics and %zu compute pipelines, %zu mesh fallback programs in %.0f ms (%.0f ms "
          "of it the caches opened, the notes and programs read)", programs_n, graphics_n, computes_n, fallbacks_n,
          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), read_ms);

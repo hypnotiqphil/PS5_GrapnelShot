@@ -1912,6 +1912,12 @@ void window_size(uint32_t* w, uint32_t* h) {
     if (width > 0 && height > 0) *w = (uint32_t)width, *h = (uint32_t)height;
 #endif
 }
+#ifdef __PROSPERO__
+extern "C" void hos_ps5_trail(const char* fmt, ...);
+#define MAIN_CRUMB(...) hos_ps5_trail("prep: " __VA_ARGS__)
+#else
+#define MAIN_CRUMB(...) ((void)0)
+#endif
 void prepare_with_screen() {
     const bool launcher = launcher_startup();
     prep_ended = CreateEventA(nullptr, TRUE, FALSE, nullptr);
@@ -1927,7 +1933,9 @@ void prepare_with_screen() {
         // (Compile shaders on Most, the default: no prediction runs, and its guess, half again the programs, is not in the total
         // while the programs are prepared. Left in, it shrank their share of the bar, and the bar jumped once they were done)
         if (!compile_all()) prep_skip[1].store(true);
+        MAIN_CRUMB("start-up: the programs first");
         const bool prepared = !update && prepare_run(prep_progress, false);
+        MAIN_CRUMB("start-up: prepare_run returned %d", (int)prepared);
         if (!prepared) prep_skip[0].store(true);
         // (a first start, or one after a start that did not finish them: the pipelines the notes predict, into the driver's cache)
         if ((prepared || (!update && predict_pending())) && compile_all() && !prepare_stopped()) {
@@ -1941,10 +1949,13 @@ void prepare_with_screen() {
             if (update) state_list_run();   // (the shipped list's pipelines, as a start with no screen makes them)
             prep_done.store(0), prep_total.store(0);
             prep_stage.store(2);
+            MAIN_CRUMB("start-up: precompile_run next");
             precompile_run(prep_progress);
+            MAIN_CRUMB("start-up: precompile_run returned");
         }
         if (prepare_stopped()) pipeline_cache_save(true);   // (the driver's part built so far, for the next start)
         else if (update) prepare_background();
+        MAIN_CRUMB("start-up: the preparation is finished");
         prep_finished.store(true, std::memory_order_release);
         SetEvent(prep_ended);
     });
