@@ -1181,7 +1181,7 @@ void reshadefx::lexer::parse_numeric_literal(token &tok) const
 	}
 	else
 	{
-#if defined(__PROSPERO__) // (Grapnel Shot Next: the console's libc++ 18 has no floating-point from_chars; upstream's own parse)
+#if defined(__PROSPERO__) || (defined(_LIBCPP_VERSION) && _LIBCPP_VERSION < 190000) // (Grapnel Shot Next: libc++ 18, the console's (and the PC's preparation renderer's, scripts/grapnel-next/vk_libcxx.py), has no floating-point from_chars; upstream's own parse)
 		exponent += decimal_location - mantissa_size;
 
 		const bool exponent_negative = exponent < 0;

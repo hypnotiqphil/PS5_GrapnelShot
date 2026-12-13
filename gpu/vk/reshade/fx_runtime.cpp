@@ -251,7 +251,7 @@ bool number(std::string_view value, uint8_t* to) {
     while (value.starts_with(' ') || value.starts_with('\t')) value.remove_prefix(1);
     while (value.ends_with(' ') || value.ends_with('\t')) value.remove_suffix(1);
     if (value.empty()) return false;
-#if defined(__PROSPERO__)   // (Grapnel Shot Next: the console's libc++ 18 has no floating-point from_chars: strtof there)
+#if defined(__PROSPERO__) || (defined(_LIBCPP_VERSION) && _LIBCPP_VERSION < 190000)   // (Grapnel Shot Next: libc++ 18, the console's and the PC preparation renderer's, has no floating-point from_chars: strtof there)
     if constexpr (std::is_same_v<T, float>) {
         const std::string text(value);
         char* stop = nullptr;
