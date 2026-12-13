@@ -104,6 +104,11 @@ static double trail_ms(void) {
     clock_gettime(CLOCK_MONOTONIC, &t);
     return (double)t.tv_sec * 1e3 + (double)t.tv_nsec / 1e6;
 }
+#else
+/* (Grapnel Shot Next: the console's stage trail is the console's alone; elsewhere its lines are nothing, as main uses one
+   outside the console's own parts) */
+#define HOS_TRAIL(...) ((void)0)
+#define HOS_TRAIL_MEM(...) ((void)0)
 #endif
 #include <errno.h>
 #include <fcntl.h>
@@ -717,6 +722,15 @@ static int narrow_paths_ok(int argc, char **argv) {
    refuses it or says no start (what it decided: the settings file, the sandbox's word; an older builder) ends the start
    too: the game never works those out itself (game/game.h game_builder_started). There is no other start, in an
    AppContainer or not. docs/dev/reference/build.md, "Only the builder starts the game" */
+/* (Grapnel Shot Next) a PC run that makes the console driver's shader cache (scripts/grapnel-next/prepare_next.sh): the game's
+   --prepare-shaders, first, with RX_VK_CONSOLE_PREPARE_RUN=1, on the PC model of the console's driver. No game runs and nothing
+   of the player's: the shaders are prepared, then the run ends (rx_prepare_shaders), so it starts as the builder's own
+   preparation would, without the builder */
+static int console_cache_run(int argc, char **argv) {
+    const char *e = getenv("RX_VK_CONSOLE_PREPARE_RUN");
+    return argc > 1 && !strcmp(argv[1], "--prepare-shaders") && e && !strcmp(e, "1");
+}
+
 static int started_by_builder(void) {
 #ifdef __PROSPERO__
     /* (Grapnel Shot Next) a title: the console's shell starts it, from the home screen, and no builder ever does; there is
@@ -852,7 +866,7 @@ static int game_main(int argc, char **argv) {
     hos_tracy_start();   /* (LONGSHOT_TRACY: the profiler's client, in the game alone: host/hos_tracy.h) */
 #endif
     if (!narrow_paths_ok(argc, argv)) return 1;
-    if (!started_by_builder()) return 1;   /* (and the builder's channel ends kept from what the game starts) */
+    if (!console_cache_run(argc, argv) && !started_by_builder()) return 1;   /* (and the builder's channel ends kept from what the game starts) */
     wait_for_debugger();
     hos_start_mark("channel");
     hos_game_layout();   /* (the game folder's cache/ and logs/, before anything writes there: longshot-game's layout.rs) */
@@ -1398,7 +1412,7 @@ int main(int argc, char **argv) {
         if (tool >= 0) return tool;
     }
     if (!game_module_first(argc, argv)) return 1;
-    if (!started_by_builder()) return 1;   /* (and the builder's channel ends kept from what the game starts) */
+    if (!console_cache_run(argc, argv) && !started_by_builder()) return 1;   /* (and the builder's channel ends kept from what the game starts) */
     wait_for_debugger();
     hos_start_mark("channel");
 #ifdef TRACY_ENABLE

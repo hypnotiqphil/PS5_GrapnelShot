@@ -1047,8 +1047,9 @@ bool lazy_modules_on() {
         if (e && *e) return !env_value_off(e);
 #ifdef __PROSPERO__
         return true;
-#else
-        return false;
+#else   // (Grapnel Shot Next: on in a PC run making the console driver's cache, RX_VK_CONSOLE_PREPARE_RUN=1, as on the console)
+        const char* const cache_run = getenv("RX_VK_CONSOLE_PREPARE_RUN");
+        return cache_run && !strcmp(cache_run, "1");
 #endif
     }();
     return on;

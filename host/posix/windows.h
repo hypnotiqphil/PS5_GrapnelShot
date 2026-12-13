@@ -203,10 +203,8 @@ static inline void ReleaseSRWLockShared(SRWLOCK *l) { hos_srw_unlock(l); }
 #else
 typedef pthread_rwlock_t SRWLOCK, *PSRWLOCK;
 #define SRWLOCK_INIT PTHREAD_RWLOCK_INITIALIZER
-typedef struct { volatile uint32_t seq, waiters; } CONDITION_VARIABLE, *PCONDITION_VARIABLE;
-#define CONDITION_VARIABLE_INIT {0, 0}
-#define CONDITION_VARIABLE_LOCKMODE_SHARED 0x1
-typedef pthread_mutex_t CRITICAL_SECTION, *LPCRITICAL_SECTION;
+/* (Grapnel Shot Next: CONDITION_VARIABLE and CRITICAL_SECTION are below, for both: a second struct here broke every Linux
+   build's file that includes this, the merge of Grapnel's console branch with Longshot 4.1 having kept both) */
 static inline void InitializeSRWLock(SRWLOCK *l) { pthread_rwlock_init(l, NULL); }
 static inline void AcquireSRWLockExclusive(SRWLOCK *l) { pthread_rwlock_wrlock(l); }
 static inline void ReleaseSRWLockExclusive(SRWLOCK *l) { pthread_rwlock_unlock(l); }

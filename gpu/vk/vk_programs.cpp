@@ -544,6 +544,9 @@ void module_id_learned(uint64_t key, uint64_t variant, VkShaderModule module) {
 void module_ids_on() {
 #ifdef __PROSPERO__   // (ps5, Grapnel: off unless RX_VK_MODULE_IDS=1: the console loads its programs before the title)
     if (getenv("RX_VK_MODULE_IDS") && atoi(getenv("RX_VK_MODULE_IDS")))
+#else   // (Grapnel Shot Next: a PC run making the console driver's cache, RX_VK_CONSOLE_PREPARE_RUN=1, builds as the console does)
+    const char* const cache_run = getenv("RX_VK_CONSOLE_PREPARE_RUN");
+    if (!(cache_run && !strcmp(cache_run, "1")) || (getenv("RX_VK_MODULE_IDS") && atoi(getenv("RX_VK_MODULE_IDS"))))
 #endif
     ids_on.store(true, std::memory_order_release);
 }
