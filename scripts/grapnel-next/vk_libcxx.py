@@ -71,6 +71,29 @@ def file_wraps(root):
     return ["-Wl,--wrap=%s" % n for n in names]
 
 
+def deps_newer(obj):
+    """Whether a file the object was made from (its depfile's list: the source and every header) changed after it, or the
+    list is not there: the command alone does not say that a source changed"""
+    try:
+        made = os.path.getmtime(obj)
+        with open(obj + ".d") as f:
+            text = f.read().replace("\\\n", " ")
+    except OSError:
+        return True
+    head, _, rest = text.partition(": ")
+    if not rest:
+        return True
+    names = re.findall(r"(?:\\ |[^\s])+", rest)
+    for n in names:
+        n = n.replace("\\ ", " ")
+        try:
+            if os.path.getmtime(n) > made:
+                return True
+        except OSError:
+            return True
+    return False
+
+
 def rewrite(args, src, obj, sdk_cxx, vk_dir):
     """The builder's command with the kit's libc++ headers in place of libstdc++'s, no LTO, no profile, into obj"""
     cxx = src.endswith(CXX_EXT)
@@ -138,7 +161,7 @@ def main():
                 same = f.read() == key
         except OSError:
             same = False
-        if same and os.path.isfile(obj):
+        if same and os.path.isfile(obj) and not deps_newer(obj):
             return obj, "", False
         r = subprocess.run(["nice", "-n", "10"] + cmd, cwd=directory, capture_output=True, text=True)
         if r.returncode:
