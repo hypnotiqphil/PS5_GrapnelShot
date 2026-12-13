@@ -643,6 +643,12 @@ bool software_unroll_wanted(VkDriverId driver, bool rdna4, const char* env) {
     (void)driver, (void)rdna4;
     return env && !env_value_off(env);
 #else
+    // (Grapnel Shot Next: a PC run making the console's caches, RX_VK_CONSOLE_PREPARE_RUN=1, chooses as the console does: its
+    // programs are the console's, and the translator stamp's flags hold the form, so the program cache is the console's too)
+    if (const char* cache_run = getenv("RX_VK_CONSOLE_PREPARE_RUN"); cache_run && !strcmp(cache_run, "1")) {
+        (void)driver, (void)rdna4;
+        return env && !env_value_off(env);
+    }
     const bool def = driver == VK_DRIVER_ID_MESA_RADV || (rdna4 && driver == VK_DRIVER_ID_AMD_PROPRIETARY);
     return env ? !env_value_off(env) : def;
 #endif

@@ -94,8 +94,9 @@ def deps_newer(obj):
     return False
 
 
-def rewrite(args, src, obj, sdk_cxx, vk_dir):
-    """The builder's command with the kit's libc++ headers in place of libstdc++'s, no LTO, no profile, into obj"""
+def rewrite(args, src, obj, sdk_cxx, vk_dir, shader_stamp=None):
+    """The builder's command with the kit's libc++ headers in place of libstdc++'s, no LTO, no profile, into obj; with
+    shader_stamp, LONGSHOT_SHADER_STAMP the eboot's"""
     cxx = src.endswith(CXX_EXT)
     out = [args[0]]
     skip = False
@@ -109,6 +110,8 @@ def rewrite(args, src, obj, sdk_cxx, vk_dir):
         if a in ("-MD", "-MMD", "-c") or a.startswith("-flto") or a.startswith("-fprofile-instr-use") \
                 or a.startswith("-fprofile-use") or a == src or os.path.normpath(a) == os.path.normpath(src):
             continue
+        if shader_stamp and a.startswith("-DLONGSHOT_SHADER_STAMP="):
+            a = "-DLONGSHOT_SHADER_STAMP=0x%sull" % shader_stamp
         out.append(a)
     if cxx:
         extra = ["-nostdinc++", "-isystem", sdk_cxx]
@@ -127,6 +130,8 @@ def main():
     ap.add_argument("--root", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--jobs", type=int, default=os.cpu_count() or 4)
+    ap.add_argument("--shader-stamp", help="LONGSHOT_SHADER_STAMP's 16 hex digits, the eboot's (the PS5 build's own command): the "
+                    "Linux build's was another, though of the same sources")
     a = ap.parse_args()
     with open(os.path.join(a.sdk_cxx, "__config")) as f:
         if "define _LIBCPP_VERSION 180100" not in f.read():
@@ -148,7 +153,12 @@ def main():
         directory, src, args = cmds[o]
         src = os.path.normpath(os.path.join(directory, src))
         mine = os.path.join(obj_dir, os.path.basename(o))
-        jobs.append((mine, directory, rewrite(args, src, mine, a.sdk_cxx, vk_dir)))
+        jobs.append((mine, directory, rewrite(args, src, mine, a.sdk_cxx, vk_dir, a.shader_stamp)))
+    if a.shader_stamp:
+        if not re.fullmatch(r"[0-9a-f]{16}", a.shader_stamp):
+            die("--shader-stamp: 16 hex digits, not %r" % a.shader_stamp)
+        if not any("-DLONGSHOT_SHADER_STAMP=0x%sull" % a.shader_stamp in j[2] for j in jobs):
+            die("no renderer object takes LONGSHOT_SHADER_STAMP (vk_shader.cpp's command has none)")
     if len({j[0] for j in jobs}) != len(jobs):
         die("two renderer objects have the same name")
 
