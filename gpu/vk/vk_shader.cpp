@@ -1520,8 +1520,16 @@ bool sim_turf_pools_on() {
 
 uint64_t translator_stamp() {
     uint64_t h = 0xCBF29CE484222325ull;
-    const auto add = [&h](const void* d, size_t n) {
+    // (Grapnel Shot Next: each part's bytes, logged once, so a PC's stamp that is not the console's says which part: the PC's
+    // preparation makes the console's program cache only when the two are the same, scripts/grapnel-next/vk_libcxx.py)
+    std::string parts;
+    const auto add = [&h, &parts](const void* d, size_t n) {
         for (size_t i = 0; i < n; i++) h = (h ^ ((const uint8_t*)d)[i]) * 1099511628211ull;
+        char b[8];
+        snprintf(b, sizeof b, "%s", parts.empty() ? "" : " ");
+        parts += b;
+        for (size_t i = 0; i < n && i < 48; i++) snprintf(b, sizeof b, "%02x", ((const uint8_t*)d)[i]), parts += b;
+        if (n > 48) parts += "+";
     };
     // (what translates shaders, builder/crates/build-compile: a rebuild of anything else keeps the cache. It was the DLL's bytes, and every build
     // lost it)
@@ -1681,6 +1689,8 @@ uint64_t translator_stamp() {
         add(kv.data(), kv.size());
     }
 #endif
+    static std::atomic<bool> told{false};
+    if (!told.exchange(true)) mkwvk::logf("vk: translator stamp %016llx, its parts: %s", (unsigned long long)h, parts.c_str());
     return h;
 }
 // A rejection depends on the translator, switches and the device's matrix limits.
