@@ -3253,6 +3253,14 @@ void state_record(const Program& p, const NvnState& s, const Targets& at, VkPrim
     if (!state_file) state_open_locked();
     if (state_file && state_seen.insert(h).second) fwrite(&r, sizeof r, 1, state_file), fflush(state_file);
 }
+// (ps5, 2026-12-13: Next sat on a black screen after "shaders 38808 of 38809" with every thread idle and nothing more in the log: the
+// stage trail's lines of the preparation say which step is the last one reached, and what each worker was on when none finished)
+#ifdef __PROSPERO__
+extern "C" void hos_ps5_trail(const char* fmt, ...);
+#define PREP_CRUMB(...) hos_ps5_trail("prep: " __VA_ARGS__)
+#else
+#define PREP_CRUMB(...) ((void)0)
+#endif
 /// (a compute program's first dispatch of this run: dispatch) the program in the list once, by its key alone, as a kCompute record
 void state_record_compute(uint64_t key) {
     static const bool off = env_on("RX_VK_NO_STATE_LIST");
@@ -3280,6 +3288,7 @@ void state_list_prepare(void (*progress)(size_t done, size_t total), bool open_s
     // (the player's own: this build's, and an older build's version 1 list, state_open_locked)
     for (const char* own : {"longshot_pipeline_states.bin", "longshot_pipeline_states_v1.bin"})
         for (const StateRec& r : state_list_read(state_list_path(own))) recs.push_back(r);
+    PREP_CRUMB("state list: %zu records read (%zu shipped), the seed %s", recs.size(), shipped, open_seed ? "opened next" : "as it is");
     if (recs.empty() || (open_seed && !seed_open())) return;
     // the programs: each once (by its stages and the types it was translated for)
     struct Want { const StateRec* r; uint64_t key = 0; };
@@ -3333,14 +3342,17 @@ void state_list_prepare(void (*progress)(size_t done, size_t total), bool open_s
         }
     };
     std::vector<std::thread> threads;
+    PREP_CRUMB("state list: %zu programs to translate, %u workers", want.size(), std::clamp(half_cpus(), 1u, 32u));
     for (unsigned i = 0; i < std::clamp(half_cpus(), 1u, 32u); i++) threads.emplace_back(worker);
     for (std::thread& t : threads) t.join();
+    PREP_CRUMB("state list: the programs translated (%zu made)", made.load());
     // then each pipeline, noted as a draw would note it
     std::unordered_set<uint64_t> keys;
     for (const Want& w : want)
         if (w.key) keys.insert(w.key);
     // (these keys only: the kept compute programs stay on disk for precompile_run, which builds their pipelines)
     program_cache_load_some(keys, [](Program& p) { ensure_layout(p); }, false);
+    PREP_CRUMB("state list: %zu programs read back from the cache", keys.size());
     // the variants made by other textures (the seed's are for nothing bound): translated with the answers the game's gave
     // (a record with variant 0 and no answers or questions stands for the variant nothing bound makes: a list converted from records
     // that hold no texture answers has those; a program without textures has variant 0 already, and is found as it is)
@@ -3387,8 +3399,10 @@ void state_list_prepare(void (*progress)(size_t done, size_t total), bool open_s
         }
     };
     threads.clear();
+    PREP_CRUMB("state list: %zu variants to translate", variant_of.size());
     for (unsigned i = 0; i < std::clamp(half_cpus(), 1u, 32u); i++) threads.emplace_back(variant_worker);
     for (std::thread& t : threads) t.join();
+    PREP_CRUMB("state list: the variants translated; the pipelines noted next");
     std::unordered_map<uint64_t, const Program*> plain_of;   // (by program key: the variant nothing bound makes)
     for (size_t i = 0; i < variant_of.size(); i++)
         if (made_plain[i]) plain_of.emplace(want[rec_program[variant_of[i]]].key, made_plain[i]);
@@ -3452,6 +3466,7 @@ void state_list_prepare(void (*progress)(size_t done, size_t total), bool open_s
              "load them (RX_VK_STATE_GIVE_BACK=0: kept for the session, as before)", back.programs, back.modules,
              back.code_bytes / 1048576.0, back.kept);
     }
+    PREP_CRUMB("state list: done (%zu pipelines noted)", noted_n);
     if (open_seed && !env_on("RX_VK_SEED_CHECK")) seed_close();
 }
 
@@ -14163,17 +14178,22 @@ bool prepare_run(void (*progress)(size_t done, size_t total), bool background, b
             warm_credited += step, work += step;
         }
     };
+    std::atomic<unsigned> prep_slots{0};
+    std::atomic<uint64_t> prep_cur[64]{};   // (what each worker is on: (program + 1) << 8 | part; 0: gone)
     const auto worker = [&] {
         ub_thread_off();   // (a background thread: see ub_thread_off)
         // (below normal, and half the CPUs, below: on all of them at High the driver's compiles froze the whole PC)
         SetThreadPriority(GetCurrentThread(), background ? THREAD_PRIORITY_IDLE : THREAD_PRIORITY_BELOW_NORMAL);
         // (a preparation thread, its modules side by side where intel_prepare_open; in play, background, as play's: vk_internal.h)
         const IntelPrepareLane lane(!background);
+        const unsigned slot = prep_slots++ % 64;
+        struct SlotOff { std::atomic<uint64_t>& a; ~SlotOff() { a.store(0); } } slot_off{prep_cur[slot]};
         for (;;) {
             if (prepare_stopped()) return;
             const size_t i = next++;
             if (i >= total) return;
             const size_t k = order[i / 3];
+            prep_cur[slot].store(((uint64_t)k + 1) << 8 | (uint64_t)(i % 3));
             if (seed_is_compute(k)) {   // (longshot) a compute program with each of its texture variants, each warmed
                 if (i % 3 == 0) {
                     warm_credited = 0, warm_seen = false;
@@ -14215,15 +14235,37 @@ bool prepare_run(void (*progress)(size_t done, size_t total), bool background, b
         logf("vk: preparation: %u workers for the shader programs (%u CPUs usable; %s)", workers, cpus,
              segment_heap() ? "the segment heap: as many as the free memory allows" : "half the CPUs");
     for (unsigned i = 0; i < workers; i++) threads.emplace_back(worker);
+    auto stall_at = std::chrono::steady_clock::now();
+    size_t stall_done = 0;
+    unsigned stall_told = 0;
     while (done.load() < total && !prepare_stopped()) {
         prepare_programs_done().total.store(programs), prepare_programs_done().done.store(steps.finished.load());
         if (progress) progress(work_of.done(work.load()), programs);   // (in programs' worth, as the log counts them, PrepareWork)
         compute_compiles_log();
         Sleep(100);
+        {   // (a stall: nothing finished for 15 s, then 30, 45...: what each worker is on, in the stage trail)
+            const size_t d = steps.finished.load();
+            const auto now = std::chrono::steady_clock::now();
+            if (d != stall_done) stall_done = d, stall_at = now, stall_told = 0;
+            else if (stall_told < 6 && now - stall_at > std::chrono::seconds(15 * (stall_told + 1))) {
+                stall_told++;
+                char on[512];
+                size_t n = 0;
+                on[0] = 0;
+                for (unsigned sl = 0; sl < 64 && n + 48 < sizeof on; sl++)
+                    if (const uint64_t v = prep_cur[sl].load())
+                        n += (size_t)snprintf(on + n, sizeof on - n, " [%u: program %llu part %u]", sl, (unsigned long long)((v >> 8) - 1), (unsigned)(v & 255));
+                PREP_CRUMB("no program finished for %u s (%zu of %zu done, next %zu of %zu items); on:%s", 15 * stall_told, d, programs,
+                           next.load(), total, on);
+            }
+        }
         if (next.load() >= total + threads.size()) break;
     }
+    PREP_CRUMB("programs: the loop is over (%zu done of %zu), the workers joined next", done.load(), total);
     for (auto& t : threads) t.join();
+    PREP_CRUMB("programs: the workers joined");
     if (!prepare_stopped()) prepare_programs_done().done.store(steps.finished.load());   // (the last count the builder is told)
+    PREP_CRUMB("programs: the state list next");
     if (!background) state_list_prepare(nullptr);   // (in play it is too late for the precompile: an update's is state_list_run, before)
     if (!env_on("RX_VK_SEED_CHECK")) seed_close();
     if (prepare_stopped()) {   // (closed: what was made is in the program cache already, the rest is made at the next start)
@@ -14238,6 +14280,7 @@ bool prepare_run(void (*progress)(size_t done, size_t total), bool background, b
          "texture variants, %zu at the limit) in %.1f s", programs, background ? " in play" : "", made.load(), (long long)failed, libs.load(), variants.load(),
          asking.load(), capped.load(), std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     shader_fail_lines();   // (the failed by their "not translated" lines, all of them: those lines stop at 30 programs each)
+    PREP_CRUMB("programs prepared: %zu", programs);
     if (warm_cs && apart) {
         warming_apart = true;
         const auto w0 = std::chrono::steady_clock::now();
