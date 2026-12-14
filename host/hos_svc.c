@@ -523,6 +523,19 @@ void a64_svc(Ctx *c, uint32_t imm) {
             hos_log("svcBreak: reason %#llx, %llu bytes at %#llx: %s; lr %#llx", (unsigned long long)c->x[0], (unsigned long long)c->x[2],
                     (unsigned long long)c->x[1], hex, (unsigned long long)c->x[30]);
         }
+        {   /* (2026-12-14) the movie library's own thread aborting (the log: result 1 at lr 0x8505c03c, 20 ms after
+               nn::movie::Initialize) ends that thread, as svcExitThread does, and not the title: the abort left its virtual core
+               held for good (ModuleSystemWorker4 waited 250 ms for it each time: the title screen ran at 22 fps), and the
+               game's join of it on New Game never came back. HOS_MOVIE_BREAK_FATAL=1: the title's fatal, as before */
+            HosThread *self = hos_self();
+            const char *e = getenv("HOS_MOVIE_BREAK_FATAL");
+            if (self && !strcmp(self->name, "MovieOperateThread") && !(e && *e == '1')) {
+                hos_log("svcBreak: MovieOperateThread ends (its movies will not play)");
+                hos_vcore_away();
+                ExitThread(0);
+                return;
+            }
+        }
         hos_fatal(c, "svcBreak(reason %#llx, info %#llx, size %#llx)", (unsigned long long)c->x[0],
                   (unsigned long long)c->x[1], (unsigned long long)c->x[2]);
         return;
