@@ -29,12 +29,54 @@ sdk=$kit/sdk
 recipe=$kit/ps5_recipe.json
 dav1d_lib=$kit/dav1d/src/libdav1d.a
 dav1d_inc=$kit/dav1d/include-src
-clang=${GRAPNEL_NEXT_CLANG:-$root/src/tools/llvm/bin/clang}
+H=${GRAPNEL_NEXT_HOME:-$HOME/grapnel-next}   # (build-next.sh's build home, where tools.lock's tools are)
+# (a clang that runs: the build home's first. The copy under the Windows drive is the same binary, but that drive is
+#  not always mounted with the execute bit, which is what "no clang at ..." means when it is there)
+pick_exe() {
+    local p
+    for p in "$@"; do
+        [[ -x $p && -f $p ]] && { echo "$p"; return 0; }
+    done
+    return 1
+}
+clang_where=("$H/src/tools/llvm/bin/clang" "$H"/tools-store/toolchain/llvm*/bin/clang "$root/src/tools/llvm/bin/clang")
+clang=${GRAPNEL_NEXT_CLANG:-$(pick_exe "${clang_where[@]}" || true)}
 [[ -d $sdk/target/include ]] || { echo "no PS5 payload SDK at $sdk (GRAPNEL_NEXT_KIT)" >&2; exit 2; }
 [[ -f $recipe ]] || { echo "no $recipe" >&2; exit 2; }
-[[ -x $clang ]] || { echo "no clang at $clang (GRAPNEL_NEXT_CLANG)" >&2; exit 2; }
-ld=${GRAPNEL_NEXT_LD:-$(dirname "$clang")/ld.lld}
-[[ -x $ld ]] || { echo "no ld.lld at $ld (GRAPNEL_NEXT_LD)" >&2; exit 2; }
+if [[ -z $clang || ! -x $clang ]]; then
+    # (a Windows drive is often mounted without the execute bit, so the binary is there and will not run: a copy on
+    #  the Linux side, made once and used again after that)
+    src_clang=""
+    for p in "${clang_where[@]}"; do
+        [[ -f $p ]] && { src_clang=$p; break; }
+    done
+    if [[ -n $src_clang ]]; then
+        cache=${GRAPNEL_NEXT_TOOLS:-$HOME/.cache/grapnel-next/llvm/bin}
+        mkdir -p "$cache"
+        for t in clang ld.lld; do
+            from=$(dirname "$src_clang")/$t
+            [[ -f $from ]] || continue
+            if [[ ! -x $cache/$t || $from -nt $cache/$t ]]; then
+                echo "the toolchain on that drive does not run there: copying $t to $cache" >&2
+                cp -f "$from" "$cache/$t"
+                chmod +x "$cache/$t"
+            fi
+        done
+        [[ -x $cache/clang ]] && clang=$cache/clang
+    fi
+fi
+if [[ -z $clang || ! -x $clang ]]; then
+    echo "no clang that runs (set GRAPNEL_NEXT_CLANG). Looked at:" >&2
+    printf '  %s\n' "${clang_where[@]}" >&2
+    exit 2
+fi
+ld_where=("$(dirname "$clang")/ld.lld" "$H/src/tools/llvm/bin/ld.lld" "$H"/tools-store/toolchain/llvm*/bin/ld.lld)
+ld=${GRAPNEL_NEXT_LD:-$(pick_exe "${ld_where[@]}" || true)}
+if [[ -z $ld || ! -x $ld ]]; then
+    echo "no ld.lld that runs (set GRAPNEL_NEXT_LD). Looked at:" >&2
+    printf '  %s\n' "${ld_where[@]}" >&2
+    exit 2
+fi
 [[ -f $dav1d_lib ]] || { echo "no cross-built dav1d at $dav1d_lib" >&2; exit 2; }
 [[ -f $dav1d_inc/dav1d/dav1d.h ]] || { echo "no dav1d headers at $dav1d_inc" >&2; exit 2; }
 command -v pkg-config >/dev/null || { echo "pkg-config is needed (sudo apt install pkg-config)" >&2; exit 2; }
