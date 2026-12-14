@@ -334,6 +334,17 @@ static void players_read(void) {
             if (samples[k].buttons & PAD_INTERCEPTED) pad_st.intercepted++;
             if (!samples[k].connected) { pad_st.not_connected++; continue; }
             p->seen_ns = pad_now_ns();
+            {   /* (what the console's pad reports changes, on the stage trail: raw buttons, whether the shell holds the pad, L2 and R2) */
+                static uint32_t was_buttons = ~0u;
+                static int n_told;
+                if (samples[k].buttons != was_buttons && n_told < 200) {
+                    extern void hos_ps5_trail(const char *fmt, ...);
+                    n_told++;
+                    hos_ps5_trail("ps5: pad: the console's buttons now %#x (%s)", (unsigned)samples[k].buttons,
+                                  (samples[k].buttons & PAD_INTERCEPTED) ? "the shell has the pad" : "the game's");
+                    was_buttons = samples[k].buttons;
+                }
+            }
             if (!(samples[k].buttons & PAD_INTERCEPTED)) p->last = samples[k];
             else memset(p->last.gyro, 0, sizeof p->last.gyro);   /* (the shell has the pad: the aim stops, it does not
                                                                      keep the last turn) */

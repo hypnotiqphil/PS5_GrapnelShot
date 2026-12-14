@@ -1671,6 +1671,19 @@ static void npad_states(Ctx *c) {
     }
     if (connected && !played) {
         read_input(&buttons, &taps, stick);
+#ifdef __PROSPERO__
+        {   /* (ps5: what the game is given changes, on the log: which buttons, whether the menu holds the input, and the raw pad) */
+            static uint64_t was_b = ~0ULL, was_raw = ~0ULL;
+            static int was_held = -1, n_told;
+            const int held_now = hos_input_held();
+            if ((buttons != was_b || pad_raw_game != was_raw || held_now != was_held) && n_told < 400) {
+                n_told++;
+                hos_log("hid: given to the game: buttons %#llx (the pad's raw %#llx), sticks %d %d %d %d, the menu holds the input: %d",
+                        (unsigned long long)buttons, (unsigned long long)pad_raw_game, stick[0], stick[1], stick[2], stick[3], held_now);
+                was_b = buttons, was_raw = pad_raw_game, was_held = held_now;
+            }
+        }
+#endif
         const int sprint_enabled = sprint_frame;
         const int synthetic_sprint = buttons >> B_SPRINT & 1;
         buttons &= ~(1ULL << B_SPRINT);
