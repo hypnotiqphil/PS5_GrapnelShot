@@ -381,6 +381,7 @@ static int log_take_locked(char **out) {
    title's own writes under /data are held back by the console (Grapnel's fifth run: 131 ms, then seconds a write), which is
    what the storage broker is for (host/posix/ps5_broker.h): a batch goes through it at the file's end when it is there,
    through stdio otherwise. Called with log_write_lock held, or by a thread that could not queue its line */
+void hos_ps5_trail(const char *fmt, ...);   /* (host/posix/ps5_platform.c: the stage trail) */
 #include "ps5_broker.h"
 FILE *hos_log_tee;
 char hos_log_tee_path[HB_MAX_PATH + 1];   /* (host/hos_main.c game_main: the file's path, for the broker) */
@@ -618,6 +619,22 @@ static int log_queue(const char *line) {
         }
         --log_count;
     }
+#ifdef __PROSPERO__
+    /* (ps5, Grapnel Shot Next: a full queue drops the line and counts it, as the console's own queue (below, for another build) did,
+       and no game thread waits for the writer. The writer is held in a write the console holds back (hookshot_log.txt under /data
+       with the broker off, or klog's pipe): hookshot_log.txt stopped at 132 s in a run that went on to 2,300 s, the queue filled,
+       and every thread that logged took log_write_lock in log_out and waited behind it: the stage trail's "srw:" lines, then
+       nothing, a black screen for ever. The stage trail is not queued) */
+    if (!log_closed && log_count >= 2048) {
+        static volatile LONG dropped;
+        const LONG d = __atomic_add_fetch(&dropped, 1, __ATOMIC_RELAXED);
+        ReleaseSRWLockExclusive(&log_lock);
+        free(s);
+        if (d == 1 || d % 5000 == 0)
+            hos_ps5_trail("log: the queue is full (the writer is held in a write): %ld lines dropped so far; the stage trail goes on", (long)d);
+        return 1;
+    }
+#endif
     const int closed = log_closed;
     ReleaseSRWLockExclusive(&log_lock);
     const int crash = log_queue_crash(line);
