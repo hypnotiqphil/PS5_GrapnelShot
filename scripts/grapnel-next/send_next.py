@@ -450,7 +450,7 @@ def backup_saves(console, state, saves, log):
     log("saves: %d files copied to %s" % (n, dest))
 
 
-def send(console, build, state, host, p, log):
+def send(console, build, state, host, p, log, resend=()):
     journal = Journal(state, host)
     title_local, data_local = os.path.join(build, TITLE_ID), os.path.join(build, "data")
     data = {rel: os.path.join(data_local, *rel.split("/")) for rel in local_tree(data_local)}
@@ -477,6 +477,9 @@ def send(console, build, state, host, p, log):
             continue
         crc = crc32_file(local)
         known = journal.files.get(remote, {})
+        if any(remote.endswith("/" + n) for n in resend):   # (--resend: sent whole again, whatever the journal says)
+            todo.append((local, remote, size, 0, crc))
+            continue
         if known.get("size") == size and known.get("crc") == crc and t == size and not known.get("begun"):
             continue
         # (a cut upload goes on from where it stopped only for a big file: eboot.bin, resumed after a refused send, came out
@@ -574,6 +577,7 @@ def main():
                     "(HOOKSHOT_PS5_LOG_UDP in hookshot_env.txt; listen with udp-log.py); '' takes it out again")
     ap.add_argument("--set", action="append", default=[], metavar="NAME=VALUE", help="a line made in hookshot_env.txt (repeat it for more); "
                     "NAME= alone takes the setting out")
+    ap.add_argument("--resend", action="append", default=[], metavar="FILE", help="a file sent whole again even if the journal says it is there (its name, e.g. eboot.bin)")
     ap.add_argument("--yes", action="store_true", help="no question before sending")
     ap.add_argument("--probe", action="store_true", help="only say what answers on the console")
     ap.add_argument("--logs", action="store_true", help="only bring the console's logs back into <state>/console-logs/")
@@ -630,7 +634,7 @@ def main():
             log("nothing sent")
             return 1
         backup_saves(c, a.state, p["saves"], log)
-        send(c, a.build, a.state, a.host, p, log)
+        send(c, a.build, a.state, a.host, p, log, a.resend)
         bad, crc = verify(c, a.build, p)
         if bad:
             log("verify: differs:\n  " + "\n  ".join(bad))
