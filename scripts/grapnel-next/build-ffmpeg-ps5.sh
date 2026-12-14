@@ -4,13 +4,18 @@
 # movies: there host/nn_video.c talks to a real FFmpeg on the console. Next has none, and host/posix/ps5_dav1d.c
 # stands in for libavcodec and libswscale with dav1d alone.
 #
-# Oberon builds dav1d here too; the kit already has it cross-built (kit/dav1d), so this uses that one and builds
-# FFmpeg alone.
+# Two things differ from Oberon's script:
+#   - the kit already has dav1d cross-built (kit/dav1d), so FFmpeg is built against that one and dav1d is not built
+#     again (no meson or ninja needed);
+#   - the compiler is the kit's own clang with the flags in kit/ps5_recipe.json, not the payload SDK's prospero-*
+#     wrappers: those ask prospero-llvm-config for LLVM's bindir, which needs an llvm-config on the PATH that only
+#     build-next.sh puts there.
 #
 #   wsl bash /mnt/e/GrapnelNext/src/scripts/grapnel-next/build-ffmpeg-ps5.sh
 #
-# It writes E:\GrapnelNext\ps5-deps\ffmpeg (outside the kit, which a toolchain update replaces), and does nothing
-# when that is already built from these versions. Needs the network, pkg-config, make, and nasm for the assembly.
+# It writes E:\GrapnelNext\ps5-deps\ffmpeg (outside the kit, which a toolchain update replaces), and does nothing when
+# that is already built from these versions. Needs the network and make; nasm, llvm-ar and llvm-nm are used when they
+# are there, else the assembly is left out and the system's ar, ranlib and nm are used.
 set -euo pipefail
 
 root=${GRAPNEL_NEXT_ROOT:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.." && pwd)}
@@ -21,22 +26,41 @@ FFMPEG_VER=9.0.2
 DAV1D_VER=1.5.1          # (the kit's: what the console's log names)
 
 sdk=$kit/sdk
+recipe=$kit/ps5_recipe.json
 dav1d_lib=$kit/dav1d/src/libdav1d.a
 dav1d_inc=$kit/dav1d/include-src
-[[ -x $sdk/bin/prospero-clang ]] || { echo "no PS5 SDK at $sdk (GRAPNEL_NEXT_KIT)" >&2; exit 2; }
+clang=${GRAPNEL_NEXT_CLANG:-$root/src/tools/llvm/bin/clang}
+[[ -d $sdk/target/include ]] || { echo "no PS5 payload SDK at $sdk (GRAPNEL_NEXT_KIT)" >&2; exit 2; }
+[[ -f $recipe ]] || { echo "no $recipe" >&2; exit 2; }
+[[ -x $clang ]] || { echo "no clang at $clang (GRAPNEL_NEXT_CLANG)" >&2; exit 2; }
+ld=${GRAPNEL_NEXT_LD:-$(dirname "$clang")/ld.lld}
+[[ -x $ld ]] || { echo "no ld.lld at $ld (GRAPNEL_NEXT_LD)" >&2; exit 2; }
 [[ -f $dav1d_lib ]] || { echo "no cross-built dav1d at $dav1d_lib" >&2; exit 2; }
 [[ -f $dav1d_inc/dav1d/dav1d.h ]] || { echo "no dav1d headers at $dav1d_inc" >&2; exit 2; }
 command -v pkg-config >/dev/null || { echo "pkg-config is needed (sudo apt install pkg-config)" >&2; exit 2; }
 command -v make >/dev/null || { echo "make is needed (sudo apt install build-essential)" >&2; exit 2; }
-host_cc=${PS5_CLANG:-$(command -v clang || command -v gcc)}
+command -v python3 >/dev/null || { echo "python3 is needed (it reads the kit's recipe)" >&2; exit 2; }
+host_cc=${PS5_CLANG:-$(command -v clang || command -v gcc || true)}
 [[ -n $host_cc ]] || { echo "a native clang or gcc is needed for FFmpeg's build-time tools" >&2; exit 2; }
+
+# (the archive tools: LLVM's where the build keeps them, else the system's. Either reads and writes these objects)
+pick() {
+    local n=$1 d
+    for d in ${GRAPNEL_NEXT_LLVM_BIN:-} "$HOME"/grapnel-next/tools-store/toolchain/*/bin "$(dirname "$clang")"; do
+        [[ -x $d/$n ]] && { echo "$d/$n"; return 0; }
+    done
+    command -v "$n" 2>/dev/null || command -v "${n#llvm-}" 2>/dev/null || return 1
+}
+ar=$(pick llvm-ar) || { echo "no llvm-ar or ar (sudo apt install binutils)" >&2; exit 2; }
+ranlib=$(pick llvm-ranlib) || { echo "no llvm-ranlib or ranlib" >&2; exit 2; }
+nm=$(pick llvm-nm) || { echo "no llvm-nm or nm" >&2; exit 2; }
 nasm=$(command -v nasm || true)
 asm_args=()
 if [[ -n $nasm ]]; then
     asm_args+=(--x86asmexe="$nasm")
 else
     asm_args+=(--disable-x86asm)
-    echo "nasm not found: FFmpeg's x86 assembly is left out (slower swscale; dav1d keeps its own)" >&2
+    echo "nasm not found: FFmpeg's x86 assembly is left out (sudo apt install nasm for a faster swscale)" >&2
 fi
 
 stamp="$FFMPEG_VER $DAV1D_VER $(sha256sum "$0" | cut -c1-16) $(sha256sum "$dav1d_lib" | cut -c1-16)"
@@ -49,6 +73,34 @@ build=$work/build-ffmpeg
 rm -rf -- "$build"
 mkdir -p "$build/ffmpeg" "$build/empty-libs" "$work/downloads" "$prefix"
 
+# The console's compiler as the builder drives it: kit/ps5_recipe.json's compile.c flags, the SDK filled in.
+python3 - "$recipe" "$sdk" "$clang" "$build/ps5-cc" <<'PY'
+import json, os, shlex, sys
+recipe, sdk, clang, out = sys.argv[1:5]
+c = json.load(open(recipe))["compile"]["c"]
+fill = lambda xs: " ".join(shlex.quote(x.replace("{sdk}", sdk)) for x in xs)
+with open(out, "w") as f:
+    f.write('#!/usr/bin/env bash\nexec %s %s "$@" %s\n' % (shlex.quote(clang), fill(c["before"]), fill(c.get("after", []))))
+os.chmod(out, 0o755)
+PY
+# (clang's PS5 driver runs "prospero-lld": the payload SDK's wrapper of that name needs an llvm-config on the PATH,
+#  so this one stands for it and is the builder's own lld)
+mkdir -p "$build/bin"
+printf '#!/usr/bin/env bash\nexec %s "$@"\n' "$ld" > "$build/bin/prospero-lld"
+chmod +x "$build/bin/prospero-lld"
+export PATH="$build/bin:$PATH"
+
+# (the SDK has no libm of its own: an empty one for the link tests that ask for it, as Oberon's script does)
+"$ar" rc "$build/empty-libs/libm.a"
+
+# (before the download: that the console's compiler compiles and links here, which is all FFmpeg's configure does)
+printf 'int main(void){return 0;}\n' > "$build/probe.c"
+if ! "$build/ps5-cc" "$build/probe.c" -o "$build/probe.elf" -L"$build/empty-libs" -lm > "$build/probe.log" 2>&1; then
+    echo "the console's compiler cannot build here:" >&2
+    tail -12 "$build/probe.log" >&2
+    exit 1
+fi
+
 tar=$work/downloads/ffmpeg-$FFMPEG_VER.tar.xz
 if [[ ! -f $tar ]]; then
     echo "ffmpeg: fetching $FFMPEG_VER"
@@ -57,8 +109,6 @@ if [[ ! -f $tar ]]; then
 fi
 tar -xJf "$tar" -C "$build/ffmpeg" --strip-components=1
 
-# (the SDK has no libm of its own: an empty one for the link tests that ask for it, as Oberon's script does)
-"$sdk/bin/prospero-ar" rc "$build/empty-libs/libm.a"
 
 cat > "$build/dav1d.pc" <<PC
 Name: dav1d
@@ -71,8 +121,7 @@ PC
 echo "ffmpeg: configuring ($FFMPEG_VER, dav1d $DAV1D_VER)"
 (cd "$build/ffmpeg" && PKG_CONFIG_LIBDIR="$build" ./configure --prefix="$prefix" \
     --enable-cross-compile --target-os=freebsd --arch=x86_64 --cpu=znver2 \
-    --cc="$sdk/bin/prospero-clang" --cxx="$sdk/bin/prospero-clang++" --ar="$sdk/bin/prospero-ar" \
-    --ranlib="$sdk/bin/prospero-ranlib" --nm="$sdk/bin/prospero-nm" --host-cc="$host_cc" \
+    --cc="$build/ps5-cc" --ar="$ar" --ranlib="$ranlib" --nm="$nm" --host-cc="$host_cc" \
     "${asm_args[@]}" \
     --pkg-config=pkg-config --pkg-config-flags=--static \
     --enable-static --disable-shared --enable-pic --disable-programs --disable-doc --disable-debug \
