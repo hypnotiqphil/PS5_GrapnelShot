@@ -387,7 +387,7 @@ class Progress:
             sys.stdout.flush()
 
 
-def env_text(old, nup_at):
+def env_text(old, nup_at, log_udp=None):
     """hookshot_env.txt with its HOOKSHOT_PS5_NUP line made for nup_at (none when the game file is the data folder's own)"""
     lines = [l for l in (old or "").splitlines() if not l.strip().startswith(NUP_ENV + "=") and l.strip() != ENV_NOTE]
     if not any(l.strip() and not l.strip().startswith("#") for l in lines):   # (no settings there yet: Next's own, ps5/hookshot_env.next.txt)
@@ -398,12 +398,15 @@ def env_text(old, nup_at):
         except OSError:
             pass
     text = "\n".join(lines).rstrip("\n") + "\n" if any(l.strip() for l in lines) else ""
+    if log_udp is not None:   # (--log-udp: every log line also goes to the PC as a UDP datagram; "" takes it out)
+        text = "\n".join(l for l in text.splitlines() if not l.strip().startswith("HOOKSHOT_PS5_LOG_UDP=")).rstrip("\n")
+        text = (text + "\n" if text else "") + ("HOOKSHOT_PS5_LOG_UDP=%s\n" % log_udp if log_udp else "")
     if nup_at and nup_at != REMOTE_DATA + "/game.nup":
         text += ("\n" if text else "") + "%s\n%s=%s\n" % (ENV_NOTE, NUP_ENV, nup_at)
     return text
 
 
-def plan(console, build, place, nup, nup_at):
+def plan(console, build, place, nup, nup_at, log_udp=None):
     title, game_dir = place_paths(place)
     if place != INTERNAL and not (console.isdir(place) and console.entries(place)):
         raise SendError("no extension disk at %s on the console" % place)
@@ -421,7 +424,7 @@ def plan(console, build, place, nup, nup_at):
         p["nup"], p["nup_at"] = None, remote if console.size(remote) is not None else None
     old_env = console.read(REMOTE_DATA + "/" + ENV_FILE) if console.size(REMOTE_DATA + "/" + ENV_FILE) is not None else None
     p["env_old"] = old_env.decode("utf-8", "replace") if old_env is not None else None
-    p["env"] = env_text(p["env_old"], p["nup_at"])
+    p["env"] = env_text(p["env_old"], p["nup_at"], log_udp)
     return p
 
 
@@ -558,6 +561,8 @@ def main():
     g.add_argument("--nup-at", help="the game file already on the console (its path there): named in hookshot_env.txt, "
                    "nothing sent or read there")
     ap.add_argument("--place", default=INTERNAL, choices=PLACES, help="where the title and the game file go (default internal)")
+    ap.add_argument("--log-udp", default=None, metavar="IP:PORT", help="every log line also goes to this PC address as a UDP datagram "
+                    "(HOOKSHOT_PS5_LOG_UDP in hookshot_env.txt; listen with udp-log.py); '' takes it out again")
     ap.add_argument("--yes", action="store_true", help="no question before sending")
     ap.add_argument("--probe", action="store_true", help="only say what answers on the console")
     ap.add_argument("--logs", action="store_true", help="only bring the console's logs back into <state>/console-logs/")
@@ -591,7 +596,7 @@ def main():
         if a.logs:
             fetch_logs(c, a.state, log)
             return 0
-        p = plan(c, a.build, a.place, a.nup, a.nup_at)
+        p = plan(c, a.build, a.place, a.nup, a.nup_at, a.log_udp)
         log("")
         log("title:      %s (%s)" % (p["title"], "replaced" if p["title_there"] else "new"))
         log("data:       %s (%s)" % (REMOTE_DATA, "updated, nothing removed" if p["data_there"] else "new"))
