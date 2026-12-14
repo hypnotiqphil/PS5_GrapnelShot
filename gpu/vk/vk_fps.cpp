@@ -102,6 +102,9 @@ fs::Frame fps_last_frame() {
     return last_frame;
 }
 
+#ifdef __PROSPERO__
+extern "C" void hos_ps5_trail(const char* fmt, ...);
+#endif
 void fps_presented() {
     static const bool perf_ticked = perf_report_init();   // (the launcher's tick, read at the first present)
     const bool perf = perf_ticked && perf_measure.load(std::memory_order_relaxed);   // (off again if unticked in play)
@@ -114,6 +117,22 @@ void fps_presented() {
     static int last_level = 0;
     static int64_t last_other[2] = {}, last_rt[fs::kRtParts] = {};
     tt.presenter = true;
+#ifdef __PROSPERO__
+    {   // (ps5: the draws the renderer made and left out, on the stage trail every 600 presents, 10 s: the log file is cut off early)
+        static int64_t n_present = 0, d0 = 0, sk0 = 0, di0 = 0, pl0 = 0, w0 = 0, ps0 = 0;
+        if (++n_present % 600 == 0) {
+            int64_t d = 0, sk = 0, di = 0, pl = 0, ps = 0, w = 0;
+            double wms = 0;
+            draw_stats(&d, &sk, &di, &pl);
+            draw_stats3(&ps, &w, &wms);
+            hos_ps5_trail("renderer: in the last 600 presents %lld draws, %lld left out, %lld dispatches, %lld pipelines made, %lld "
+                          "draws waited for a pipeline or a translation (%.0f ms in all), %lld left out for one not ready",
+                          (long long)(d - d0), (long long)(sk - sk0), (long long)(di - di0), (long long)(pl - pl0), (long long)(w - w0),
+                          wms, (long long)(ps - ps0));
+            d0 = d, sk0 = sk, di0 = di, pl0 = pl, w0 = w, ps0 = ps;
+        }
+    }
+#endif
     if (hold_gap.exchange(false, std::memory_order_acq_rel)) last_at = 0;   // (a hold in the background: no frame across it)
     {   // (the host times its sleeps only while the Breakdown shows: told when that changes)
         static int told = 0;
