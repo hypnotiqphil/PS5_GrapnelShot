@@ -479,7 +479,9 @@ def send(console, build, state, host, p, log):
         known = journal.files.get(remote, {})
         if known.get("size") == size and known.get("crc") == crc and t == size and not known.get("begun"):
             continue
-        offset = t if known.get("begun") and known.get("crc") == crc and t is not None and t < size else 0
+        # (a cut upload goes on from where it stopped only for a big file: eboot.bin, resumed after a refused send, came out
+        # with another CRC than its source (verify, 14/12): a file under 2 GB is sent whole)
+        offset = t if known.get("begun") and known.get("crc") == crc and t is not None and t < size and size > (2 << 30) else 0
         todo.append((local, remote, size, offset, crc))
     total = sum(s - o for _, _, s, o, _ in todo)
     log("send: %d files, %d already there; %.2f GB to send" % (len(jobs), len(jobs) - len(todo), total / 1e9))
