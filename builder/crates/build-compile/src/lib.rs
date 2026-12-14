@@ -1286,7 +1286,15 @@ fn link_ps5(
     for u in p.units.iter().filter(|u| matches!(u.module, Module::Game | Module::Renderer)) {
         let lift = matches!(u.kind, plan::Kind::LiftedIr | plan::Kind::LiftedHotIr | plan::Kind::LiftedColdIr | plan::Kind::LiftC);
         let renderer_own = u.module == Module::Renderer && !u.third_party;
-        if lift || renderer_own { whole.push(u.object.clone()) } else { archived.push(u.object.clone()) }
+        // (the host files that replace the runtime's weak hooks, builder/rt/a64_rt.c: a64_svc, a64_lookup_host, a64_call_miss,
+        // a64_unimplemented, a64_ijump_hook (a64_cntpct_host is host/mkw_glue.c's, which the lifted code's a64_poll_cur pulls
+        // in). Nothing refers to these names undefined (the runtime defines them
+        // weak), so an archive member holding the real one is never pulled in: the first run on the console reached the game's
+        // first system call, svc #0x29, and the runtime's default took it as a crash ("fatal: svc #0x29 at 0"). Linked whole,
+        // their strong definitions win)
+        const HOOKS: [&str; 3] = ["hos_svc.c", "hos_hostcall.c", "hos_setjmp.c"];
+        let hook = u.module == Module::Game && HOOKS.contains(&u.name.as_str());
+        if lift || renderer_own || hook { whole.push(u.object.clone()) } else { archived.push(u.object.clone()) }
     }
     let s = &o.settings;
     let lld = toolchain::find("lld", s);
