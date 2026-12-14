@@ -529,7 +529,7 @@ void a64_svc(Ctx *c, uint32_t imm) {
                game's join of it on New Game never came back. HOS_MOVIE_BREAK_FATAL=1: the title's fatal, as before */
             HosThread *self = hos_self();
             const char *e = getenv("HOS_MOVIE_BREAK_FATAL");
-            if (self && !strcmp(self->name, "MovieOperateThread") && !(e && *e == '1')) {
+            if (self && !strcmp(hos_thread_name(self), "MovieOperateThread") && !(e && *e == '1')) {
                 hos_log("svcBreak: MovieOperateThread ends (its movies will not play)");
                 hos_vcore_away();
                 ExitThread(0);
