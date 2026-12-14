@@ -267,6 +267,7 @@ typedef struct {
     pthread_mutex_t mu;
     pthread_cond_t cv;
     int done, priority;
+    void *reap;   /* (ps5: the thread's Reap: its stack, given back once it has ended) */
     int pinned;   /* (SetThreadAffinityMask set its affinity: thread_entry leaves it; under mu) */
     DWORD code;
     volatile int refs;
@@ -510,9 +511,49 @@ static void thread_finish(DWORD code) {
     pthread_setspecific(self_key, NULL);   /* (a registered thread's ExitThread: given back here, not again by the key) */
     thread_done(t, code);
 }
+#ifdef __PROSPERO__
+/* (2026-12-14, after Oberon's host/ps5/win32_ps5.c) A thread's stack can only go once it has ended: the thread is joinable and
+   hands itself at its end to a reaper thread, which joins it and gives the stack back. Before this every thread the game ever
+   made kept its stack (198 of them: CreateThread refused the next, the movie library's) */
+void hos_ps5_stack_free(void *base, size_t size);
+typedef struct Reap { struct Reap *next; pthread_t th; void *stack; size_t size; int created; } Reap;
+static Reap *reap_list;
+static pthread_mutex_t reap_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t reap_wake = PTHREAD_COND_INITIALIZER;
+static pthread_once_t reaper_once = PTHREAD_ONCE_INIT;
+static void *reaper_main(void *unused) {
+    (void)unused;
+    pthread_mutex_lock(&reap_lock);
+    for (;;) {
+        while (!reap_list) pthread_cond_wait(&reap_wake, &reap_lock);
+        Reap *r = reap_list;
+        reap_list = r->next;
+        pthread_mutex_unlock(&reap_lock);
+        pthread_join(r->th, NULL);
+        hos_ps5_stack_free(r->stack, r->size);
+        free(r);
+        pthread_mutex_lock(&reap_lock);
+    }
+    return NULL;
+}
+static void reaper_start(void) {
+    pthread_t t;
+    if (pthread_create(&t, NULL, reaper_main, NULL) == 0) pthread_detach(t);
+}
+static void reap_hand_over(Reap *r) {
+    while (!__atomic_load_n(&r->created, __ATOMIC_ACQUIRE)) sched_yield();   /* (its maker has not yet set r->th) */
+    pthread_mutex_lock(&reap_lock);
+    r->next = reap_list, reap_list = r;
+    pthread_cond_signal(&reap_wake);
+    pthread_mutex_unlock(&reap_lock);
+}
+#endif
 static void *thread_entry(void *p) {
     HThread *t = (HThread *)p;
     self_thread = t;
+#ifdef __PROSPERO__
+    Reap *const reap = (Reap *)t->reap;
+#endif
     t->tid = posix_tid();
 #ifdef __PROSPERO__
     hos_ps5_thread_started();   /* (the IEEE MXCSR: a console thread starts FTZ/DAZ) */
@@ -539,6 +580,9 @@ static void *thread_entry(void *p) {
     __builtin_ia32_ldmxcsr(0x1F80);
 #endif
     thread_finish(t->fn(t->arg));
+#ifdef __PROSPERO__
+    if (reap) reap_hand_over(reap);   /* (joined once this function has returned) */
+#endif
     return NULL;
 }
 #ifndef __PROSPERO__   /* (ps5: a thread's stack is hos_ps5_stack's, of the size asked: CreateThread) */
@@ -599,6 +643,7 @@ HANDLE CreateThread(void *attr, SIZE_T stack, LPTHREAD_START_ROUTINE fn, void *a
        Reserved at the size asked, backed at its top only (hos_ps5_stack: HOOKSHOT_PS5_STACK_MB, 8 by default; RADV's
        pipeline compiles need more than 1.5 MiB, PLAN.md's r8). Not freed when the thread ends: phase 4 (a reaper, as the
        platform's wrap has) */
+    Reap *reap = NULL;
     const SIZE_T want = stack ? (stack + 0xFFFF) & ~(SIZE_T)0xFFFF : (8u << 20);
     {
         void *base = hos_ps5_stack(want);
@@ -608,6 +653,11 @@ HANDLE CreateThread(void *attr, SIZE_T stack, LPTHREAD_START_ROUTINE fn, void *a
             free(t); last_error = ERROR_NOT_ENOUGH_MEMORY; pthread_attr_destroy(&a); return NULL;
         }
         pthread_attr_setstack(&a, base, want);
+        pthread_once(&reaper_once, reaper_start);
+        reap = (Reap *)calloc(1, sizeof *reap);
+        if (!reap) { hos_ps5_stack_free(base, want); free(t); last_error = ERROR_NOT_ENOUGH_MEMORY; pthread_attr_destroy(&a); return NULL; }
+        reap->stack = base, reap->size = want;
+        t->reap = reap;
     }
 #else
     /* (Windows' default is the executable's: 8 MB here, as longshot-game.exe's /stack; guest threads ask 64 MB) */
@@ -619,11 +669,14 @@ HANDLE CreateThread(void *attr, SIZE_T stack, LPTHREAD_START_ROUTINE fn, void *a
         return NULL;
     }
 #endif
+#ifndef __PROSPERO__
     pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+#endif
     if (flags & CREATE_SUSPENDED) fprintf(stderr, "[win32] CreateThread: CREATE_SUSPENDED is not supported: started at once\n");
     int r;
 #ifdef __PROSPERO__   /* (grapnel next: the stack is ours, placed above: no size to grow) */
-    r = pthread_create(&t->th, &a, thread_entry, t);
+    r = pthread_create(&reap->th, &a, thread_entry, t);
+    if (!r) t->th = reap->th, __atomic_store_n(&reap->created, 1, __ATOMIC_RELEASE);
 #else
     for (;;) {   /* (glibc's reservation also counts a startup library's TLS block, which the floor above cannot see) */
         r = pthread_attr_setstacksize(&a, want) ? EINVAL : pthread_create(&t->th, &a, thread_entry, t);
@@ -636,6 +689,10 @@ HANDLE CreateThread(void *attr, SIZE_T stack, LPTHREAD_START_ROUTINE fn, void *a
     pthread_attr_destroy(&a);
     if (r) {
         fprintf(stderr, "[win32] CreateThread: pthread_create refused, error %d, %d made so far\n", r, (int)__atomic_load_n(&thread_made_n, __ATOMIC_RELAXED));
+#ifdef __PROSPERO__
+        hos_ps5_stack_free(reap->stack, reap->size);
+        free(reap);
+#endif
         free(t);
         last_error = error_of(r);
         return NULL;

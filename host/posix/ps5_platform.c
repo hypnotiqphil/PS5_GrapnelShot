@@ -544,6 +544,23 @@ static inline __attribute__((always_inline)) void *heap_map_counted(size_t bytes
     if (at == (void *)-1) heap_refusal_note(bytes);
     return at;
 }
+int hos_ps5_release(void *p, size_t size);
+static size_t stack_backed_bytes(void) {
+    static size_t backed_bytes;
+    if (!backed_bytes) {
+        const char *e = getenv("HOOKSHOT_PS5_STACK_MB");
+        backed_bytes = (size_t)(e && atoi(e) > 0 ? atoi(e) : 8) << 20;
+    }
+    return backed_bytes;
+}
+/* (2026-12-14, after Oberon's host/ps5/win32_ps5.c: a thread's stack given back once it has ended; win32_posix.c's reaper) */
+void hos_ps5_stack_free(void *base, size_t size) {
+    size = (size + UNIT - 1) & ~(size_t)(UNIT - 1);
+    const size_t backed = stack_backed_bytes();
+    const size_t top = size < backed + UNIT ? size - UNIT : backed;
+    if (hos_ps5_release(base, size)) return;
+    __atomic_sub_fetch(&acct_stacks, top, __ATOMIC_RELAXED), __atomic_sub_fetch(&acct_stack_n, 1, __ATOMIC_RELAXED);
+}
 void *hos_ps5_stack(size_t size) {
     static size_t backed_bytes;
     if (!backed_bytes) {
