@@ -8,7 +8,7 @@ rust-version.workspace = true
 
 [dependencies]
 # (a run's own settings read as the game reads them, without its runtime)
-api = { workspace = true, default-features = false }
+api = { path = "../../../game/crates/api", default-features = false }
 a64.workspace = true
 build-assets.workspace = true
 build-compile.workspace = true

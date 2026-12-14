@@ -582,6 +582,7 @@ static SIZE_T stack_want(SIZE_T stack) {
     return grown ? grown : want;
 }
 #endif
+static int thread_made_n;
 HANDLE CreateThread(void *attr, SIZE_T stack, LPTHREAD_START_ROUTINE fn, void *arg, DWORD flags, DWORD *id) {
     (void)attr;
     HThread *t = thread_new();
@@ -601,7 +602,11 @@ HANDLE CreateThread(void *attr, SIZE_T stack, LPTHREAD_START_ROUTINE fn, void *a
     const SIZE_T want = stack ? (stack + 0xFFFF) & ~(SIZE_T)0xFFFF : (8u << 20);
     {
         void *base = hos_ps5_stack(want);
-        if (!base) { free(t); last_error = ERROR_NOT_ENOUGH_MEMORY; pthread_attr_destroy(&a); return NULL; }
+        if (!base) {
+            static int noted;
+            if (noted++ < 20) fprintf(stderr, "[win32] CreateThread: no stack of %llu MiB (reserve or commit refused), %d made so far\n", (unsigned long long)(want >> 20), (int)__atomic_load_n(&thread_made_n, __ATOMIC_RELAXED));
+            free(t); last_error = ERROR_NOT_ENOUGH_MEMORY; pthread_attr_destroy(&a); return NULL;
+        }
         pthread_attr_setstack(&a, base, want);
     }
 #else
@@ -630,10 +635,12 @@ HANDLE CreateThread(void *attr, SIZE_T stack, LPTHREAD_START_ROUTINE fn, void *a
 #endif
     pthread_attr_destroy(&a);
     if (r) {
+        fprintf(stderr, "[win32] CreateThread: pthread_create refused, error %d, %d made so far\n", r, (int)__atomic_load_n(&thread_made_n, __ATOMIC_RELAXED));
         free(t);
         last_error = error_of(r);
         return NULL;
     }
+    __atomic_add_fetch(&thread_made_n, 1, __ATOMIC_RELAXED);
     if (id) {
         while (!t->tid) sched_yield();
         *id = (DWORD)t->tid;
