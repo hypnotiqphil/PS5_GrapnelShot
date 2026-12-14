@@ -390,6 +390,13 @@ class Progress:
 def env_text(old, nup_at):
     """hookshot_env.txt with its HOOKSHOT_PS5_NUP line made for nup_at (none when the game file is the data folder's own)"""
     lines = [l for l in (old or "").splitlines() if not l.strip().startswith(NUP_ENV + "=") and l.strip() != ENV_NOTE]
+    if not any(l.strip() and not l.strip().startswith("#") for l in lines):   # (no settings there yet: Next's own, ps5/hookshot_env.next.txt)
+        try:
+            with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "ps5", "hookshot_env.next.txt"),
+                      encoding="utf-8") as f:
+                lines = f.read().splitlines()
+        except OSError:
+            pass
     text = "\n".join(lines).rstrip("\n") + "\n" if any(l.strip() for l in lines) else ""
     if nup_at and nup_at != REMOTE_DATA + "/game.nup":
         text += ("\n" if text else "") + "%s\n%s=%s\n" % (ENV_NOTE, NUP_ENV, nup_at)
