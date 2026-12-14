@@ -366,18 +366,6 @@ HLE(_ZN2nn5codec5video10InitializeEv) {
 }
 HLE(_ZN2nn5codec5video8FinalizeEv) { RET(0); }
 
-/* (2026-12-14) nn::movie, the game's movie library's own service: the three imports it asked for were unimplemented (the log's
-   "unimplemented import _ZN2nn5movie10InitializeEv", IsInitialized and Finalize, from MovieOperateThread), so the library was
-   never told it was initialised. Nothing is emulated behind them: its decoding goes through nn::codec above. */
-static int movie_service_on;
-HLE(_ZN2nn5movie10InitializeEv) {
-    static int logged;
-    if (!logged++) hos_log("video: nn::movie::Initialize (the movie library's service: nothing behind it, its decoding is nn::codec's)");
-    __atomic_store_n(&movie_service_on, 1, __ATOMIC_RELEASE);
-    RET(0);
-}
-HLE(_ZN2nn5movie13IsInitializedEv) { RET(__atomic_load_n(&movie_service_on, __ATOMIC_ACQUIRE)); }
-HLE(_ZN2nn5movie8FinalizeEv) { __atomic_store_n(&movie_service_on, 0, __ATOMIC_RELEASE); RET(0); }
 
 /* ---- image pools ---- */
 /* MakeDecodeImagePreference(u16 w, u16 h, OutputFormat, TilingMode) -> the preference (returned through x8) */
