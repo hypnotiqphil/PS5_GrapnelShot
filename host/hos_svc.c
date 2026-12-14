@@ -511,6 +511,18 @@ void a64_svc(Ctx *c, uint32_t imm) {
         return;
     }
     case 0x26: { /* Break(reason, info, size) */
+        {   /* (2026-12-14) what the game's abort carries: its result code or message, and where it was called from */
+            uint8_t b[64];
+            uint64_t n = c->x[2] > sizeof b ? sizeof b : c->x[2];
+            const void *from = n ? hos_guest_range(c->x[1], n) : NULL;
+            if (from) memcpy(b, from, n); else n = 0;
+            char hex[140];
+            int h = 0;
+            for (uint64_t i = 0; i < n && h < (int)sizeof hex - 3; i++) h += snprintf(hex + h, sizeof hex - h, "%02x ", b[i]);
+            hex[h] = 0;
+            hos_log("svcBreak: reason %#llx, %llu bytes at %#llx: %s; lr %#llx", (unsigned long long)c->x[0], (unsigned long long)c->x[2],
+                    (unsigned long long)c->x[1], hex, (unsigned long long)c->x[30]);
+        }
         hos_fatal(c, "svcBreak(reason %#llx, info %#llx, size %#llx)", (unsigned long long)c->x[0],
                   (unsigned long long)c->x[1], (unsigned long long)c->x[2]);
         return;
