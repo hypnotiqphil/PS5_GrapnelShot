@@ -519,7 +519,21 @@ static void log_out(int close) {
     }
     if (log_on_writer) { log_drain_raw(0); return; }
     static char *batch[2048];
+#ifdef __PROSPERO__
+    /* (ps5, Grapnel Shot Next: a flush waits for the writer for 2 s at most. The writer can be held in a write the console holds
+       back (hookshot_log.txt under /data, the broker being off): the display's start called this at 633 s, the stage trail said
+       "srw: ... lock ... asked from log_out" and the game's first guest instruction never ran, 0 frames for 13 minutes. The lines
+       stay queued for the writer; the flush is given up) */
+    {
+        const ULONGLONG give_up = GetTickCount64() + 2000;
+        while (!TryAcquireSRWLockExclusive(&log_write_lock)) {
+            if (GetTickCount64() >= give_up) return;
+            Sleep(1);
+        }
+    }
+#else
     AcquireSRWLockExclusive(&log_write_lock);
+#endif
     AcquireSRWLockExclusive(&log_lock);
     until = log_crash_until();
     if (close) log_closed = 1;
