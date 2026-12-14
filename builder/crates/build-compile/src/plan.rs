@@ -336,7 +336,11 @@ pub fn plan(i: &Inputs) -> Result<Plan> {
     if game {
         p.link_game = matches!(o.mode, Mode::Game | Mode::GameOnly);
         if tc.ps5.is_some() {
-            // (the PS5: no FFmpeg, host/posix/ps5_noffmpeg's stand-ins; the movies are dav1d's, host/posix/ps5_dav1d.c)
+            // (the PS5: a real FFmpeg when it is cross-built (scripts/grapnel-next/build-ffmpeg-ps5.sh), else
+            //  host/posix/ps5_noffmpeg's stand-ins with the movies on dav1d alone, host/posix/ps5_dav1d.c)
+            if let Some((inc, _)) = tc.ps5.as_ref().and_then(|k| k.ffmpeg.as_ref()) {
+                p.notes.push(format!("FFmpeg for the console: {}", inc.display()));
+            }
             plan_host(i, &mut p, &host, &posix, &tracy_flags, &[])?;
         } else if linux {
             match packages::ffmpeg_linux(st) {
@@ -553,7 +557,14 @@ fn plan_host(
             let n = file_name(f);
             f.parent() != Some(posix) && !crate::ps5::HOST_LEFT_OUT.contains(&n.as_str())
         });
-        srcs.extend(crate::ps5::POSIX_SOURCES.iter().map(|f| posix.join(f)));
+        // (with a real FFmpeg for the console, host/posix/ps5_dav1d.c's stand-ins for libavcodec would collide with it)
+        let ps5_ffmpeg = tc.ps5.as_ref().is_some_and(|k| k.ffmpeg.is_some());
+        srcs.extend(
+            crate::ps5::POSIX_SOURCES
+                .iter()
+                .filter(|f| !(ps5_ffmpeg && **f == "ps5_dav1d.c"))
+                .map(|f| posix.join(f)),
+        );
     }
     // (the game's C, game/: its objects named game_<file>.o, beside the host's host_<file>.o)
     let game_dir = l.r("game");

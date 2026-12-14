@@ -14,7 +14,8 @@
    - sws_scale: planar 4:2:0 or NV12 to RGBA, BT.709 limited range (the movies are 1080p), nearest chroma
      (host/posix/ps5_yuv.h).
    HOOKSHOT_PS5_AV1_THREADS: dav1d's threads (default: what nn_video.c asks, 4). */
-#if defined(__PROSPERO__) && defined(HOOKSHOT_PS5_DAV1D)
+/* (2026-12-14) ...and not with a real FFmpeg for the console (HOOKSHOT_PS5_FFMPEG): libavcodec answers these itself */
+#if defined(__PROSPERO__) && defined(HOOKSHOT_PS5_DAV1D) && !defined(HOOKSHOT_PS5_FFMPEG)
 #include "../hos.h"
 #include <dav1d/dav1d.h>
 #include <libavcodec/avcodec.h>

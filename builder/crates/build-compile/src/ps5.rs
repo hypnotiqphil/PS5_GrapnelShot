@@ -118,6 +118,10 @@ pub struct Kit {
     pub rust: PathBuf,
     /// dav1d for the console: its include folders and archive, when the kit has it.
     pub dav1d: Option<([PathBuf; 2], PathBuf)>,
+    /// FFmpeg cross-built for the console (scripts/grapnel-next/build-ffmpeg-ps5.sh): its include folder and the
+    /// static libraries host/nn_video.c needs, when they are there. With it the movies go through a real libavcodec
+    /// and libswscale, as Oberon's PS5 port does, in place of host/posix/ps5_dav1d.c's stand-ins.
+    pub ffmpeg: Option<(PathBuf, Vec<PathBuf>)>,
 }
 
 fn strs(v: &Value) -> Vec<String> {
@@ -140,6 +144,29 @@ fn fill(v: &Value, places: &[(&str, String)]) -> Value {
 }
 
 /// A path as a command's argument, with forward slashes (lld, clang and the native tool take them on Windows too).
+/// FFmpeg cross-built for the console: `HOOKSHOT_PS5_FFMPEG`, else `<kit>/../ps5-deps/ffmpeg` (where
+/// scripts/grapnel-next/build-ffmpeg-ps5.sh puts it), else `<kit>/ffmpeg`. swresample is not among them: nothing in
+/// host/ asks for it, and the console's build leaves it out.
+fn find_ffmpeg(dir: &Path) -> Option<(PathBuf, Vec<PathBuf>)> {
+    let mut tried: Vec<PathBuf> = Vec::new();
+    if let Some(p) = std::env::var_os("HOOKSHOT_PS5_FFMPEG") {
+        tried.push(PathBuf::from(p));
+    }
+    if let Some(up) = dir.parent() {
+        tried.push(up.join("ps5-deps").join("ffmpeg"));
+    }
+    tried.push(dir.join("ffmpeg"));
+    for pre in tried {
+        let inc = pre.join("include");
+        let libs: Vec<PathBuf> =
+            ["avcodec", "swscale", "avutil"].iter().map(|l| pre.join("lib").join(format!("lib{l}.a"))).collect();
+        if inc.join("libavcodec").join("avcodec.h").is_file() && libs.iter().all(|l| l.is_file()) {
+            return Some((inc, libs));
+        }
+    }
+    None
+}
+
 fn arg(p: &Path) -> String {
     p.display().to_string().replace('\\', "/")
 }
@@ -175,7 +202,9 @@ impl Kit {
             .join("src/libdav1d.a")
             .is_file()
             .then(|| ([d.join("include"), d.join("include-src")], d.join("src/libdav1d.a")));
-        let kit = Kit { root: dir.to_path_buf(), sdk: dir.join("sdk"), vk: dir.join("ps5_vulkan"), recipe, rust, dav1d };
+        let ffmpeg = find_ffmpeg(dir);
+        let kit =
+            Kit { root: dir.to_path_buf(), sdk: dir.join("sdk"), vk: dir.join("ps5_vulkan"), recipe, rust, dav1d, ffmpeg };
         let need = [
             kit.sdk.join("target/lib/libc.a"),
             rel("radv"),
@@ -239,14 +268,21 @@ impl Kit {
     /// The host's own flags on the console: FFmpeg's stand-in headers before host/posix (no FFmpeg there: the movies
     /// are dav1d's), the call checks Grapnel builds with, dav1d's headers when the kit has it.
     pub fn host_flags(&self, posix: &Path) -> Vec<String> {
-        let mut f = vec![
-            format!("-I{}", arg(&posix.join("ps5_noffmpeg"))),
-            "-Werror=implicit-function-declaration".into(),
-            "-Werror=int-conversion".into(),
-        ];
-        if let Some((inc, _)) = &self.dav1d {
-            f.extend(inc.iter().map(|d| format!("-I{}", arg(d))));
-            f.push("-DHOOKSHOT_PS5_DAV1D".into());
+        let mut f: Vec<String> =
+            vec!["-Werror=implicit-function-declaration".into(), "-Werror=int-conversion".into()];
+        match &self.ffmpeg {
+            // (a real FFmpeg for the console: its own headers, and ps5_stubs.c's stand-ins left out by the define)
+            Some((inc, _)) => {
+                f.push(format!("-I{}", arg(inc)));
+                f.push("-DHOOKSHOT_PS5_FFMPEG".into());
+            }
+            None => {
+                f.push(format!("-I{}", arg(&posix.join("ps5_noffmpeg"))));
+                if let Some((inc, _)) = &self.dav1d {
+                    f.extend(inc.iter().map(|d| format!("-I{}", arg(d))));
+                    f.push("-DHOOKSHOT_PS5_DAV1D".into());
+                }
+            }
         }
         f
     }
@@ -510,6 +546,10 @@ fn link_steps(
     args.extend(["--whole-archive".into(), format!("@{}", arg(&whole_rsp)), "--no-whole-archive".into()]);
     args.push(arg(&host_a));
     args.extend(t.rust.iter().cloned());
+    if let Some((_, libs)) = &kit.ffmpeg {
+        // (before dav1d's archive: libavcodec's libdav1d decoder asks for its symbols)
+        args.extend(libs.iter().map(|p| arg(p)));
+    }
     if let Some((_, a)) = &kit.dav1d {
         args.push(arg(a));
     }
