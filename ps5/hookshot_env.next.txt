@@ -9,7 +9,11 @@
 RX_VK_MIRROR=0
 RX_VK_VRAM_MB=1024
 RADV_PS5_TASK_WORKGROUPS=65536
-MESA_SHADER_CACHE_MAX_SIZE=4G
+MESA_SHADER_CACHE_MAX_SIZE=8G
+# the driver's own shader cache in the data folder, which the title can write: in its own folder (/app0) the driver reads
+# the cache and never writes it, so every pipeline the prepared cache lacks was compiled again at every start (15 to 39 s
+# each). Here what the console compiles is kept, and the next start finds it
+MESA_SHADER_CACHE_DIR=/data/grapnel-next/radv-shader-cache
 HOOKSHOT_PS5_FAULT_KB=64
 RX_VK_IMPORT_CHUNK_MB=4
 HOOKSHOT_PS5_STACK_MB=1
