@@ -55,6 +55,6 @@ RX_VK_DEAD_EVERY=2
 HOOKSHOT_PS5_COLD=1
 HOOKSHOT_PS5_COLD_CAP_MB=1024
 
-# the pipeline cache the PC prepared (mkw_vk_pipelines.bin in the data folder): read at the start, so the noted pipelines
-# are not built again on the console. It was off while the file was sent under a name the renderer never opens
-RX_VK_PCACHE_FILE=1
+# the pipeline file of the PC build is neither read nor written: the driver's own cache serves (Grapnel's setting). The
+# renderer opens that file at every start whatever this says, so the build does not send one: 316 MB there cost minutes
+RX_VK_PCACHE_FILE=0
