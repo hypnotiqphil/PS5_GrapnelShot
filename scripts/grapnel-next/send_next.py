@@ -577,6 +577,9 @@ def main():
                     "(HOOKSHOT_PS5_LOG_UDP in hookshot_env.txt; listen with udp-log.py); '' takes it out again")
     ap.add_argument("--set", action="append", default=[], metavar="NAME=VALUE", help="a line made in hookshot_env.txt (repeat it for more); "
                     "NAME= alone takes the setting out")
+    ap.add_argument("--ls", metavar="PATH", help="(only) list a folder on the console, with the files' sizes")
+    ap.add_argument("--get", action="append", default=[], metavar="REMOTE",
+                    help="(only) copy a file off the console into <state>/console-files/ (repeat it for more)")
     ap.add_argument("--resend", action="append", default=[], metavar="FILE", help="a file sent whole again even if the journal says it is there (its name, e.g. eboot.bin)")
     ap.add_argument("--yes", action="store_true", help="no question before sending")
     ap.add_argument("--probe", action="store_true", help="only say what answers on the console")
@@ -587,6 +590,27 @@ def main():
 
     if a.probe:
         print(probe(a.host, a.port))
+        return 0
+    if a.ls or a.get:   # (reads only: nothing on the console is written or removed)
+        c = Console(a.host, a.port, a.root)
+        try:
+            if a.ls:
+                there = c.tree(a.ls)
+                if not there:
+                    log("%s: nothing there (or not a folder)" % a.ls)
+                for rel in sorted(there):
+                    log("  %10d  %s/%s" % (there[rel], a.ls.rstrip("/"), rel))
+            into = os.path.join(a.state, "console-files")
+            for remote in a.get:
+                size = c.size(remote)
+                if size is None:
+                    log("get: %s is not on the console" % remote)
+                    continue
+                local = os.path.join(into, os.path.basename(remote))
+                c.download(remote, local)
+                log("get: %s -> %s (%d bytes)" % (remote, local, os.path.getsize(local)))
+        finally:
+            c.close()
         return 0
     if a.nup_at:   # (only named in hookshot_env.txt: never read, listed or written, so Grapnel Shot's own copy may be named)
         if not a.nup_at.startswith("/") or not a.nup_at.endswith(".nup") or "/../" in a.nup_at:
