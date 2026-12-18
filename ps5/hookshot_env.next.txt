@@ -54,3 +54,7 @@ RX_VK_EVICT_KEEP_FREE_MB=1200
 RX_VK_DEAD_EVERY=2
 HOOKSHOT_PS5_COLD=1
 HOOKSHOT_PS5_COLD_CAP_MB=1024
+
+# the pipeline cache the PC prepared (mkw_vk_pipelines.bin in the data folder): read at the start, so the noted pipelines
+# are not built again on the console. It was off while the file was sent under a name the renderer never opens
+RX_VK_PCACHE_FILE=1
