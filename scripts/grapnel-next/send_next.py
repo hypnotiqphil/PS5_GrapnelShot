@@ -580,6 +580,8 @@ def main():
     ap.add_argument("--ls", metavar="PATH", help="(only) list a folder on the console, with the files' sizes")
     ap.add_argument("--get", action="append", default=[], metavar="REMOTE",
                     help="(only) copy a file off the console into <state>/console-files/ (repeat it for more)")
+    ap.add_argument("--rm", action="append", default=[], metavar="REMOTE",
+                    help="(only) remove a file from the console (repeat it for more); never a forbidden path")
     ap.add_argument("--resend", action="append", default=[], metavar="FILE", help="a file sent whole again even if the journal says it is there (its name, e.g. eboot.bin)")
     ap.add_argument("--yes", action="store_true", help="no question before sending")
     ap.add_argument("--probe", action="store_true", help="only say what answers on the console")
@@ -591,7 +593,7 @@ def main():
     if a.probe:
         print(probe(a.host, a.port))
         return 0
-    if a.ls or a.get:   # (reads only: nothing on the console is written or removed)
+    if a.ls or a.get or a.rm:
         c = Console(a.host, a.port, a.root)
         try:
             if a.ls:
@@ -609,6 +611,13 @@ def main():
                 local = os.path.join(into, os.path.basename(remote))
                 c.download(remote, local)
                 log("get: %s -> %s (%d bytes)" % (remote, local, os.path.getsize(local)))
+            for remote in a.rm:
+                size = c.size(remote)
+                if size is None:
+                    log("rm: %s is not on the console" % remote)
+                    continue
+                c.delete(remote)
+                log("rm: %s removed (%d bytes)" % (remote, size))
         finally:
             c.close()
         return 0
