@@ -404,6 +404,14 @@ bool pick_device() {
         logf("vk: device %u: %s, Vulkan %u.%u, driver %#x, type %d, id %04x:%04x", i, p.deviceName,
              VK_API_VERSION_MAJOR(p.apiVersion), VK_API_VERSION_MINOR(p.apiVersion), p.driverVersion, (int)p.deviceType,
              p.vendorID, p.deviceID);
+        {   /* (2026-12-18) What a pipeline cache file's header must carry for this device to take it (pcache_file_read:
+               the vendor, the device and this UUID). The console's and the PC preparation's are logged the same way, so a
+               file the preparation made can be told apart from one the console would accept. */
+            char u[VK_UUID_SIZE * 2 + 1];
+            for (int b = 0; b < VK_UUID_SIZE; b++) snprintf(u + b * 2, 3, "%02x", p.pipelineCacheUUID[b]);
+            logf("vk: device %u: a pipeline cache of its own carries vendor %04x device %04x uuid %s", i, p.vendorID,
+                 p.deviceID, u);
+        }
         if (p.apiVersion >= VK_API_VERSION_1_3) {
             valid_gpus.push_back(i);
             gpu_device_names.push_back(p.deviceName);
