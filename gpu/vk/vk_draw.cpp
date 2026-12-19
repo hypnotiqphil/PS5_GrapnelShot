@@ -8311,6 +8311,75 @@ uint16_t draw_hazards(VkCommandBuffer cmd, const Program& p, const NvnState& s, 
 
 } // namespace
 
+// ---- (ported from Longshot Oberon 4.0.0, CM1/CM1b/CM2/CM2b) RX_VK_CUBEMAP_EVERY=N: the reflection cube's faces drawn on every Nth round only ----
+// The game repaints one 128x128 face of a reflection cube a frame (two cubes in turn, six faces each: a round is 12 frames).
+// With N=3 a whole round is drawn, then two are left out (the cube keeps its last picture): the draws and clears of a skipped
+// face are dropped, 17-20% of a frame's draws. Told by the target: one colour target, 128x128 at level 0, with depth, in a
+// texture of 6 or more layers. A face's first turn is always drawn. Every turn is drawn for 90 frames after a frame of fewer
+// than 250 draws (a load or a transition), so no flash at area changes. Rounds, not faces: both cubes are drawn or left out
+// together, aligned to the first cube's layer 0, so the water never samples cubes of different moments (a 15 Hz flash).
+// Unset or 1: off (as Next was). Oberon defaults to 3; Next leaves it to the settings file.
+static std::atomic<int64_t> cube_turns_drawn{0}, cube_turns_left{0}, cube_draws_left{0};
+static bool cubemap_face_skipped(const Targets& at) {
+    static const int every = [] {
+        const char* e = getenv("RX_VK_CUBEMAP_EVERY");
+        const int v = e ? std::max(1, atoi(e)) : 1;
+        if (v > 1) logf("vk: the reflection cube's faces drawn on every %d. round (RX_VK_CUBEMAP_EVERY)", v);
+        return v;
+    }();
+    if (every <= 1) return false;
+    if (at.n != 1 || !at.depth || at.width != 128 || at.height != 128 || !at.color[0] || at.color_level[0] != 0 ||
+        at.color[0]->layers < 6)
+        return false;
+    struct Face { const Texture* tex = nullptr; uint64_t frame = ~0ull, turns = 0; bool skip = false; };
+    static std::mutex mu;
+    static std::unordered_map<uint64_t, Face> faces;
+    const uint64_t key = at.color[0]->gpu * 64 + at.color_layer[0], frame = texture_frame_no();
+    std::lock_guard lk(mu);
+    if (faces.size() > 512) faces.clear();
+    Face& f = faces[key];
+    if (f.tex != at.color[0]) f = Face{}, f.tex = at.color[0];
+    static uint64_t seen_frame = 0, busy_since = 0;
+    static int64_t seen_draws = 0;
+    if (frame != seen_frame) {
+        const int64_t per_frame = seen_frame && frame > seen_frame ? (st_draws - seen_draws) / (int64_t)(frame - seen_frame) : 0;
+        if (!seen_frame || per_frame < 250) busy_since = frame;   // (a quiet frame: what follows is a new picture)
+        seen_frame = frame, seen_draws = st_draws;
+    }
+    const bool settling = frame - busy_since < 90;
+    static uint64_t first_cube_gpu = 0, round_index = 0, round_faces = 0;
+    static bool round_skip = false;
+    if (f.frame != frame) {
+        f.frame = frame;
+        if (settling) {
+            if (at.color_layer[0] == 0 && !first_cube_gpu) first_cube_gpu = at.color[0]->gpu;
+            round_skip = false;
+            round_faces = 0;
+            f.skip = false;
+            f.turns++;
+        } else {
+            const bool at_start = (at.color_layer[0] == 0 &&
+                                   (!first_cube_gpu || at.color[0]->gpu == first_cube_gpu || round_faces >= 12));
+            if (at_start) {
+                first_cube_gpu = at.color[0]->gpu;
+                round_faces = 0;
+                round_skip = (round_index++ % (uint64_t)every) != 0;
+            } else if (round_faces >= 24) {   // (fallback if the cube layout ever changed)
+                round_faces = 0;
+                round_skip = (round_index++ % (uint64_t)every) != 0;
+            }
+            round_faces++;
+            f.skip = (f.turns++ != 0) && round_skip;   // (a face's first turn: always drawn)
+        }
+        (f.skip ? cube_turns_left : cube_turns_drawn).fetch_add(1);
+        const int64_t total = cube_turns_drawn.load() + cube_turns_left.load();
+        if (total % 3000 == 0)
+            logf("vk: reflection cube faces: %lld turns drawn, %lld left out, %lld draws left out (RX_VK_CUBEMAP_EVERY=%d)",
+                 (long long)cube_turns_drawn.load(), (long long)cube_turns_left.load(), (long long)cube_draws_left.load(), every);
+    }
+    return f.skip;
+}
+
 void clear_color_target(VkCommandBuffer cmd, NvnState& s, int index, const float rgba[4], uint32_t mask) {
 #ifdef TRACY_ENABLE
     HT_SCOPE("clear_color_target");
@@ -8319,6 +8388,7 @@ void clear_color_target(VkCommandBuffer cmd, NvnState& s, int index, const float
     if (!mask) return;
     const Targets at = targets(s);
     if (index < 0 || index >= at.n || !at.color_view[index]) return;
+    if (cubemap_face_skipped(at)) return;   // (CM1)
     clear_after_draws(cmd);
     begin_pass(cmd, at);
     const uint32_t lw = at.width, lh = at.height;
@@ -8355,6 +8425,7 @@ void clear_depth_stencil(VkCommandBuffer cmd, NvnState& s, float depth, bool dep
                          uint32_t stencil_mask) {
     Targets at = targets(s);
     if (!at.depth) return;
+    if (cubemap_face_skipped(at)) return;   // (CM1)
     VkImageAspectFlags aspect = 0;
     if (depth_mask && depth_aspect(at.depth_format)) aspect |= VK_IMAGE_ASPECT_DEPTH_BIT;
     if (stencil_mask && has_stencil(at.depth_format)) aspect |= VK_IMAGE_ASPECT_STENCIL_BIT;
@@ -11680,6 +11751,10 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
     }
     Targets at = bare_targets(s, targets(s));
     if (!at.width || !at.height) SKIP_HERE();
+    if (cubemap_face_skipped(at)) {   // (CM1)
+        cube_draws_left.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
     // (longshot) the scene's camera and depth for the temporal upscalers: NVIDIA DLSS and AMD FSR 4 (vk_temporal.cpp) and AMD
     // FSR 3.1 (vk_fsr3_inputs.cpp). The vertex stage's uniform buffer 3 (NVN's binding 0)
     static const bool kEnvTemporalOrFg =
