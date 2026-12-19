@@ -519,9 +519,11 @@ def send(console, build, state, host, p, log, resend=()):
         if not keep(rel):
             console.rmdir(p["title"] + "/" + rel)
     journal.save()
+    return {remote for _, remote, _, _, _ in todo}   # (what this run actually uploaded: verify's CRC reads eboot.bin back
+                                                     #  over FTP, minutes of transfer, so a settings-only send skips it)
 
 
-def verify(console, build, p):
+def verify(console, build, p, sent=None):
     bad = []
     title_local = os.path.join(build, TITLE_ID)
     data = local_tree(os.path.join(build, "data"))
@@ -533,6 +535,11 @@ def verify(console, build, p):
     if p["nup"] and console.size(p["nup"]["remote"]) != os.path.getsize(p["nup"]["local"]):
         bad.append("%s: %s bytes there, %d here" % (p["nup"]["remote"], console.size(p["nup"]["remote"]),
                                                     os.path.getsize(p["nup"]["local"])))
+    # (every file's size is checked above. The CRC reads the whole eboot.bin back over FTP: it is worth it when this run sent
+    #  it, and not when only the settings changed - on 18/12 that read ended in EOFError with the title running and holding
+    #  the file, after the settings had gone over fine)
+    if sent is not None and (p["title"] + "/eboot.bin") not in sent:
+        return bad, None
     mine, theirs = crc32_file(os.path.join(title_local, "eboot.bin")), console.crc32(p["title"] + "/eboot.bin")
     if mine != theirs:
         bad.append("eboot.bin: CRC32 %08x there, %08x here" % (theirs, mine))
@@ -667,12 +674,13 @@ def main():
             log("nothing sent")
             return 1
         backup_saves(c, a.state, p["saves"], log)
-        send(c, a.build, a.state, a.host, p, log, a.resend)
-        bad, crc = verify(c, a.build, p)
+        sent = send(c, a.build, a.state, a.host, p, log, a.resend)
+        bad, crc = verify(c, a.build, p, sent)
         if bad:
             log("verify: differs:\n  " + "\n  ".join(bad))
             return 1
-        log("verify: every file there with its size; eboot.bin CRC32 %08x read back" % crc)
+        log("verify: every file there with its size" + ("; eboot.bin CRC32 %08x read back" % crc if crc is not None
+                                                          else " (eboot.bin not sent this run: not read back)"))
         log("done: ShadowMountPlus registers %s; start Grapnel Shot Next from the home screen" % TITLE_ID)
         return 0
     finally:
