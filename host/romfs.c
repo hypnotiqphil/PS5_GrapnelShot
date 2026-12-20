@@ -75,7 +75,32 @@ static Decoded *reopen(const HosRomfsEntry *e) {
     return NULL;
 }
 
+int64_t hos_now_ns(void);
+/* (next: HOS_ROMFS_SLOW_MS=<ms>, default 50, 0 off) a read of the game file, or a file decoded from it, that took that long or longer
+   (the thread's name is in the log line's prefix): where a loader thread waits when assets arrive late. At most 4000 lines */
+static void romfs_slow_note(const char *what, int64_t t0, uint64_t a, uint64_t b, uint64_t c) {
+    static int64_t limit_ns = -1;
+    if (limit_ns < 0) {
+        const char *e = getenv("HOS_ROMFS_SLOW_MS");
+        limit_ns = e ? (int64_t)(atof(e) * 1e6) : 50000000LL;
+    }
+    const int64_t took = hos_now_ns() - t0;
+    if (limit_ns <= 0 || took < limit_ns) return;
+    static volatile long logged;
+    if (__atomic_fetch_add(&logged, 1, __ATOMIC_RELAXED) >= 4000) return;
+    hos_log("romfs: slow %s: %.1f ms (offset %llu, bytes %llu, size %llu)", what, took / 1e6, (unsigned long long)a,
+            (unsigned long long)b, (unsigned long long)c);
+}
+
+static Decoded *decode_impl(const HosRomfsEntry *e);
 static Decoded *decode(const HosRomfsEntry *e) {
+    const int64_t t0 = hos_now_ns();
+    Decoded *d = decode_impl(e);
+    romfs_slow_note("decode of a zstd-stored file", t0, e->offset, e->stored, e->size);
+    return d;
+}
+
+static Decoded *decode_impl(const HosRomfsEntry *e) {
     LOCK();
     Decoded *had = reopen(e);
     UNLOCK();
@@ -387,7 +412,16 @@ HosRomfsFile *hos_romfs_open_stored(const char *rel, int *framed) { return open_
 
 uint64_t hos_romfs_file_size(const HosRomfsFile *f) { return f->size; }
 
+static int64_t romfs_file_read_impl(HosRomfsFile *f, uint64_t off, void *buf, uint64_t n);
 int64_t hos_romfs_file_read(HosRomfsFile *f, uint64_t off, void *buf, uint64_t n) {
+    const int64_t t0 = hos_now_ns();
+    const int64_t r = romfs_file_read_impl(f, off, buf, n);
+    romfs_slow_note(f->decoded ? "read (decoded copy)" : f->frame ? "read (frame)" : f->in_nup ? "read (the .nup)" : "read (a file)", t0, off, n,
+                    f->size);
+    return r;
+}
+
+static int64_t romfs_file_read_impl(HosRomfsFile *f, uint64_t off, void *buf, uint64_t n) {
     if (off >= f->size) return 0;
     if (f->decoded) {   /* (within the copy too, whatever the handle's size) */
         if (off >= f->decoded->size) return 0;

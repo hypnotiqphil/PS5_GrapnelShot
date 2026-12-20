@@ -2265,12 +2265,37 @@ static int wait_word(volatile uint32_t *word, uint32_t expected, uint32_t ms) {
 }
 static void wake_word(volatile uint32_t *word, int all) { hos_posix_wake_atomic32(word, all); }
 #endif
-void hos_wait_on(volatile uint32_t *word, uint32_t expected, uint32_t ms) { (void)wait_word(word, expected, ms); }
+/* (next: HOS_WAIT_LONG_MS=<ms>, default 100, 0 off) a wait of the host's own, on a word or a condition variable, that lasted that long or
+   longer: the thread, which wait, what it was asked (ms, the word's address) and how long it took. Idle workers' waits are in it as well:
+   read against the "vk: hitch" lines by time and by thread. At most 12000 lines */
+void hos_wait_long_note(const char *what, int64_t took_ns, uint64_t ask_ms, uint64_t where) {
+    static int64_t limit_ns = -1;
+    if (limit_ns < 0) {
+        const char *e = getenv("HOS_WAIT_LONG_MS");
+        limit_ns = e ? (int64_t)(atof(e) * 1e6) : 100000000LL;
+    }
+    if (limit_ns <= 0 || took_ns < limit_ns) return;
+    static volatile long logged;
+    if (__atomic_fetch_add(&logged, 1, __ATOMIC_RELAXED) >= 12000) return;
+    char name[64] = "";
+    hos_thread_name_copy(hos_self(), name, sizeof name);
+    hos_log("wait: %s took %.1f ms in %s (asked %llu ms, at %#llx)", name[0] ? name : "(unnamed)", took_ns / 1e6, what,
+            (unsigned long long)ask_ms, (unsigned long long)where);
+}
+void hos_wait_on(volatile uint32_t *word, uint32_t expected, uint32_t ms) {
+    const int64_t t0 = hos_now_ns();
+    (void)wait_word(word, expected, ms);
+    hos_wait_long_note("hos_wait_on", hos_now_ns() - t0, ms, (uint64_t)(uintptr_t)word);
+}
 void hos_wake_all(volatile uint32_t *word) { wake_word(word, 1); }
 /* (game_host.h) the same on a word of the guest window: 0 at once for an address that is no aligned word of it */
 int hos_guest_wait32(uint64_t a, uint32_t expected, uint32_t ms) {
     uint32_t *const w = guest_word32(a);
-    return w ? wait_word(w, expected, ms) : 0;
+    if (!w) return 0;
+    const int64_t t0 = hos_now_ns();
+    const int r = wait_word(w, expected, ms);
+    hos_wait_long_note("hos_guest_wait32", hos_now_ns() - t0, ms, a);
+    return r;
 }
 void hos_guest_wake32(uint64_t a, int all) {
     uint32_t *const w = guest_word32(a);
@@ -3118,7 +3143,9 @@ int hos_cv_sleep(void *cv, void *lk, unsigned ms) {
     HT_WAIT(tz, "asleep");   /* (inside a wait's zone: the part of it slept, after its spin; then the core taken again) */
 #endif
     const int away = hos_vcore_away();
+    const int64_t cv_t0 = hos_now_ns();
     const BOOL r = SleepConditionVariableSRW((PCONDITION_VARIABLE)cv, (PSRWLOCK)lk, ms, 0);
+    hos_wait_long_note("hos_cv_sleep", hos_now_ns() - cv_t0, ms, (uint64_t)(uintptr_t)cv);
 #ifdef TRACY_ENABLE
     HT_ZONE_END(tz);
 #endif
