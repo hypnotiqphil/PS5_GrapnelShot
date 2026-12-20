@@ -399,7 +399,37 @@ static void query_memory(uint64_t out, uint64_t addr) {
 #define CUR_THREAD 0xFFFF8000u
 static HosThread *thread_handle(uint32_t h) { return h == CUR_THREAD ? hos_self() : hos_thread_by_handle(h); }
 
+static void a64_svc_impl(Ctx *c, uint32_t imm);
+
+/* (next: HOS_SVC_LONG_MS=<ms>, default 100, 0 off) every guest SVC that took that long or longer is logged, with the thread, the SVC's
+   number, its first arguments as the guest gave them and the caller's LR, for finding what a game thread waits on during a stutter
+   (a frame gap of 300, 1000 or 2000 ms with the renderer idle). Waits that block for the game's own reasons are in it as well, an idle
+   worker's among them: read against the "vk: hitch" lines by their time. At most 6000 lines */
 void a64_svc(Ctx *c, uint32_t imm) {
+    static int64_t limit_ns = -1;
+    if (limit_ns < 0) {
+        const char *e = getenv("HOS_SVC_LONG_MS");
+        limit_ns = (e ? (int64_t)(atof(e) * 1e6) : 100000000LL);
+    }
+    if (limit_ns <= 0) {
+        a64_svc_impl(c, imm);
+        return;
+    }
+    const uint64_t a0 = c->x[0], a1 = c->x[1], a2 = c->x[2], a3 = c->x[3], lr = c->x[30];
+    const int64_t t0 = hos_now_ns();
+    a64_svc_impl(c, imm);
+    const int64_t took = hos_now_ns() - t0;
+    if (took < limit_ns) return;
+    static volatile long logged;
+    if (__atomic_fetch_add(&logged, 1, __ATOMIC_RELAXED) >= 6000) return;
+    char name[64] = "";
+    hos_thread_name_copy(hos_self(), name, sizeof name);
+    hos_log("svc: %s took %.1f ms: svc %#x (x0 %#llx, x1 %#llx, x2 %#llx, x3 %#llx), lr %#llx, result %#llx", name[0] ? name : "(unnamed)",
+            took / 1e6, (unsigned)imm, (unsigned long long)a0, (unsigned long long)a1, (unsigned long long)a2, (unsigned long long)a3,
+            (unsigned long long)lr, (unsigned long long)c->x[0]);
+}
+
+static void a64_svc_impl(Ctx *c, uint32_t imm) {
     hos_vcore_checkpoint();
     switch (imm) {
     case 0x01: { /* SetHeapSize(-, size) -> (result, heap address) */
