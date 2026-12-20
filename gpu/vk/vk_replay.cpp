@@ -6246,6 +6246,40 @@ void do_present(const nvn_tex* t, const int crop[4], uint64_t native_generation 
     {
         std::lock_guard lk(replay_mu);
         bench_frame(presents);
+        {   // (next: RX_VK_HITCH_MS=<ms>, default 40, 0 off: a log line for each frame that took longer between two presents, with where the
+            // replay's time went meanwhile (the phases in the same order as "a frame's replay time", from other threads as well), for finding
+            // what a periodic stutter is. The slow-submit lines stop at 80)
+            static const double limit = getenv("RX_VK_HITCH_MS") ? atof(getenv("RX_VK_HITCH_MS")) : 40.0;
+            static auto last_t = std::chrono::steady_clock::now();
+            static int64_t last_prof[PROF_COUNT], last_ms[4];
+            static int hitch_logged;
+            const auto now_t = std::chrono::steady_clock::now();
+            const double gap = std::chrono::duration<double, std::milli>(now_t - last_t).count();
+            int64_t ms_now[4];
+            for (int i = 0; i < 3; i++) ms_now[i] = memsync_part_ns[i].load(std::memory_order_relaxed);
+            ms_now[3] = memsync_lock_wait_ns.load(std::memory_order_relaxed);
+            if (limit > 0 && gap >= limit && gap < 5000 && presents_now >= 600 && hitch_logged < 3000) {
+                hitch_logged++;
+                static const char* names[PROF_COUNT] = {"submit", "present", "draw", "descriptors", "texture lookups",
+                                                        "uploads", "pipelines", "programs", "commands", "dispatch",
+                                                        "memory sync", "queue submit", "slot wait"};
+                char line[700];
+                int k = snprintf(line, sizeof line, "vk: hitch %lld: %.1f ms since the last present, frame %llu:", (long long)presents_now,
+                                 gap, (unsigned long long)texture_frame_no());
+                for (int i = 0; i < PROF_COUNT; i++) {
+                    const double d = (prof_ns[i] - last_prof[i]) / 1e6;
+                    if (d >= 1.0) k += snprintf(line + k, sizeof line - k, " %s %.1f", names[i], d);
+                }
+                const double a = (ms_now[0] - last_ms[0]) / 1e6, b = (ms_now[1] - last_ms[1]) / 1e6, c = (ms_now[2] - last_ms[2]) / 1e6,
+                             w = (ms_now[3] - last_ms[3]) / 1e6;
+                if (a + b + c >= 1.0 || w >= 1.0)
+                    k += snprintf(line + k, sizeof line - k, " [memory sync: maps %.1f (lock waits %.1f), capture %.1f, collect %.1f]", a, w, b, c);
+                logf("%s", line);
+            }
+            last_t = now_t;
+            std::memcpy(last_prof, prof_ns, sizeof last_prof);
+            std::memcpy(last_ms, ms_now, sizeof last_ms);
+        }
         SlowWatch slow("present");
         frame_submits.clear();
         PROF(PROF_PRESENT);

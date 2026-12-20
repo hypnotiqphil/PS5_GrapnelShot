@@ -63,7 +63,7 @@ CONSOLE_CACHE = "radv-shader-cache"
 BLOCK = 1 << 20
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-E = "/mnt/e/GrapnelNext"
+E = "/mnt/d/GrapnelNext"
 DEFAULT_BUILD = os.path.join(E, "work", "builds", "default")
 DEFAULT_STATE = os.path.join(E, "work", "console")
 DEFAULT_KIT = os.path.join(E, "kit")
