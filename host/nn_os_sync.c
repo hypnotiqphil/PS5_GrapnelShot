@@ -10,6 +10,7 @@
 #ifndef LONGSHOT_ENV_H   /* (env_on: the switches' one rule) */
 #include "../gpu/vk/compat/longshot_env.h"
 #endif
+#include <stdio.h>
 #include <stdlib.h>
 #include <stddef.h>
 #include <string.h>
@@ -72,6 +73,9 @@ typedef struct Obj {
     struct Obj *mw;    /* holder -> the multi-wait it is linked to */
     int spin_misses, spin_waits;
     int64_t sig_ns;      /* (HOS_WAKE_LAT: when it was last signaled / sent to) */
+    int64_t last_sig_ns;        /* (next: an event's last signal: when, by which thread and from which guest caller: the long-wait line names it) */
+    uint64_t last_sig_lr;
+    char last_sig_name[32];
     struct Obj *spare;   /* (on the spare list: see spares) */
 } Obj;
 
@@ -1268,6 +1272,14 @@ static void event_signal(Obj *e) {
 #endif
     HOS_CHAIN(HOS_CHAIN_SIGNAL, e->key);
     if (wake_lat_on()) __atomic_store_n(&e->sig_ns, hos_now_ns(), __ATOMIC_RELAXED);
+    {   /* (next: who signalled, and when; written without a lock: a diagnostic, the last signaller wins) */
+        const char *nm = hos_thread_name(hos_self());
+        Ctx *sc = hos_ctx();
+        e->last_sig_lr = sc ? sc->x[30] : 0;
+        strncpy(e->last_sig_name, nm ? nm : "?", sizeof e->last_sig_name - 1);
+        e->last_sig_name[sizeof e->last_sig_name - 1] = 0;
+        __atomic_store_n(&e->last_sig_ns, hos_now_ns(), __ATOMIC_RELEASE);
+    }
     if (__atomic_exchange_n(&e->signaled, 1, __ATOMIC_SEQ_CST)) return;
     if (__atomic_load_n(&e->mwait, __ATOMIC_SEQ_CST)) {
         /* Register then recheck under lk pairs with publish then check mwait.
@@ -1366,8 +1378,13 @@ static int event_wait(Obj *e, int64_t timeout_ns, int try_only) {
             static volatile long long_logged;
             if (limit_ns > 0 && blocked >= limit_ns && __atomic_fetch_add(&long_logged, 1, __ATOMIC_RELAXED) < 6000) {
                 Ctx *gc = hos_ctx();
-                hos_log("wait: %s event %#llx blocked %.1f ms (%s), lr %#llx", hos_thread_name(hos_self()), (unsigned long long)e->key,
-                        blocked / 1e6, got ? "got" : "timed out", (unsigned long long)(gc ? gc->x[30] : 0));
+                const int64_t ls = __atomic_load_n(&e->last_sig_ns, __ATOMIC_ACQUIRE);
+                char sigtxt[96] = "never signalled";
+                if (ls)
+                    snprintf(sigtxt, sizeof sigtxt, "last signal by %s lr %#llx came %.1f ms after the wait began", e->last_sig_name,
+                             (unsigned long long)e->last_sig_lr, (ls - block_t0) / 1e6);
+                hos_log("wait: %s event %#llx blocked %.1f ms (%s), lr %#llx; %s", hos_thread_name(hos_self()), (unsigned long long)e->key,
+                        blocked / 1e6, got ? "got" : "timed out", (unsigned long long)(gc ? gc->x[30] : 0), sigtxt);
             }
         }
         if (got && slept && wake_lat_on()) signaled_at = __atomic_load_n(&e->sig_ns, __ATOMIC_RELAXED);
