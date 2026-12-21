@@ -523,18 +523,20 @@ bool import_pool(uint64_t lo, uint64_t hi, Pool& p) {
     using clk = std::chrono::steady_clock;
     const auto t0 = clk::now();
     clk::time_point t1, t2, t3, t4;
+    double pin_ms = -1;   // (ps5: the time of hos_ps5_guest_pin alone, to tell it from the driver's query; -1 elsewhere)
     struct Report {   // (where an import's time goes: logged for slow ones, 12 times)
         const clk::time_point &a, &b, &c, &d, &e;
+        const double &pin;
         ~Report() {
             if (e.time_since_epoch().count() == 0) return;
             const double total = std::chrono::duration<double, std::milli>(e - a).count();
             static int logged;
-            if (total < 2.0 || logged++ >= 12) return;
+            if (total < 2.0 || logged++ >= 40) return;
             auto ms = [](clk::time_point x, clk::time_point y) { return std::chrono::duration<double, std::milli>(y - x).count(); };
-            logf("vk: import %.1f ms: commit+properties %.1f, buffer %.1f, allocate %.1f, bind+address %.1f", total, ms(a, b),
-                 ms(b, c), ms(c, d), ms(d, e));
+            logf("vk: import %.1f ms: commit+properties %.1f (of it the pin %.1f), buffer %.1f, allocate %.1f, bind+address %.1f",
+                 total, ms(a, b), pin, ms(b, c), ms(c, d), ms(d, e));
         }
-    } report{t0, t1, t2, t3, t4};
+    } report{t0, t1, t2, t3, t4, pin_ms};
 #ifdef __PROSPERO__
     // (ps5) On the console the import is one sceKernelMprotect that gives the range GPU access (PS5_Mesa
     // radv_ps5_buffer_from_ptr), and the GPU then reaches it at the CPU's address: every 64 KiB unit of it has to be backed
@@ -548,6 +550,7 @@ bool import_pool(uint64_t lo, uint64_t hi, Pool& p) {
     const int ps5_n = ++ps5_imports;
     {
         const int pinned = hos_ps5_guest_pin(ptr, (size_t)bytes);
+        pin_ms = std::chrono::duration<double, std::milli>(clk::now() - t0).count();
         char mem[200];
         if (pinned != 0) {
             static std::atomic<int> said{0};
