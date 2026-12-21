@@ -10044,6 +10044,25 @@ void present_tagged(const nvn_tex* t, const int crop[4], uint64_t generation) {
     gf_note_present();
     programs_presented();   // (the programs' life: whether the game is in a load)
     FpsRender fr;
+    // RX_VK_SLOW_PRESENT_MS (diag, default 100, 0 = off): a present_tagged that took this long is logged with where the time went
+    // (before the gate, the wait for the CPU's signal, the lock on submit_order_mu, the enqueue)
+    static const int64_t slow_present_ns = (int64_t)(getenv("RX_VK_SLOW_PRESENT_MS") ? atof(getenv("RX_VK_SLOW_PRESENT_MS")) : 100.0) * 1000000;
+    static std::atomic<int> slow_present_lines{0};
+    int64_t sp_gate = 0, sp_locked = 0, sp_signal = 0;
+    struct SlowPresent {
+        int64_t start, limit, &gate, &locked, &signal;
+        ~SlowPresent() {
+            if (limit <= 0) return;
+            const int64_t end = bh_now();
+            if (end - start < limit || slow_present_lines.load() >= 600) return;
+            slow_present_lines++;
+            if (!gate) gate = start;   // (the synchronous path has no gate: all of it counts as the hand-over)
+            logf("vk: slow present: %.1f ms in all: before the gate %.1f, the lock on submit_order_mu %.1f, the wait for the CPU's signal %.1f, "
+                 "the hand-over (enqueue) %.1f",
+                 (end - start) / 1e6, (gate - start) / 1e6, locked / 1e6, signal / 1e6,
+                 (end - start - (gate - start) - locked - signal) / 1e6);
+        }
+    } slow_present{game_at, slow_present_ns, sp_gate, sp_locked, sp_signal};
     if (!async_on()) {
         std::lock_guard order(sync_order_mu);
         ReplayPin pin;   // (the frame's last replays and the present on the replay's core)
@@ -10065,13 +10084,17 @@ void present_tagged(const nvn_tex* t, const int crop[4], uint64_t generation) {
         static const bool after = env_on_or("RX_VK_PRESENT_AFTER_SIGNAL", true);
         // (as long as the gate gives a job: a frame the game takes longer over is waited for too, not started half written)
         static const auto after_ms = std::max(gate_ms(), std::chrono::milliseconds(hold_ms()));
+        sp_gate = bh_now();
         if (after) {
             static std::atomic<int64_t> n{0}, waited{0}, ns{0}, late{0};
+            const int64_t l0 = bh_now();
             std::unique_lock lk(submit_order_mu);
+            sp_locked = bh_now() - l0;
             if (bh_cpu_wait_open()) {
                 FpsWait main_wait(fps_stats::kWaitMain);   // (the FPS counter's Breakdown: the game's main thread, not the renderer)
                 const int64_t t0 = bh_now();
                 if (!bh_signal_cv.wait_for(lk, after_ms, [] { return !bh_cpu_wait_open(); })) late++;
+                sp_signal = bh_now() - t0;
                 ns += bh_now() - t0, waited++;
             }
             if (++n % 600 == 0) {
