@@ -5655,10 +5655,12 @@ void texture_ahead_frame(int64_t draws) {
     if (++frames % 300) return;
     if (ahead_dirty) {
         ahead_dirty = false;
-        if (!texture_ahead::save_drawn(cache_path("longshot_textures_drawn.bin").c_str(), ahead_drawn)) {
+        // (a copy, 256 KB at most: the list goes on growing while it is written)
+        disk_write_later("the list of textures drawn", [drawn = ahead_drawn, path = cache_path("longshot_textures_drawn.bin")] {
             static bool told = false;
-            if (!told) told = true, logf("vk: textures ahead: the list of textures drawn could not be written (cache/)");
-        }
+            if (!texture_ahead::save_drawn(path.c_str(), drawn) && !told)
+                told = true, logf("vk: textures ahead: the list of textures drawn could not be written (cache/)");
+        });
     }
     static AheadCounts last{};
     if (std::memcmp(&last, &ahead_n, sizeof last)) {

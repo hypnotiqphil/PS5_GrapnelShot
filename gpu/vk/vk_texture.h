@@ -313,5 +313,10 @@ void texture_read_texels(const nvn_tex* t, unsigned level, unsigned layer0, cons
 /// affinity, the replay's one core inside a ReplayPin (vk_replay.cpp), until it registers with host/posix/win32_posix.c,
 /// which gives it the process's affinity, as Windows starts a new thread. Nothing on Windows (vk_texture.cpp)
 void helper_thread_start();
+/// (disk_later.h, vk_draw.cpp) A small write to the game folder's lists: by the lists' own thread, in the order asked (the PS5, or
+/// RX_VK_DISK_LATER=1), or here and now (RX_VK_DISK_LATER=0, and elsewhere). what: a literal, for the log
+void disk_write_later(const char* what, std::function<void()> write);
+/// What disk_write_later still holds is written, waiting at most ms (negative: as long as it takes)
+void disk_write_drain(int64_t ms);
 
 } // namespace mkwvk

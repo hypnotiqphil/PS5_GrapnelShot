@@ -41,6 +41,7 @@
 
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
 #include "shader_recompiler/ir_opt/sim_turf_pool_pass.h"   // adaptive simulated-turf lists: sim_turf_private_binding
+#include "disk_later.h"   // (ps5: the small lists below written by a thread of their own, RX_VK_DISK_LATER)
 #include "note_pack.h"
 #include "fallback_overlap.h"
 #include "sim_turf_capacity.h"
@@ -2833,15 +2834,31 @@ bool pipeline_note(uint64_t key, const Program& p, const NvnState& s, const Targ
     rec->samples = (uint32_t)at.samples, rec->depth_format = (uint32_t)at.depth_format, rec->has_depth = at.depth != nullptr;
     for (int i = 0; i < 8; i++) rec->color_format[i] = (uint32_t)at.color_format[i];
     rec->s = s;
-    std::lock_guard lk(note_mu);
-    if (notes_write_failed) return false;
-    if (!note_file) notes_open_locked(nullptr);
-    if (!note_file || !note_new_locked(key)) return false;
-    if (note_pack::append(note_file, pipe_notes_path(), (const uint8_t*)rec.get(), sizeof(PipeNote), note_file_packed)) return true;
-    noted.erase(key);
-    notes_write_failed = true;
-    logf("vk: %s could not be written (a full disk?): no note is added to it this run", pipe_notes_path().c_str());
-    return false;
+    {
+        std::lock_guard lk(note_mu);
+        if (notes_write_failed) return false;
+        if (!note_file) notes_open_locked(nullptr);
+        if (!note_file || !note_new_locked(key)) return false;
+    }
+    // (note_mu not held through the write: the next new pipeline's note takes it. One write at a time all the same: notes_append_mu)
+    disk_write_later("a pipeline's note", [key, rec = std::shared_ptr<PipeNote>(std::move(rec))] {
+        static std::mutex notes_append_mu;
+        std::lock_guard one(notes_append_mu);
+        FILE* f = nullptr;
+        bool packed = false;
+        {
+            std::lock_guard lk(note_mu);
+            if (notes_write_failed) return;
+            f = note_file, packed = note_file_packed;
+        }
+        if (!f || note_pack::append(f, pipe_notes_path(), (const uint8_t*)rec.get(), sizeof(PipeNote), packed)) return;
+        std::lock_guard lk(note_mu);
+        note_file = nullptr;   // (append closed it)
+        noted.erase(key);
+        notes_write_failed = true;
+        logf("vk: %s could not be written (a full disk?): no note is added to it this run", pipe_notes_path().c_str());
+    });
+    return true;
 }
 
 // ---- (longshot) The compute programs play dispatches, each key once, in longshot_computes.bin beside the executable. The precompile
@@ -2879,7 +2896,8 @@ void compute_note(uint64_t key) {
         compute_note_file = fopen(computes_path().c_str(), append ? "ab" : "wb");
         if (compute_note_file && !append) fwrite(kComputesMagic, 1, 8, compute_note_file);
     }
-    if (compute_note_file && computes_noted.insert(key).second) fwrite(&key, 8, 1, compute_note_file), fflush(compute_note_file);
+    if (compute_note_file && computes_noted.insert(key).second)
+        disk_write_later("a compute program's key", [f = compute_note_file, key] { fwrite(&key, 8, 1, f), fflush(f); });
 }
 
 // ---- (longshot) The variants of compute programs play dispatches, each once, in longshot_compute_variants.bin beside the
@@ -2913,8 +2931,10 @@ void compute_variant_note(uint64_t key, uint64_t variant) {
         if (compute_variant_file && had.empty()) fwrite(kComputeVariantsMagic, 1, 8, compute_variant_file);
     }
     if (compute_variant_file && compute_variants_noted.insert(mix(key, variant)).second) {
-        const uint64_t r[2] = {key, variant};
-        fwrite(r, 8, 2, compute_variant_file), fflush(compute_variant_file);
+        disk_write_later("a compute variant's key", [f = compute_variant_file, key, variant] {
+            const uint64_t r[2] = {key, variant};
+            fwrite(r, 8, 2, f), fflush(f);
+        });
     }
 }
 
@@ -3251,7 +3271,8 @@ void state_record(const Program& p, const NvnState& s, const Targets& at, VkPrim
     const uint64_t h = state_hash(r);
     std::lock_guard lk(state_mu);
     if (!state_file) state_open_locked();
-    if (state_file && state_seen.insert(h).second) fwrite(&r, sizeof r, 1, state_file), fflush(state_file);
+    if (state_file && state_seen.insert(h).second)   // (state_file is never closed)
+        disk_write_later("a pipeline state's record", [f = state_file, r] { fwrite(&r, sizeof r, 1, f), fflush(f); });
 }
 // (ps5, 2026-12-13: Next sat on a black screen after "shaders 38808 of 38809" with every thread idle and nothing more in the log: the
 // stage trail's lines of the preparation say which step is the last one reached, and what each worker was on when none finished)
@@ -3270,7 +3291,8 @@ void state_record_compute(uint64_t key) {
     const uint64_t h = state_hash(r);
     std::lock_guard lk(state_mu);
     if (!state_file) state_open_locked();
-    if (state_file && state_seen.insert(h).second) fwrite(&r, sizeof r, 1, state_file), fflush(state_file);
+    if (state_file && state_seen.insert(h).second)   // (state_file is never closed)
+        disk_write_later("a pipeline state's record", [f = state_file, r] { fwrite(&r, sizeof r, 1, f), fflush(f); });
 }
 /// (longshot) The player's own state list as it is now, whole records only (state_mu held, so no record is half written): what
 /// the menu's Save my pipeline list zips (settings/pipeline_list.cpp). *present: whether there is one
@@ -3842,6 +3864,23 @@ PipeEntry* graphics_pipeline(const Program& p, const NvnState& s, const Targets&
     auto it = pipelines.find(key);
     if (it != pipelines.end()) return remember(mine[key] = it->second.get());
     pcache_init();
+    // (ps5: which part of a new pipeline held the thread up, told at 100 ms or more: play stood still for up to 0.8 s at one)
+    struct Slow {
+        using Clock = std::chrono::steady_clock;
+        const Clock::time_point t0 = Clock::now();
+        Clock::time_point asked = t0, noted = t0;   // (the driver's cache asked for it here; its notes given to the lists)
+        const uint64_t prog;
+        explicit Slow(uint64_t k) : prog(k) {}
+        ~Slow() {
+            const auto ms = [](Clock::duration d) { return std::chrono::duration<double, std::milli>(d).count(); };
+            const Clock::time_point end = Clock::now();
+            static std::atomic<int> told{0};
+            if (end - t0 < std::chrono::milliseconds(100) || told++ >= 60) return;
+            asked = std::max(asked, t0), noted = std::max(noted, asked);
+            logf("vk: slow new pipeline of %016llx: %.0f ms: asked of the driver's cache %.0f, its notes %.0f, the rest %.0f",
+                 (unsigned long long)prog, ms(end - t0), ms(asked - t0), ms(noted - asked), ms(end - noted));
+        }
+    } slow_part(p.key);
     PipeEntry* e = pipelines.emplace(key, std::make_unique<PipeEntry>()).first->second.get();
     if (kept_ready_n.load(std::memory_order_acquire)) {   // (made at its program's create call: ready, as one the precompile built)
         VkPipeline kept = VK_NULL_HANDLE;
@@ -3868,8 +3907,10 @@ PipeEntry* graphics_pipeline(const Program& p, const NvnState& s, const Targets&
             if (const VkPipeline pl = build_graphics(p, s, at, topo, -1, &cold)) {
                 e->pipeline = pl;
                 e->ready.store(true, std::memory_order_release);
+                slow_part.asked = Slow::Clock::now();
                 return remember(e);
             }
+            slow_part.asked = Slow::Clock::now();
             census.load_pipes_cold++;
         }
     }
@@ -3877,6 +3918,7 @@ PipeEntry* graphics_pipeline(const Program& p, const NvnState& s, const Targets&
     // (new to the notes and one the preparation predicted: only the prediction put it in a cache. Counted once made, by how)
     // (a lit variant's pipelines are not in the state lists: the lists are the game's own, vk_rt_lit.cpp)
     const bool fresh = (p.rt_gi || p.rt_refl) ? false : pipeline_note(key, p, s, at, topo, color_types);
+    slow_part.noted = Slow::Clock::now();
     const bool predicted = fresh && predicted_key(key);
     static const bool sync = env_on("RX_VK_SYNC_PIPELINES");
     if (sync) {
@@ -6497,7 +6539,42 @@ void pack_template_data(const DescWriter& wr, uint8_t* dst) {
 }
 } // namespace
 bool desc_span_fast_on() { return desc_span_fast_mode; }
+namespace {
+bool disk_later_on() {
+    static const bool on = [] {
+        const char* e = getenv("RX_VK_DISK_LATER");
+#ifdef __PROSPERO__
+        return !e || atoi(e) != 0;
+#else
+        return e && atoi(e) != 0;
+#endif
+    }();
+    return on;
+}
+/// (never destroyed: a list's entry can be met by a worker while the process ends)
+disk_later::Writer& disk_writer() {
+    static disk_later::Writer* const w = new disk_later::Writer(
+        [] {
+            helper_thread_start();
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            logf("vk: the small lists (pipelines, computes, textures drawn) are written by their own thread (RX_VK_DISK_LATER=0: by the one that meets an entry)");
+        },
+        [](const char* what, int64_t ms) {
+            static int told = 0;   // (one thread)
+            if (told++ < 60) logf("vk: disk later: %s took %lld ms, on the lists' own thread", what, (long long)ms);
+        });
+    return *w;
+}
+}   // namespace
+void disk_write_later(const char* what, std::function<void()> write) {
+    if (disk_later_on()) disk_writer().post(what, std::move(write));
+    else write();
+}
+void disk_write_drain(int64_t ms) {
+    if (disk_later_on()) disk_writer().drain(ms);
+}
 std::string state_list_flush() {   // (vk_draw.h: Save my pipeline list's)
+    disk_write_drain(-1);
     std::lock_guard lk(state_mu);
     if (state_file) fflush(state_file);
     return state_list_path("longshot_pipeline_states.bin");
@@ -17372,6 +17449,7 @@ std::string load_fallback_path() {
 void program_layout(Program& p) { ensure_layout(p); }
 std::vector<std::pair<uint64_t, uint64_t>> compute_variants_learned() { return compute_variants_read(); }
 void pipeline_cache_close() {
+    disk_write_drain(3000);   // (the lists' last entries)
     try {   // (with the fetch lock on, bounded: a build stuck in the driver costs the play file, not the close)
         if (play_cache.load()) play_cache_save(kFetchQueueMs);
     } catch (const std::exception& e) {
