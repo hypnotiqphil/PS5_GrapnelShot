@@ -1344,6 +1344,7 @@ static int event_wait(Obj *e, int64_t timeout_ns, int try_only) {
     int got = event_peek(e), slept = 0;
     int64_t signaled_at = 0;
     if (!got) {
+        const int64_t block_t0 = hos_now_ns();
         AcquireSRWLockExclusive(&e->lk);
         __atomic_add_fetch(&e->mwait, 1, __ATOMIC_SEQ_CST);
         while (!(got = event_peek(e))) {
@@ -1353,6 +1354,21 @@ static int event_wait(Obj *e, int64_t timeout_ns, int try_only) {
                 hos_cv_sleep(&e->cv, &e->lk, INFINITE);
             }
             slept = 1;
+        }
+        {   /* (next: HOS_WAIT_LONG_MS, default 100: an event wait that blocked that long, with the event's guest address and the guest
+               caller's LR, for what the game's main thread waits on when a frame is late) */
+            static int64_t limit_ns = -1;
+            if (limit_ns < 0) {
+                const char *le = getenv("HOS_WAIT_LONG_MS");
+                limit_ns = le ? (int64_t)(atof(le) * 1e6) : 100000000LL;
+            }
+            const int64_t blocked = hos_now_ns() - block_t0;
+            static volatile long long_logged;
+            if (limit_ns > 0 && blocked >= limit_ns && __atomic_fetch_add(&long_logged, 1, __ATOMIC_RELAXED) < 6000) {
+                Ctx *gc = hos_ctx();
+                hos_log("wait: %s event %#llx blocked %.1f ms (%s), lr %#llx", hos_thread_name(hos_self()), (unsigned long long)e->key,
+                        blocked / 1e6, got ? "got" : "timed out", (unsigned long long)(gc ? gc->x[30] : 0));
+            }
         }
         if (got && slept && wake_lat_on()) signaled_at = __atomic_load_n(&e->sig_ns, __ATOMIC_RELAXED);
         __atomic_sub_fetch(&e->mwait, 1, __ATOMIC_SEQ_CST);
