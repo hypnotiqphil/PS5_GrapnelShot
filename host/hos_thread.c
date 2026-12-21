@@ -2278,7 +2278,7 @@ void hos_wait_long_note(const char *what, int64_t took_ns, uint64_t ask_ms, uint
     static volatile long logged;
     if (__atomic_fetch_add(&logged, 1, __ATOMIC_RELAXED) >= 12000) return;
     char name[64] = "";
-    hos_thread_name_copy(hos_self(), name, sizeof name);
+    if (hos_self()) hos_thread_name_copy(hos_self(), name, sizeof name);   /* (a host thread of its own has none) */
     hos_log("wait: %s took %.1f ms in %s (asked %llu ms, at %#llx)", name[0] ? name : "(unnamed)", took_ns / 1e6, what,
             (unsigned long long)ask_ms, (unsigned long long)where);
 }

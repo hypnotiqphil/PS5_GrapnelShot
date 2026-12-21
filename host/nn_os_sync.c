@@ -1273,8 +1273,9 @@ static void event_signal(Obj *e) {
     HOS_CHAIN(HOS_CHAIN_SIGNAL, e->key);
     if (wake_lat_on()) __atomic_store_n(&e->sig_ns, hos_now_ns(), __ATOMIC_RELAXED);
     {   /* (next: who signalled, and when; written without a lock: a diagnostic, the last signaller wins) */
-        const char *nm = hos_thread_name(hos_self());
-        Ctx *sc = hos_ctx();
+        HosThread *const me = hos_self();   /* (NULL on a host thread of its own: the audio's, the decoder's) */
+        const char *nm = me ? hos_thread_name(me) : "(host thread)";
+        Ctx *sc = me ? hos_ctx() : NULL;
         e->last_sig_lr = sc ? sc->x[30] : 0;
         strncpy(e->last_sig_name, nm ? nm : "?", sizeof e->last_sig_name - 1);
         e->last_sig_name[sizeof e->last_sig_name - 1] = 0;
@@ -1383,7 +1384,7 @@ static int event_wait(Obj *e, int64_t timeout_ns, int try_only) {
                 if (ls)
                     snprintf(sigtxt, sizeof sigtxt, "last signal by %s lr %#llx came %.1f ms after the wait began", e->last_sig_name,
                              (unsigned long long)e->last_sig_lr, (ls - block_t0) / 1e6);
-                hos_log("wait: %s event %#llx blocked %.1f ms (%s), lr %#llx; %s", hos_thread_name(hos_self()), (unsigned long long)e->key,
+                hos_log("wait: %s event %#llx blocked %.1f ms (%s), lr %#llx; %s", hos_self() ? hos_thread_name(hos_self()) : "(host thread)", (unsigned long long)e->key,
                         blocked / 1e6, got ? "got" : "timed out", (unsigned long long)(gc ? gc->x[30] : 0), sigtxt);
             }
         }
