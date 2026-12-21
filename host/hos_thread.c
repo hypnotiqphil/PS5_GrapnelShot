@@ -3138,14 +3138,25 @@ void hos_vcore_yield(void) {
 /* SleepConditionVariableSRW for guest threads: the core given up for the wait; after it the lock is let go while a
    core is taken again (waiting for a core while holding it could stall the thread that will wake the next waiter),
    so callers see a spurious wake-up and look at their condition again, as they do anyway */
-int hos_cv_sleep(void *cv, void *lk, unsigned ms) {
+int hos_cv_sleep_at(void *cv, void *lk, unsigned ms, const char *file, int line);
+int hos_cv_sleep(void *cv, void *lk, unsigned ms) { return hos_cv_sleep_at(cv, lk, ms, NULL, 0); }
+/* (next) the same with the call's place in the host's code (nn_os_sync.c defines hos_cv_sleep as this with __FILE__, __LINE__), so a
+   long wait in the log names which nn::os primitive it was: the event, semaphore, queue, condition variable or lock */
+int hos_cv_sleep_at(void *cv, void *lk, unsigned ms, const char *file, int line) {
 #ifdef TRACY_ENABLE
     HT_WAIT(tz, "asleep");   /* (inside a wait's zone: the part of it slept, after its spin; then the core taken again) */
 #endif
     const int away = hos_vcore_away();
     const int64_t cv_t0 = hos_now_ns();
     const BOOL r = SleepConditionVariableSRW((PCONDITION_VARIABLE)cv, (PSRWLOCK)lk, ms, 0);
-    hos_wait_long_note("hos_cv_sleep", hos_now_ns() - cv_t0, ms, (uint64_t)(uintptr_t)cv);
+    {
+        char what[96] = "hos_cv_sleep";
+        if (file) {
+            const char *b = strrchr(file, '/');
+            snprintf(what, sizeof what, "hos_cv_sleep %s:%d", b ? b + 1 : file, line);
+        }
+        hos_wait_long_note(what, hos_now_ns() - cv_t0, ms, (uint64_t)(uintptr_t)cv);
+    }
 #ifdef TRACY_ENABLE
     HT_ZONE_END(tz);
 #endif
@@ -3166,6 +3177,10 @@ void hos_vcore_checkpoint(void) {}
 void hos_vcore_yield(void) {}
 int hos_cv_sleep(void *cv, void *lk, unsigned ms) {
     return SleepConditionVariableSRW((PCONDITION_VARIABLE)cv, (PSRWLOCK)lk, ms, 0);
+}
+int hos_cv_sleep_at(void *cv, void *lk, unsigned ms, const char *file, int line) {
+    (void)file, (void)line;
+    return hos_cv_sleep(cv, lk, ms);
 }
 #endif
 

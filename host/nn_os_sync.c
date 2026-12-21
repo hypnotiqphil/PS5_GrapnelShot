@@ -18,6 +18,8 @@
 #ifndef _WIN32
 #include <pthread.h>   /* (HOS_OBJ_CACHE=sets: a thread's cache freed as it ends) */
 #endif
+/* (next) a wait in this file names its line in the long-wait log (HOS_WAIT_LONG_MS): which nn::os primitive a game thread sat in */
+#define hos_cv_sleep(cv, lk, ms) hos_cv_sleep_at((cv), (lk), (ms), __FILE__, __LINE__)
 #ifdef TRACY_ENABLE
 #define HT_WRAP_LOCKS   /* (LONGSHOT_TRACY: this file's locks that have to wait are zones) */
 #include "hos_tracy.h"

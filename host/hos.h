@@ -272,6 +272,7 @@ void hos_chain_note(int kind, uint64_t key, uint64_t lr);
 #define HOS_CHAIN(kind, key) do { if (__builtin_expect(hos_chain_on, 0)) hos_chain_note((kind), (key), 0); } while (0)
 void hos_vcore_yield(void);
 int hos_cv_sleep(void *cv, void *srw_lock, unsigned ms);   /* SleepConditionVariableSRW (exclusive) for guest threads */
+int hos_cv_sleep_at(void *cv, void *srw_lock, unsigned ms, const char *file, int line);   /* (next) the same, naming the call's place for the long-wait log */
 void hos_thread_boost(int level);
 void hos_thread_stack(HosThread *t, uint64_t *addr, uint64_t *size);
 void hos_ctx_stack(Ctx *c, uint64_t *addr, uint64_t *size);   /* the guest stack c runs on (an nn::os fiber's own) */
