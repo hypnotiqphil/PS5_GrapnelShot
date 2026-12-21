@@ -5,7 +5,9 @@
    The trail is a file the eboot appends a line to at each step of its start, from its .preinit_array entry (the CRT,
    PS5_Vulkan tooling/native/app_crt.cpp _init, runs it after libc's own start and before every constructor) to its first 600
    frames; each line is one write(2) on a descriptor opened O_APPEND, then fsync(2), never through stdio (wrapped for the
-   storage broker) nor the broker. A power-off keeps every line written before it: the last line of the last launch says how
+   storage broker) nor the broker. (Grapnel Shot Next: from the game's start a thread of its own does both,
+   hos_ps5_trail_async; a power-off can then take the last second or two of lines from the file, not from the PC's log.)
+   A power-off keeps every line written before it: the last line of the last launch says how
    far that launch got. The file is <data folder>/hookshot_stages.txt when the title sees /data at its first line (/data/grapnel,
    or /data/hookshot before the first Grapnel start: the takeover renames it with the file open, and the trail goes on in the
    same file under the new name: hos_ps5_trail_renamed), else /app0/hookshot_stages.txt (= /data/homebrew/GRPN00001 over
@@ -25,6 +27,7 @@
 #ifdef __PROSPERO__
 #include "ps5.h"
 #include "ps5_data_folder.h"   /* (lot 80: the data folders' names) */
+#include "ps5_trail_queue.h"
 
 #include <ps5platform/kernel.h>
 #include <ps5platform/memory.h>
@@ -32,10 +35,12 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <sched.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -73,8 +78,8 @@ double hos_ps5_since_start(void) {
     return (double)(t.tv_sec - t0.tv_sec) + (double)(t.tv_nsec - t0.tv_nsec) / 1e9;
 }
 
-/* one whole line, its write and its fsync (the lock held) */
-static void put_line(int fd, const char *line, size_t n) {
+/* one whole line, its write alone (the lock held) */
+static void write_line(int fd, const char *line, size_t n) {
     if (fd < 0) return;
     while (n) {
         const ssize_t w = write(fd, line, n);
@@ -84,7 +89,63 @@ static void put_line(int fd, const char *line, size_t n) {
         }
         line += w, n -= (size_t)w;
     }
+}
+/* and its fsync */
+static void put_line(int fd, const char *line, size_t n) {
+    if (fd < 0) return;
+    write_line(fd, line, n);
     fsync(fd);
+}
+static void klog_line(const char *line, size_t n) {
+    char k[1100];
+    snprintf(k, sizeof k, "[hookshot] trail: %.*s", (int)n, line);
+    sceKernelDebugOutText(0, k);
+}
+
+/* ---- the lines queued (ps5_trail_queue.h: why) ---- */
+static struct trail_queue queue;
+static volatile int queued_on;
+/* what is queued, written (the trail's lock held); how many lines. The sync is the caller's */
+static unsigned drain(void) {
+    char line[TQ_LINE];
+    unsigned lines = 0;
+    unsigned long refused = 0;
+    size_t n;
+    while (lines < 4 * TQ_LINES && (n = tq_take(&queue, line, &refused)) != 0) {
+        write_line(trail_fd, line, n);
+        klog_line(line, n);
+        lines++;
+    }
+    if (refused) {
+        const int k = snprintf(line, sizeof line, "[%8.3f] trail: %lu lines not kept here: the queue was full (the PC's log has them)\n",
+                               since_start(), refused);
+        write_line(trail_fd, line, (size_t)k);
+        lines++;
+    }
+    return lines;
+}
+static void *writer_main(void *arg) {
+    (void)arg;
+    for (;;) {
+        usleep(50000);
+        if (!__atomic_load_n(&queue.count, __ATOMIC_RELAXED)) continue;
+        trail_lock();
+        if (drain() && trail_fd >= 0) fsync(trail_fd);
+        trail_unlock();
+    }
+    return NULL;
+}
+/* from here on the lines are queued (host/hos_main.c, once the settings are read and the trail is where it stays).
+   HOOKSHOT_PS5_TRAIL_SYNC=1: each line written and synced by the thread that says it, as before */
+void hos_ps5_trail_async(void) {
+    const char *e = getenv("HOOKSHOT_PS5_TRAIL_SYNC");
+    pthread_t t;
+    int r = -1;
+    const int sync = e && e[0] == '1';
+    if (!sync && (r = pthread_create(&t, NULL, writer_main, NULL)) == 0) pthread_detach(t);
+    hos_ps5_trail("trail: from here each line is written %s", sync ? "and synced by its own thread (HOOKSHOT_PS5_TRAIL_SYNC=1)"
+                  : r == 0 ? "by a thread of its own; crashes and exits at once" : "by its own thread: the writer could not be made");
+    if (r == 0) __atomic_store_n(&queued_on, 1, __ATOMIC_RELEASE);
 }
 
 /* <dir>/hookshot_stages.txt for appending; a file past TRAIL_MAX is emptied first. -1 when it cannot be opened */
@@ -107,7 +168,6 @@ static int open_trail(const char *dir, char *path, size_t cap, size_t *was) {
    line and every log line is also sent to a PC as one UDP datagram, which needs no write on the console's disk and is out
    of the console before the next instruction runs. tools/udp-log.py on the PC keeps them. Never waits: a full socket
    buffer drops the line. The variable is looked for at each line until it is found (the settings file is read at stage 4). */
-#include <stdlib.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
@@ -142,6 +202,7 @@ void hos_ps5_udp_line(const char *line, size_t n) {
 static void vtrail(const char *fmt, va_list ap) {
     char line[1024];
     int n = snprintf(line, sizeof line, "[%8.3f] ", since_start());
+    const int said = n;   /* (where the words begin) */
     const int m = vsnprintf(line + n, sizeof line - (size_t)n - 1, fmt, ap);
     n = m < 0 ? n : n + m < (int)sizeof line - 1 ? n + m : (int)sizeof line - 2;
     while (n > 0 && line[n - 1] == '\n') n--;
@@ -152,13 +213,27 @@ static void vtrail(const char *fmt, va_list ap) {
         const int un = snprintf(u, sizeof u, "trail: %s", line);
         hos_ps5_udp_line(u, (size_t)(un < (int)sizeof u ? un : (int)sizeof u - 1));
     }
+    if (__atomic_load_n(&queued_on, __ATOMIC_ACQUIRE)) {
+        if (!tq_urgent(line + said)) {
+            tq_put(&queue, line, (size_t)n);
+            return;
+        }
+        /* (the title may end after this one: what is queued first, then it, synced, by this thread. The writer holds the lock
+           for a sync, about a second at most; past 4 s its holder is taken for the thread this handler interrupted) */
+        const double until = since_start() + 4;
+        int mine;
+        while (!(mine = tq_lock_for(&trail_busy, 64)) && since_start() < until) usleep(1000);
+        drain();
+        put_line(trail_fd, line, (size_t)n);
+        if (mine) trail_unlock();
+        klog_line(line, (size_t)n);
+        return;
+    }
     trail_lock();
     put_line(trail_fd, line, (size_t)n);
     if (kept_n + (size_t)n <= sizeof kept) memcpy(kept + kept_n, line, (size_t)n), kept_n += (size_t)n;
     trail_unlock();
-    char k[1100];
-    snprintf(k, sizeof k, "[hookshot] trail: %s", line);
-    sceKernelDebugOutText(0, k);
+    klog_line(line, (size_t)n);
 }
 
 void hos_ps5_trail(const char *fmt, ...) {

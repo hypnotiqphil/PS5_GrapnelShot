@@ -371,6 +371,8 @@ int hos_ps5_fnmatch_casefold(const char *pattern, const char *name);   /* (fnmat
 void hos_ps5_trail(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 /* (lot 80) the folder holding the trail's file was renamed from `from` to `to` (the data folder's takeover): its path follows */
 void hos_ps5_trail_renamed(const char *from, const char *to);
+/* (Grapnel Shot Next) from here the trail's lines are written by a thread of its own: ps5_trail_queue.h */
+void hos_ps5_trail_async(void);
 /* what was last written to standard error outside hos_log (an assertion, an uncaught exception, a library's message: klog
    has them, the log file not), newlines as " | ": for the crash line (host/posix/win32_posix.c) */
 void hos_ps5_stderr_tail(char *out, size_t cap);

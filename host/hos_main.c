@@ -1536,6 +1536,7 @@ int main(int argc, char **argv) {
     }
     if (hos_ps5_boot) return hos_ps5_boot(argc, argv);   /* (the boot test: scripts/ps5/boot) */
     ps5_stage("ps5: stage 6 game: started; the rest is in hookshot_log.txt in the data root (and in klog)");
+    hos_ps5_trail_async();   /* (no thread of the game's or the renderer's waits for the console's disk from here) */
 #else
     hos_game_layout();   /* (the game folder's cache/ and logs/, before anything writes there, --prepare-shaders too: longshot-game's layout.rs) */
     hos_profiling_env();   /* (HOS_PROFILE=1, host/profiling.c: the environment the builder gave, its file's lines in it) */
