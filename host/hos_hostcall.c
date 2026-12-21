@@ -70,8 +70,28 @@ A64Fn a64_lookup_host(uint64_t addr) {
     const uint64_t i = (addr - HOS_HOSTCALL_BASE) / 16;
     if (i >= (uint64_t)ncalls || calls[i].user) return NULL;
     static int slow = -1;
-    if (slow < 0) slow = env_on("HOS_HOSTCALL_STATS") || hos_trace || hos_hle_stats || env_on("HOS_HOSTCALL_SLOW");
+    if (slow < 0) slow = env_on("HOS_HOSTCALL_STATS") || hos_trace || hos_hle_stats || env_on("HOS_HOSTCALL_SLOW") || getenv("HOS_HOSTCALL_LONG_MS");
     return slow ? NULL : (A64Fn)(void *)calls[i].fn;
+}
+
+/* HOS_HOSTCALL_LONG_MS=<ms> (diag, off unless set; 0 = 100): a host call (the game's NVN, nn and libc calls into the host) that took this long is
+   logged with its name, the thread, its first arguments and the guest caller: "hostcall: <thread> <name> took X ms (x0 x1, lr ..)" (at most
+   3000 lines). The host calls then go the slow way (a64_call_miss), as with HOS_HOSTCALL_SLOW. */
+static int64_t hostcall_long_ns(void) {
+    static int64_t v = -1;
+    if (v < 0) {
+        const char *s = getenv("HOS_HOSTCALL_LONG_MS");
+        v = s ? (int64_t)(atof(s) > 0 ? atof(s) : 100.0) * 1000000 : 0;
+    }
+    return v;
+}
+static void hostcall_long_note(const HostCall *h, const Ctx *c0, uint64_t x0, uint64_t x1, uint64_t lr, int64_t took) {
+    static volatile LONG lines;
+    if (InterlockedIncrement(&lines) > 3000) return;
+    HosThread *const me = hos_self();   /* (NULL on a host thread: audio, the decoders) */
+    (void)c0;
+    hos_log("hostcall: %s %s took %.1f ms (x0 %#llx, x1 %#llx, lr %#llx)", me ? hos_thread_name(me) : "(host thread)", h->name, took / 1e6,
+            (unsigned long long)x0, (unsigned long long)x1, (unsigned long long)lr);
 }
 
 /* The last host calls, for HOS_HOSTCALL_STATS: what a stalled thread was doing. */
@@ -101,6 +121,15 @@ int a64_call_miss(Ctx *c, uint64_t target) {
     static int stats = -1;
     if (stats < 0) stats = env_on("HOS_HOSTCALL_STATS") || hos_trace || hos_hle_stats;
     if (!stats) {
+        const int64_t lim = hostcall_long_ns();
+        if (lim) {
+            const uint64_t x0 = c->x[0], x1 = c->x[1], lr = c->x[30];
+            const int64_t t0 = hos_now_ns();
+            h->fn(c, h->user);
+            const int64_t took = hos_now_ns() - t0;
+            if (took >= lim) hostcall_long_note(h, c, x0, x1, lr, took);
+            return 1;
+        }
         h->fn(c, h->user);
         return 1;
     }
