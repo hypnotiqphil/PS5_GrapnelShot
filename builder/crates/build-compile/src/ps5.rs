@@ -49,7 +49,7 @@ pub const HOST_LEFT_OUT: [&str; 9] = [
 ];
 
 /// host/posix's files the console compiles: the Win32 calls on POSIX and SDL's display as on Linux, and the console's own.
-pub const POSIX_SOURCES: [&str; 18] = [
+pub const POSIX_SOURCES: [&str; 19] = [
     "win32_posix.c",
     "display_sdl.c",
     "linux_stubs.c",
@@ -66,6 +66,7 @@ pub const POSIX_SOURCES: [&str; 18] = [
     "ps5_pthread_count.c",
     "ps5_heap_pieces.c",
     "ps5_compile_heap.c",
+    "ps5_shader_cache.c",
     "ps5_relaunch.c",
     "ps5_rust_libc.c",
 ];
@@ -82,6 +83,9 @@ const COMPILE_HEAP_WRAPS: [&str; 9] = [
     "radv_pipeline_cache_insert",
     "vk_pipeline_cache_lookup_object",
 ];
+
+/// host/posix/ps5_shader_cache.c's wraps: the driver's shader cache, a part's reads and writes.
+const SHADER_CACHE_WRAPS: [&str; 2] = ["mesa_cache_db_read_entry", "mesa_cache_db_entry_write"];
 
 /// Names the linker defines itself (left out of the weak references set to 0).
 const LINKER_DEFINED: [&str; 16] = [
@@ -535,6 +539,7 @@ fn link_steps(
         args.push(format!("--wrap={w}"));
     }
     args.extend(COMPILE_HEAP_WRAPS.iter().map(|w| format!("--wrap={w}")));
+    args.extend(SHADER_CACHE_WRAPS.iter().map(|w| format!("--wrap={w}")));
     for n in ["mutex_init", "mutex_destroy", "cond_init", "cond_destroy", "rwlock_init", "rwlock_destroy"] {
         args.push(format!("--wrap=pthread_{n}"));
     }
