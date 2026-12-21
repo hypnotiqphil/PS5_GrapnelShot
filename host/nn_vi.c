@@ -538,7 +538,16 @@ void hos_vi_native_presented(const int64_t phases[4]) {
         if (ms) hos_sleep_ns(ms * 1000000LL);
     }
     const int64_t now = hos_now_ns();
+    /* HOS_HOSTCALL_LONG_MS (diag): the parts of this function are timed: fps_refresh, realtime_step (the game's step and limiter:
+       game_presented), the present trace and the rest; a present whose whole bookkeeping took that long logs them (at most 1500 lines) */
+    static int64_t long_ns = -1;
+    if (long_ns < 0) {
+        const char *s = getenv("HOS_HOSTCALL_LONG_MS");
+        long_ns = s ? (int64_t)(atof(s) > 0 ? atof(s) : 100.0) * 1000000 : 0;
+    }
+    const int64_t tv0 = long_ns ? hos_now_ns() : 0;
     const ViPacing pacing = fps_refresh();   /* (this present keeps its own cap and screen state) */
+    const int64_t tv1 = long_ns ? hos_now_ns() : 0;
     const int cap = pacing.cap, interval = __atomic_load_n(&present_interval, __ATOMIC_RELAXED);
     const int64_t period = present_period(cap, interval, pacing.movie || pacing.title, pacing.menu_mhz, pacing.loading),
                   slack = present_slack(period, pacing.movie);
@@ -560,7 +569,9 @@ void hos_vi_native_presented(const int64_t phases[4]) {
     if (no_pacing < 0) no_pacing = env_on("HOS_NO_PACING");
     if (step_shown < 0) step_shown = env_on_or("HOS_STEP_SHOWN", 1);
     const int64_t step_at = !no_pacing && hos_ab_value("HOS_STEP_SHOWN", step_shown) ? shown : now;
+    const int64_t tv2 = long_ns ? hos_now_ns() : 0;
     const uint32_t delivered_cap = realtime_step(step_at, cap);
+    const int64_t tv3 = long_ns ? hos_now_ns() : 0;
     const int64_t n = InterlockedIncrement64(&presents);
     {   /* HOS_CAP_TRACE=1: compare the scheduled and delivered caps on the frame of each transition. */
         static int enabled = -1;
@@ -577,6 +588,13 @@ void hos_vi_native_presented(const int64_t phases[4]) {
         }
     }
     present_trace(n, now, phases);
+    if (long_ns) {
+        const int64_t tv4 = hos_now_ns();
+        static volatile LONG lines;
+        if (tv4 - tv0 >= long_ns && InterlockedIncrement(&lines) <= 1500)
+            hos_log("vi: slow bookkeeping %.1f ms: fps_refresh %.1f, pacing maths %.1f, realtime_step (game_presented) %.1f, present trace %.1f",
+                    (tv4 - tv0) / 1e6, (tv1 - tv0) / 1e6, (tv2 - tv1) / 1e6, (tv3 - tv2) / 1e6, (tv4 - tv3) / 1e6);
+    }
     {   /* HOS_MKW_INTERVAL=<0|1|2>: the interval MKW's pacer is held at, through its own override (+0x210, any
            non-zero value is used as the interval): 1 (the default): a steady 60 fps; 2: 30; 0: the game's choice,
            which with frames between 16.7 and 33 ms swings between the two (25-27 fps, stutters). Its timing counts
