@@ -34,6 +34,8 @@ def check_source():
             fail.append("flushed before it is handed over: " + start)
     if "disk_write_later(" not in block(tex, "void texture_ahead_frame(int64_t draws)"):
         fail.append("texture_ahead_frame writes the list of drawn textures itself")
+    if "disk_write_later(" not in block(tex, "void kinds_file_frame()"):
+        fail.append("kinds_file_frame writes the list of ASTC blocks' kinds itself")
     if "disk_write_drain(" not in block(draw, "std::string state_list_flush()"):
         fail.append("state_list_flush does not wait for the records still queued")
     if "disk_write_drain(" not in block(draw, "void pipeline_cache_close()"):

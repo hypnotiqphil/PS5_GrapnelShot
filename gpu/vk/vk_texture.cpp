@@ -3638,7 +3638,7 @@ void kinds_file_load() {   // (kinds_memo_mu held)
     for (const auto& [k, v] : m) kinds_by_content.emplace(k, KindsMemo{(uint8_t)v, (uint8_t)(v >> 8), 0});
     logf("vk: ASTC blocks' kinds: %zu contents known from the last run%s", m.size(), ok ? "" : " (no file yet: this run starts it)");
 }
-/// Every 300 frames: kinds_by_content written to its file, if it has new entries (the replay thread; a few ms at most, as the
+/// Every 300 frames: kinds_by_content written to its file, if it has new entries (copied here, on the replay thread, as the
 /// textures drawn's list)
 void kinds_file_frame() {
     static uint64_t frames = 0;
@@ -3651,14 +3651,16 @@ void kinds_file_frame() {
         m.reserve(kinds_by_content.size());
         for (const auto& [k, v] : kinds_by_content) m.emplace(k, (uint16_t)(v.kinds | v.asked << 8));
     }
-    if (!astc_kinds_file::save(cache_path("longshot_astc_kinds.bin").c_str(), m)) {
+    // (ps5: written here, the thread replaying stood still for 1.6 to 1.9 s at a 300th frame: disk_later.h)
+    disk_write_later("the list of ASTC blocks' kinds", [m = std::move(m)] {
+        if (astc_kinds_file::save(cache_path("longshot_astc_kinds.bin").c_str(), m)) return;
         {
             std::lock_guard lk(kinds_memo_mu);
             kinds_file_dirty = true;   // (tried again 300 frames on)
         }
         static bool told = false;
         if (!told) told = true, logf("vk: ASTC blocks' kinds: the file could not be written (cache/)");
-    }
+    });
 }
 /// The hash of the storage's n bytes at gpu (xxh64, ~10 GB/s: a fifth of what reading its blocks' kinds takes), from live memory
 /// or from the capture's copy, as range_kinds reads them. The blocks' hash as blocks_hash_memoized takes it (64 MB at a time),
@@ -5656,9 +5658,9 @@ void texture_ahead_frame(int64_t draws) {
     if (ahead_dirty) {
         ahead_dirty = false;
         // (a copy, 256 KB at most: the list goes on growing while it is written)
-        disk_write_later("the list of textures drawn", [drawn = ahead_drawn, path = cache_path("longshot_textures_drawn.bin")] {
+        disk_write_later("the list of textures drawn", [drawn = ahead_drawn] {
             static bool told = false;
-            if (!texture_ahead::save_drawn(path.c_str(), drawn) && !told)
+            if (!texture_ahead::save_drawn(cache_path("longshot_textures_drawn.bin").c_str(), drawn) && !told)
                 told = true, logf("vk: textures ahead: the list of textures drawn could not be written (cache/)");
         });
     }
