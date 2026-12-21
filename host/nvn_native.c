@@ -3231,12 +3231,21 @@ NV(nvnQueuePresentTexture) {
     nvn_win *o = (nvn_win *)P(1);
     const int i = I(2);
     if (i < 0 || i >= o->ntex) die("present of window texture %d", i);
+    /* HOS_HOSTCALL_LONG_MS (diag): a present that took that long is logged with its parts: the chain note, the flush, the vcore step,
+       the renderer's hand-over, the vcore's return, and the host's frame bookkeeping after it (hos_vi_native_presented) */
+    static int64_t slow_ns = -1;
+    if (slow_ns < 0) {
+        const char *s = getenv("HOS_HOSTCALL_LONG_MS");
+        slow_ns = s ? (int64_t)(atof(s) > 0 ? atof(s) : 100.0) * 1000000 : 0;
+    }
+    const int64_t t_in = slow_ns ? hos_now_ns() : 0;
     HOS_CHAIN(HOS_CHAIN_PRESENT, (uint64_t)i);
+    const int64_t t_chain = slow_ns ? hos_now_ns() : 0;
 #ifdef TRACY_ENABLE
     HT_FRAME();   /* (LONGSHOT_TRACY: a frame ends where the game presents) */
     HT_ZONE(tz, "nvnQueuePresentTexture");
 #endif
-    const int trace = hos_vi_present_trace_enabled();
+    const int trace = hos_vi_present_trace_enabled() || slow_ns;
     int64_t phases[4] = {0};
     if (trace) phases[0] = hos_now_ns();
     held_flush();   /* (a present flushes the queue) */
@@ -3263,7 +3272,17 @@ NV(nvnQueuePresentTexture) {
     o->presents++;
     extern volatile LONG64 hos_present_count;   /* display.c */
     InterlockedIncrement64(&hos_present_count);
+    const int64_t t_book = slow_ns ? hos_now_ns() : 0;
     hos_vi_native_presented(phases);
+    if (slow_ns) {
+        const int64_t t_out = hos_now_ns();
+        static volatile LONG lines;
+        if (t_out - t_in >= slow_ns && InterlockedIncrement(&lines) <= 1500)
+            hos_log("present: %.1f ms in all: chain %.1f, to the flush %.1f, flush+away %.1f, renderer %.1f, vcore back %.1f, bookkeeping "
+                    "(hos_vi_native_presented) %.1f",
+                    (t_out - t_in) / 1e6, (t_chain - t_in) / 1e6, (phases[0] - t_chain) / 1e6, (phases[1] - phases[0]) / 1e6,
+                    (phases[2] - phases[1]) / 1e6, (phases[3] - phases[2] + (t_book - phases[3])) / 1e6, (t_out - t_book) / 1e6);
+    }
 }
 
 /* ---- NVN2 (mkw-recomp): what the Switch 2's NVN adds, as MKW uses it ---- */
