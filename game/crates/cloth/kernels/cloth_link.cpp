@@ -87,8 +87,8 @@ static inline int acc_ok(__m128i mn, __m128i mx, __m128i lo, __m128i hi) {
 
 /* Lane w outside the trivial fast case. preserve_all keeps the hot loop's xmm live
    without spills at the call. Returns flags; *mode is 1 to canon the host lane, 2 to
-   splice *wA / *wB in. */
-#if defined(__clang__)
+   splice *wA / *wB in. (clang has no preserve_all for the PS5: spills there, as with GCC) */
+#if defined(__clang__) && !defined(__PROSPERO__)
 __attribute__((preserve_all, noinline, cold))
 #elif defined(__GNUC__)
 __attribute__((noinline, cold))
