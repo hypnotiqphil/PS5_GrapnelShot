@@ -162,6 +162,14 @@ bool vma_init(PFN_vkGetInstanceProcAddr gipa) {
     ci.pVulkanFunctions = &f;
     // (64 MB blocks on > 8 GB cards; 32 MB on <= 8 GB cards to halve fragmentation in default heap 0 blocks)
     ci.preferredLargeHeapBlockSize = device_local_heap_bytes() <= vram_compact::GLOBAL_MIN_GRAPHICS_REQ ? (32ull << 20) : (64ull << 20);
+#ifdef __PROSPERO__
+    // (ps5, 2026-11-10) RX_VK_VMA_BLOCK_MB=<n>, 4 to 256: the blocks' size. On the console a block is direct memory from the moment
+    // it is made, whatever it holds: 75 blocks of 2574 MB held 2023 MB of allocations where the title stopped at its memory floor
+    if (const char* e = getenv("RX_VK_VMA_BLOCK_MB")) {
+        ci.preferredLargeHeapBlockSize = (uint64_t)std::clamp(atoi(e), 4, 256) << 20;
+        logf("vk: RX_VK_VMA_BLOCK_MB: blocks of %llu MB", (unsigned long long)(ci.preferredLargeHeapBlockSize >> 20));
+    }
+#endif
     return vmaCreateAllocator(&ci, &vma) == VK_SUCCESS;
 }
 

@@ -825,6 +825,19 @@ VkResult texture_compute_pipeline(const VkComputePipelineCreateInfo& ci, VkPipel
     return extern_guarded_compute(VK_NULL_HANDLE, &ci, &out);
 }
 namespace {
+#ifdef __PROSPERO__
+// (ps5, 2026-11-12) RX_VK_STAGING_RECHECK=1: before a new arena is made, the GPU's progress is read again (one timeline
+// query), and an arena whose submission it has finished since the present takes the uploads. The presents' value alone
+// (texture_frame) let a load's uploads pile into new arenas for as long as one present lasted: leaving Kokiri Forest one
+// present took seconds while the next scene's images were made (up to 15 arenas, 240 MiB, against the 64 kept between loads),
+// and one recording a submit (RX_VK_BATCH_MAX=1) leaves each earlier submission done within milliseconds. The arenas then given
+// back are the same as ever (texture_frame, RX_VK_STAGING_KEEP_MB). Unset or 0: as before. Read at the first need
+bool staging_recheck() {
+    static const bool on = getenv("RX_VK_STAGING_RECHECK") && atoi(getenv("RX_VK_STAGING_RECHECK")) > 0;
+    return on;
+}
+uint64_t st_arena_rechecked = 0;   // (arenas taken again thanks to it)
+#endif
 Staging staging(uint64_t n, uint64_t align = 256) {
     // Separate slices may already be read by the submission's parts sent before. A flush must not share their cache atom.
     align = std::max<uint64_t>(align, dev.props.limits.nonCoherentAtomSize);
@@ -845,6 +858,19 @@ Staging staging(uint64_t n, uint64_t align = 256) {
             return {a.buffer, 0, a.mapped, a.allocation};
         }
     }
+#ifdef __PROSPERO__   // (ps5: the GPU's progress read again before a new one is made: staging_recheck above)
+    if (staging_recheck() && !arenas.empty()) {
+        const uint64_t done = vk_timeline_completed();
+        if (done > completed_value)
+            for (Arena& a : arenas)
+                if (load_peak::arena_free(a.value, rec_value, done, a.size, n)) {
+                    a.value = rec_value, a.used = n;
+                    a.used_at = std::chrono::steady_clock::now();
+                    st_arena_rechecked++;
+                    return {a.buffer, 0, a.mapped, a.allocation};
+                }
+    }
+#endif
     Arena a;
     void* m = nullptr;
     const auto make = [&](uint64_t size) {
@@ -886,6 +912,19 @@ Staging staging(uint64_t n, uint64_t align = 256) {
     static int logged;
     if (logged++ < 4 || arenas.size() % 16 == 0)
         logf("vk: staging arenas: %zu (%llu MB in this one)", arenas.size(), (unsigned long long)(a.size >> 20));
+#ifdef __PROSPERO__
+    {   // (ps5, 2026-11-12) the most arenas held at once, each time it grows past 4: what a load's uploads held, which the line
+        // above told only at 16, 32... (none of the three stops of 2026-11-12 reached 16 in the load that stopped)
+        static size_t most = 4;
+        if (arenas.size() > most) {
+            most = arenas.size();
+            uint64_t held = 0;
+            for (const Arena& o : arenas) held += o.size;
+            logf("vk: staging arenas: %zu at once, the most so far (%llu MB in all; %llu taken again after the GPU's progress was "
+                 "read again, RX_VK_STAGING_RECHECK)", most, (unsigned long long)(held >> 20), (unsigned long long)st_arena_rechecked);
+        }
+    }
+#endif
     return {a.buffer, 0, a.mapped, a.allocation};
 }
 
@@ -9249,6 +9288,49 @@ void texture_frame(uint64_t completed) {
         evict_reason::describe(tally, why, sizeof why);
         logf("vk: %zu textures retired (%zu left, %llu MB): %s", n, textures.size(), (unsigned long long)(total_bytes >> 20), why);
     }
+#ifdef __PROSPERO__
+    // (ps5, 2026-11-12) RX_VK_EVICT_FREE_NOW=1: the images this pass let go are on their way out before it returns, not at the next
+    // present. The pass takes nothing recorded work may still read (last_value above), so the GPU is past every one of them, and
+    // each goes as the next present would have sent it (load_peak::reapable). The console's presents are seconds apart while a
+    // scene loads, and its memory is gone the moment an image is made: leaving Kokiri Forest the pass let go of 110 textures
+    // (253 MB) 3 ms before the title ended at its memory floor on a 16 MiB allocation, with those images still held. Unset or 0:
+    // as before. Read at the first pass.
+    // (Grapnel Shot Next, 2026-12-21: lost with the shared code's move to 4.1 (eeab8114), the setting still in the console's file.
+    // Grapnel destroyed them here, on the render thread. 4.1 has a thread for that (destroy_image_later), and a pass can let go of
+    // hundreds, so they go to it, and with less than RX_VK_EVICT_KEEP_FREE_MB of direct memory free, all that waits for that thread is
+    // destroyed here, before the next image is made: up to 1,325 images, 513 MB, waited there as a scene loaded)
+    static const bool free_now = getenv("RX_VK_EVICT_FREE_NOW") && atoi(getenv("RX_VK_EVICT_FREE_NOW")) > 0;
+    if (free_now && n && !compact.in_pass) {   // (RX_VK_COMPACT: nothing is freed while a pass is open. Off on the console)
+        uint64_t sent = 0, here = 0;
+        size_t k = 0, stay = 0;
+        for (size_t i = 0; i < dead.size(); i++) {
+            Dead& d = dead[i];
+            // (a render target's goes to its pool, at the present, with its count: texture_frame)
+            if (d.pool_key || !load_peak::reapable(d.value, completed, frame_no, 0, 0)) {
+                if (stay != i) dead[stay] = std::move(d);
+                stay++;
+                continue;
+            }
+            sent += allocation_size(d.allocation) + (d.buffer ? allocation_size(d.buffer_alloc) : 0);
+            destroy_image_later(d.image, d.allocation, std::move(d.views), d.buffer, d.buffer_alloc, std::move(d.memory));
+            k++;
+        }
+        dead.erase(dead.begin() + (ptrdiff_t)stay, dead.end());
+        const int64_t free_bytes = __atomic_load_n(&hos_ps5_free_estimate, __ATOMIC_RELAXED);
+        const uint64_t short_mb = keep_free_mb ? keep_free_mb : 1200;
+        const bool memory_short = free_bytes != -1 && (free_bytes < 0 ? 0 : (uint64_t)free_bytes >> 20) < short_mb;
+        if (memory_short) here = reap_now(UINT64_MAX, true) + reap_now(UINT64_MAX, false);
+        static uint64_t passes, total_k, total_b, total_here;
+        total_k += k, total_b += sent, passes += k != 0, total_here += here;
+        static uint64_t told_here;
+        if ((k && (passes <= 12 || (sent >> 20) >= 16 || passes % 100 == 0)) || (here && told_here++ < 40))
+            logf("vk: %zu evicted images freed by the pass that let them go (%llu MB), not at the next present (RX_VK_EVICT_FREE_NOW); "
+                 "direct memory free %lld MiB%s; so far %llu (%llu MB) in %llu passes, %llu MB of them destroyed on the spot", k,
+                 (unsigned long long)(sent >> 20), (long long)(free_bytes < 0 ? free_bytes : free_bytes >> 20),
+                 memory_short ? ", short: what waited to be destroyed went on the spot" : "", (unsigned long long)total_k,
+                 (unsigned long long)(total_b >> 20), (unsigned long long)passes, (unsigned long long)(total_here >> 20));
+    }
+#endif
 }
 
 void texture_log_guest(const Texture* t) {
