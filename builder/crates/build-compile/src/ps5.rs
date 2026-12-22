@@ -49,7 +49,7 @@ pub const HOST_LEFT_OUT: [&str; 9] = [
 ];
 
 /// host/posix's files the console compiles: the Win32 calls on POSIX and SDL's display as on Linux, and the console's own.
-pub const POSIX_SOURCES: [&str; 19] = [
+pub const POSIX_SOURCES: [&str; 20] = [
     "win32_posix.c",
     "display_sdl.c",
     "linux_stubs.c",
@@ -69,6 +69,7 @@ pub const POSIX_SOURCES: [&str; 19] = [
     "ps5_shader_cache.c",
     "ps5_relaunch.c",
     "ps5_rust_libc.c",
+    "ps5_tls.c",
 ];
 
 /// host/posix/ps5_compile_heap.c's wraps: the heap's allocations and its segments' return, the driver's compiles.
@@ -549,6 +550,8 @@ fn link_steps(
     for n in ["mutex_init", "mutex_destroy", "cond_init", "cond_destroy", "rwlock_init", "rwlock_destroy"] {
         args.push(format!("--wrap=pthread_{n}"));
     }
+    // (host/posix/ps5_tls.c: a thread's start, before anything of its own runs)
+    args.push("--wrap=pthread_create".into());
     args.extend(defsyms.iter().map(|n| format!("--defsym={n}=0")));
     args.extend(["-u", "mkwvk_init", "-u", "vk_icdGetInstanceProcAddr", "--version-script"].map(String::from));
     args.push(arg(&kit.vk.join("tooling/native/app-symbols.map")));

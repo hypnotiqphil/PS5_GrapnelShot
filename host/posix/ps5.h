@@ -379,6 +379,11 @@ void hos_ps5_stderr_tail(char *out, size_t cap);
 /* the thread library's objects made by name (host/posix/ps5_pthread_count.c): a line of counts and makers; and how many
    more mutexes it gives now (up to `most`, made and destroyed again) */
 void hos_ps5_pthread_counts(char *buf, size_t cap);
+/* a thread's own variables found by its thread pointer (host/posix/ps5_tls.c): the look at it first thing in main, the start once the
+   settings are read, and a line for the scheduling report */
+void hos_ps5_tls_probe(void);
+void hos_ps5_tls_start(char *line, size_t cap);
+void hos_ps5_tls_report(char *line, size_t cap);
 long hos_ps5_pthread_room(long most);
 /* a line to the PC named by HOOKSHOT_PS5_LOG_UDP=<IPv4>:<port>, as one datagram; nothing when it is not set (ps5_early.c) */
 void hos_ps5_udp_line(const char *line, size_t n);

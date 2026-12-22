@@ -3441,6 +3441,8 @@ static void sched_report(int number, double period_s, int64_t process_d, int64_t
         hos_ps5_pthread_counts(po, sizeof po);
         hos_log("sched: the thread library's objects: %s", po);
         if (number == 1 || number % 6 == 0) hos_ps5_trail("sched: the thread library's objects at %.0f s: %s", uptime_ns / 1e9, po);
+        hos_ps5_tls_report(po, sizeof po);
+        hos_log("sched: %s", po);
     }
     /* every thread: the first time, then every HOOKSHOT_PS5_SCHED_THREADS reports (30: 5 minutes; 0: never again) */
     static int threads_every = -1;

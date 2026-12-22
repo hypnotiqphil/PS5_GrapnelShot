@@ -1439,6 +1439,7 @@ int main(int argc, char **argv) {
        reserve_guest finds it made) */
     HOS_TRAIL_MEM("main: entered (the constructors ran: the eboot's %s first); Hookshot %s, %s; the guest window next",
                   hos_ps5_early_by(), LONGSHOT_VERSION, hos_ps5_boot ? "the boot test" : "the game");
+    hos_ps5_tls_probe();   /* (while no other thread runs: host/posix/ps5_tls.c) */
     const int guest_window = hos_ps5_guest_reserve(A64_HOST_BASE, GUEST_SPACE);
     HOS_TRAIL("main: the guest window: %s", guest_window ? "reserved" : "NOT RESERVED");
     hos_ps5_start();
@@ -1494,6 +1495,11 @@ int main(int argc, char **argv) {
             char clock_line[400];
             hos_ps5_tsc_clock_start(clock_line, sizeof clock_line);
             hos_ps5_trail("ps5: %s", clock_line);
+        }
+        {   /* (22/12/2026) HOOKSHOT_PS5_TLS_FAST: a thread's own variables by its thread pointer from here (host/posix/ps5_tls.c) */
+            char tls_line[300];
+            hos_ps5_tls_start(tls_line, sizeof tls_line);
+            hos_ps5_trail("ps5: %s", tls_line);
         }
         hos_ps5_trail("ps5: the guest window backs %llu KiB at each first touch (HOOKSHOT_PS5_FAULT_KB, read after the settings)",
                       (unsigned long long)(hos_ps5_guest_settings() >> 10));
