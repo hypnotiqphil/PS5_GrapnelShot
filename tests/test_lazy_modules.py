@@ -70,6 +70,7 @@ def main():
                        check=True, cwd=folder)
         keep = {k: v for k, v in os.environ.items() if not k.startswith("RX_VK_")}
         for mode, env in (("off", {}), ("off", {"RX_VK_LAZY_MODULES": "0"}), ("on", {"RX_VK_LAZY_MODULES": "1"}),
+                          ("on", {"RX_VK_LAZY_MODULES": "1", "RX_VK_PACK_FLEX": "1"}), ("on", {"RX_VK_LAZY_MODULES": "1", "RX_VK_PACK_FLEX": "0"}),
                           ("on", {"RX_VK_CONSOLE_PREPARE_RUN": "1"}), ("off", {"RX_VK_CONSOLE_PREPARE_RUN": "1", "RX_VK_LAZY_MODULES": "0"})):
             ran = subprocess.run([str(exe), mode], capture_output=True, text=True, timeout=60, env={**keep, **env})
             need(ran.returncode == 0, "%s, %s: %s%s" % (mode, env, ran.stdout, ran.stderr))

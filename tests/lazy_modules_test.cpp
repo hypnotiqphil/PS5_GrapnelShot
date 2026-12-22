@@ -2,6 +2,10 @@
 // tests/test_lazy_modules.py) on a stand-in driver that keeps every module it made and stops the test at a handle it did not
 // make: a stand-in must never reach it. The packing is the renderer's own zstd.
 //   lazy_modules_test on | off | nothing
+#ifndef _WIN32
+#include <sys/mman.h>
+#endif
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -18,6 +22,7 @@
 #include <vector>
 
 #include "../gpu/vk/compat/longshot_env.h"
+#include "../gpu/vk/pack_store.h"
 #include "zstd.h"
 
 #define CHECK(c) do { if (!(c)) { std::fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #c); std::exit(1); } } while (0)
@@ -209,7 +214,12 @@ int main(int argc, char** argv) {
     v.module = stage_module(v, vs, 1), f.module = stage_module(f, fs, 1), c.module = stage_module(c, cs, 2);
     CHECK(tagged(v.module) && tagged(f.module) && tagged(c.module) && v.packed && f.packed && c.packed);
     CHECK(drv_made == 0 && drv_alive() == 0);
-    CHECK(v.packed->words == vs.size() && v.packed->z.size() < vs.size() * 4 / 2 && v.packed->z.capacity() == v.packed->z.size());
+    CHECK(v.packed->words == vs.size() && v.packed->stored < vs.size() * 4 / 2);
+    // (in the heap at its exact size, or in the store, RX_VK_PACK_FLEX=1, and then not in the heap)
+    const bool flex = getenv("RX_VK_PACK_FLEX") && !strcmp(getenv("RX_VK_PACK_FLEX"), "1");
+    CHECK((packs() != nullptr) == flex);
+    if (flex) CHECK(v.packed->own.empty() && v.packed->own.capacity() == 0 && packs()->stats().used >= v.packed->stored + f.packed->stored + c.packed->stored);
+    else CHECK(v.packed->own.capacity() == v.packed->stored && v.packed->z == v.packed->own.data());
     // a graphics pipeline of two stand-ins: the driver sees modules of their code, gone when the call is over; the caller's are as
     // they were
     {
@@ -288,6 +298,13 @@ int main(int argc, char** argv) {
         CHECK(tagged(v.module) && build({stage_of(v, 1), stage_of(f, 2)}) && drv_built.back().code[0] == vs);
     }
     std::printf("on: %zu KB of SPIR-V as %zu KB; %d modules made for %zu builds, none left\n", (vs.size() + fs.size() + cs.size()) * 4 / 1024,
-                (v.packed->z.size() + f.packed->z.size() + c.packed->z.size()) / 1024, drv_made, drv_built.size());
+                (v.packed->stored + f.packed->stored + c.packed->stored) / 1024, drv_made, drv_built.size());
+    CHECK((told.find("vk: the packings' own memory") != std::string::npos) == flex);
+    if (flex) {   // (all of them let go: the store is whole again)
+        v.packed.reset(), f.packed.reset(), c.packed.reset();
+        const auto m = packs()->stats();
+        CHECK(m.used == 0 && m.held == pack_store::kRegion && m.pieces == 1 && m.largest == m.held);
+        std::printf("the packings had memory of their own, and all of it came back\n");
+    }
     return 0;
 }

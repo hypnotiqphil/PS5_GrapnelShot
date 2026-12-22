@@ -18,6 +18,7 @@
 #ifndef _WIN32
 #include <fcntl.h>
 #include <sys/file.h>
+#include <sys/mman.h>
 #include <dlfcn.h>
 #else
 #include <fcntl.h>   // (_O_RDONLY: open_shared)
@@ -50,6 +51,7 @@
 #include "fallback_lanes.h"
 #include "vk_paths.h"
 #include "spirv_pack.h"
+#include "pack_store.h"
 #include "vk_internal.h"
 #include "vk_progcache.h"
 #include "prepare_workers.h"
@@ -1035,12 +1037,51 @@ bool program_cache_payload(const uint8_t* stored, size_t stored_size, uint32_t k
 bool driver_faulted_program(uint64_t key);   // (vk_draw.cpp)
 #ifdef __PROSPERO__
 extern "C" int hos_ps5_memory_free(uint64_t* direct_mb, uint64_t* flexible_mb, uint64_t* largest_mb);   // (host/posix/ps5_early.c)
+extern "C" int32_t sceKernelAvailableFlexibleMemorySize(size_t* available);
 #endif
 struct PackedSpirv {
-    std::vector<uint8_t> z;
+    const uint8_t* z = nullptr;   // (the frame: in the store below, or own's)
+    size_t stored = 0;
+    std::vector<uint8_t> own;     // (what the store had no room for: the heap's, as everything was before the store)
     size_t words = 0;
     uint64_t key = 0;
+    PackedSpirv() = default;
+    PackedSpirv(const PackedSpirv&) = delete;
+    PackedSpirv& operator=(const PackedSpirv&) = delete;
+    ~PackedSpirv();
 };
+/// A region for the packings' store: the console's flexible memory, as long as 80 MiB of it stay free for the system and its threads
+void* pack_region(size_t bytes) {
+#ifdef _WIN32
+    (void)bytes;
+    return nullptr;
+#else
+#ifdef __PROSPERO__
+    constexpr size_t keep = 80u << 20;
+    size_t free = 0;
+    if (sceKernelAvailableFlexibleMemorySize(&free) != 0 || free < bytes + keep) return nullptr;
+#endif
+    void* const p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return p == MAP_FAILED ? nullptr : p;
+#endif
+}
+/// (ps5, Grapnel Shot Next, 2026-12-22) Where the packings go: pack_store.h says why. Null: the heap, as before (RX_VK_PACK_FLEX=0; and
+/// anywhere but on the console, unless RX_VK_PACK_FLEX=1 asks for it in a test)
+pack_store::Store* packs() {
+    static pack_store::Store* const store = []() -> pack_store::Store* {
+        const char* e = getenv("RX_VK_PACK_FLEX");
+#ifdef __PROSPERO__
+        const bool on = !(e && *e) || !env_value_off(e);
+#else
+        const bool on = e && *e && !env_value_off(e);
+#endif
+        return on ? new pack_store::Store(pack_region) : nullptr;   // (never deleted: packings are given back at the very end too)
+    }();
+    return store;
+}
+PackedSpirv::~PackedSpirv() {
+    if (z && own.empty()) packs()->give(z, stored);
+}
 bool lazy_modules_on() {
     static const bool on = [] {
         const char* e = getenv("RX_VK_LAZY_MODULES");
@@ -1081,8 +1122,9 @@ VkShaderModule lazy_pack(Stage& st, const std::vector<uint32_t>& spirv, uint64_t
     const size_t n = ZSTD_compress(scratch.data(), scratch.size(), spirv.data(), spirv.size() * 4, 1);
     if (ZSTD_isError(n)) return VK_NULL_HANDLE;
     auto p = std::make_shared<PackedSpirv>();
-    p->words = spirv.size(), p->key = key;
-    p->z.assign(scratch.data(), scratch.data() + n);
+    p->words = spirv.size(), p->key = key, p->stored = n;
+    if (uint8_t* const at = packs() ? packs()->take(n) : nullptr) std::memcpy(at, scratch.data(), n), p->z = at;
+    else p->own.assign(scratch.data(), scratch.data() + n), p->z = p->own.data();
     if (scratch.capacity() > (16u << 20)) std::vector<uint8_t>().swap(scratch);
     lazy_stages_n++, lazy_packed_bytes += (int64_t)n, lazy_plain_bytes += (int64_t)(spirv.size() * 4);
     st.packed = p;
@@ -1092,7 +1134,7 @@ VkShaderModule lazy_pack(Stage& st, const std::vector<uint32_t>& spirv, uint64_t
 VkShaderModule lazy_make(VkShaderModule tagged) {
     const PackedSpirv* p = lazy_of(tagged);
     std::vector<uint32_t> spirv(p->words);
-    const size_t got = ZSTD_decompress(spirv.data(), spirv.size() * 4, p->z.data(), p->z.size());
+    const size_t got = ZSTD_decompress(spirv.data(), spirv.size() * 4, p->z, p->stored);
     if (ZSTD_isError(got) || got != spirv.size() * 4) return lazy_made_failed++, VK_NULL_HANDLE;
     VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
     ci.codeSize = spirv.size() * 4, ci.pCode = spirv.data();
@@ -1175,7 +1217,7 @@ std::atomic<int64_t> grave_freed_n{0}, grave_freed_bytes{0};
 void grave_sweep_locked(std::chrono::steady_clock::time_point now) {
     while (!grave.empty() && now - grave.front().first >= kPackedGrace) {
         if (grave.front().second) {
-            const int64_t b = (int64_t)grave.front().second->z.size();
+            const int64_t b = (int64_t)grave.front().second->stored;
             grave_freed_n.fetch_add(1, std::memory_order_relaxed), grave_freed_bytes.fetch_add(b, std::memory_order_relaxed);
         }
         grave.pop_front();
@@ -1254,6 +1296,11 @@ void lazy_modules_report() {
          (long long)lazy_stages_n.load(), plain, packed, packed - freed, (long long)lazy_made.load(), (long long)lazy_made_failed.load(),
          (long long)loaded_dropped.load(), (long long)program_cache_remade(), (long long)grave_freed_n.load(std::memory_order_relaxed),
          freed, drop_packed_on() ? "" : " (RX_VK_DROP_PACKED=0)", (long long)lazy_free_mb());
+    if (!packs()) return;
+    const pack_store::Store::Stats m = packs()->stats();
+    logf("vk: the packings' own memory (flexible, not direct; RX_VK_PACK_FLEX=0: the heap's): %lld KB of them in %lld MB, %lld free pieces, "
+         "the largest %lld KB; %lld KB in the heap for want of room", (long long)(m.used >> 10), (long long)(m.held >> 20), (long long)m.pieces,
+         (long long)(m.largest >> 10), (long long)std::max<int64_t>(packed - freed - (int64_t)(m.used >> 10), 0));
 }
 // ---- (ps5, lot 87) end of the lazy shader modules ----
 
