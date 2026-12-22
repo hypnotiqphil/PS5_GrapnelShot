@@ -23,9 +23,10 @@ def check_source(tex, vma):
     free_now = frame.index('getenv("RX_VK_EVICT_FREE_NOW")')
     assert frame.index("destroy_later(*tex, completed);") < free_now, "the pass's own freeing is before its eviction"
     freeing = frame[free_now:]
-    assert "load_peak::reapable(d.value, completed, frame_no, 0, 0)" in freeing, "freed without asking whether the GPU is done"
-    assert freeing.index("d.pool_key ||") < freeing.index("destroy_image_later("), "a pooled target's image is destroyed"
-    assert freeing.index("destroy_image_later(") < freeing.index("reap_now(UINT64_MAX, true)"), "short of memory: sent, then destroyed"
+    send = block(tex, "size_t dead_send(uint64_t completed, uint64_t& sent) {")
+    assert "load_peak::reapable(d.value, completed, frame_no, 0, 0)" in send, "freed without asking whether the GPU is done"
+    assert send.index("d.pool_key ||") < send.index("destroy_image_later("), "a pooled target's image is destroyed"
+    assert freeing.index("dead_send(completed, sent)") < freeing.index("reap_now(UINT64_MAX, true)"), "short of memory: sent, then destroyed"
     assert 'getenv("RX_VK_VMA_BLOCK_MB")' in block(vma, "bool vma_init(") if "bool vma_init(" in vma else 'getenv("RX_VK_VMA_BLOCK_MB")' in vma, \
         "the allocator's block size is not read"
     assert vma.index('getenv("RX_VK_VMA_BLOCK_MB")') < vma.index("return vmaCreateAllocator("), "read after the allocator is made"

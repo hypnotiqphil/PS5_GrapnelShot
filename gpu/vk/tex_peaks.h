@@ -144,4 +144,45 @@ inline bool keep_due(uint64_t held, int64_t free_mb, uint64_t threshold_mb) {
     return held && threshold_mb && free_mb >= 0 && (uint64_t)free_mb + 64 < threshold_mb;
 }
 
+// ---- (ps5, Grapnel Shot Next, 2026-12-22) Room made before an image is made ----
+// RX_VK_ROOM_MB=<MiB> (640 on the console; 0: off, as before). The eviction pass runs at a present, and a scene's first frame
+// makes its textures by the hundred before the next one. Going into Hyrule Castle Town: 500 textures (360 MB) in one frame with
+// Hyrule Field's still held, 1015 MiB of direct memory free then 481, and the game's shadow map (12288 x 12288 D16, 298 MiB)
+// would have left 183: the title ended itself at its memory floor (192). So what is free is looked at before each image is
+// made, and at each present, and with less than this left once it is made, textures the scene left behind go on the spot, the
+// oldest first (vk_texture.cpp room_for).
+struct Room {
+    static constexpr int64_t kStep = 48ll << 20;   // (a pass that found too little is made again once this much more is gone,
+    static constexpr uint64_t kWait = 30;          //  or this many presents later: each looks at every texture)
+    int64_t left_then = INT64_MAX;   // (what the last pass left; INT64_MAX: it left enough, or there was none)
+    uint64_t frame_then = 0;
+    // The bytes that should go before `bytes` more are taken: 0 when line is left all the same, when the free memory is not
+    // known (free: -1), or when a pass has just found nothing more. spare: over the line, so that not every image needs a pass
+    uint64_t wanted(int64_t free, uint64_t bytes, uint64_t line, uint64_t spare, uint64_t frame) {
+        if (!line || free < 0) return 0;
+        const int64_t left = free - (int64_t)bytes;
+        if (left >= (int64_t)line) {
+            left_then = INT64_MAX;
+            return 0;
+        }
+        if (left_then != INT64_MAX && left > left_then - kStep && frame < frame_then + kWait) return 0;
+        return (uint64_t)((int64_t)(line + spare) - left);
+    }
+    // After a pass: what it left, `bytes` off
+    void passed(int64_t free, uint64_t bytes, uint64_t frame) { left_then = free - (int64_t)bytes, frame_then = frame; }
+};
+
+// A texture such a pass may let go of in the middle of a frame: unused for that many presents (at least 8, as for the pass at a
+// present: what a draw being recorded has looked up was used in this one), the GPU past its last use, and never drawn by the
+// GPU (its texels are the game's memory: one made again is uploaded from there)
+inline bool room_may_go(uint64_t frame, uint64_t last_frame, uint64_t unused, bool gpu_written, uint64_t last_value, uint64_t completed) {
+    return !gpu_written && last_value <= completed && frame >= last_frame + (unused < 8 ? 8 : unused);
+}
+
+// The image may be asked of the driver: its memory, or the block it goes into, leaves the title's memory floor and a little more.
+// Else the title would end itself over it (host/posix/ps5_platform.c): it is not made, and asked for again at its next use
+inline bool room_enough(int64_t free, uint64_t bytes, uint64_t floor, uint64_t block) {
+    return free < 0 || free >= (int64_t)(floor + (bytes > block ? bytes : block) + (16ull << 20));
+}
+
 } // namespace tex_peaks
