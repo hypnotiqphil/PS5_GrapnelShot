@@ -58,6 +58,8 @@ const EXTRA: &[&str] = &[
     // (the game UI's marks are resized at build time; its display face is embedded directly)
     "assets/branding/longshot-hero.png",
     "assets/branding/longshot-standalone.png",
+    // (Grapnel Shot Next: the start menu's picture, longshot-game's start_menu.rs)
+    "assets/ps5/grapnel-next/start-menu.png",
     "builder/crates/ui/fonts/LongshotDisplay-Black.ttf",
     "tests/mod_vectors",
     // (build-core's build script reads the switch table: a build dependency of the game's)
