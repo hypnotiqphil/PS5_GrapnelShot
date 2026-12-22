@@ -9,6 +9,7 @@ os.makedirs(os.path.dirname(path), exist_ok=True)
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8 << 20)
 s.bind(("0.0.0.0", port))
+sys.stdout.reconfigure(errors="replace")   # (a character the screen has none for ended the listener in the middle of a run, 22/12/2026)
 print("listening on UDP %d, keeping %s" % (port, path))
 n = 0
 with open(path, "w", encoding="utf-8", errors="replace") as f:
