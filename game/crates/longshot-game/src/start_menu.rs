@@ -259,6 +259,12 @@ pub extern "C" fn game_start_menu(buttons: u32, now_ns: i64) -> c_int {
     if out != UP {
         *held = None;
     }
+    if out == QUIT {
+        // (the title closes next, and its writer starts half a second after a change: what was changed last is written first,
+        // here, the picture black by now)
+        crate::settings_now::flush();
+        crate::people::flush();
+    }
     out
 }
 

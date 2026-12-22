@@ -160,8 +160,11 @@ pub fn choose(person: u32) {
     change(|p| p.last = person);
 }
 
-/// Writes the file when it is owed one (the settings file's writer thread, and the end of the game).
+/// Writes the file when it is owed one (the settings file's writer thread, the start menu's Quit and the end of the game). One
+/// at a time: the end waits for a write that is on its way.
 pub fn flush() {
+    static WRITING: Mutex<()> = Mutex::new(());
+    let _one = WRITING.lock().unwrap_or_else(PoisonError::into_inner);
     let (path, text) = {
         let mut held = store();
         let Some(s) = held.as_mut().filter(|s| s.owed) else { return };
@@ -233,6 +236,26 @@ mod tests {
         let some = People::parse("last = 3\nnames = [\"Ashley\", 7, \"<b>x</b>\"]\nother = 1\n");
         assert_eq!((some.last, some.called(1).as_str(), some.called(2).as_str()), (3, "Ashley", "Player 2"));
         assert_eq!(some.names[2], "bxb");
+    }
+
+    /// What was changed last is in the file once `flush` returns, also when the writer's thread was at it already: the start
+    /// menu's Quit closes the title right after.
+    #[test]
+    fn a_name_is_in_the_file_when_flush_returns() {
+        let dir = std::env::temp_dir().join(format!("longshot-people-{}", std::process::id()));
+        let path = dir.join("settings").join("people.toml");
+        open(Some(path.clone()));
+        for name in ["Phillip", "Ashley", "Jo-Ann", "Ashley"] {
+            set_name(2, name);
+            std::thread::scope(|s| {
+                s.spawn(flush);
+                flush();
+                let people = People::parse(&std::fs::read_to_string(&path).unwrap_or_default());
+                assert_eq!(people.called(2), name);
+            });
+        }
+        *store() = None;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
