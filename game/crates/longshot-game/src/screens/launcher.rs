@@ -428,6 +428,13 @@ fn focus_box(k: &mut Ink<'_>, r: Rect, radius: f32) {
     k.rect(r, FOCUS, None, radius);
 }
 
+/// Whether the focus, as drawn, is on `r`: over its middle. What is there is written dark, on the focus's white, and after
+/// it; everything else before it. What the focus is on its way to stays light until it comes: never dark on dark.
+fn lit(focus: Rect, r: Rect) -> bool {
+    let within = |from: f32, wide: f32, middle: f32| (from..=from + wide).contains(&middle);
+    within(focus[0], focus[2], r[0] + r[2] / 2.0) && within(focus[1], focus[3], r[1] + r[3] / 2.0)
+}
+
 fn cards(k: &mut Ink<'_>, v: &View) {
     for (i, p) in v.people.iter().enumerate().take(FACES.len()) {
         let r = card(i);
@@ -472,38 +479,41 @@ fn main_page(k: &mut Ink<'_>, v: &View) {
         question(k, v, "Quit to the PS5\u{2019}s home screen?", "Stay", "Quit");
         return;
     }
+    let rows = |k: &mut Ink<'_>, on: bool| {
+        for row in (0..MAIN_ROWS).filter(|row| lit(v.focus, main_row(*row)) == on) {
+            let [x, y, w, h] = main_row(row);
+            let ink = if on { FOCUS_INK } else { INK };
+            let label = match row {
+                PLAY => format!("Play as {}", person.name),
+                NAME if person.named => "Change name".to_owned(),
+                NAME => "Give a name".to_owned(),
+                SETTINGS => "Settings".to_owned(),
+                _ => "Quit".to_owned(),
+            };
+            debug_assert!(row <= QUIT);
+            let mid = y + h / 2.0;
+            if !on {
+                k.panel([x, y, w, h], 16.0);
+            }
+            let bold = row == PLAY || on;
+            let size = k.fitted(&label, 31.0, bold, w - 170.0);
+            k.text(x + 30.0, mid, &label, ink, size, At::Start, bold);
+            // (its own button, from any row)
+            let g = match row {
+                PLAY => Some(Glyph::Text("OPTIONS")),
+                NAME => Some(Glyph::Square),
+                SETTINGS => Some(Glyph::Triangle),
+                _ => None,
+            };
+            if let Some(g) = g {
+                let gw = k.glyph_wide(g);
+                k.glyph(x + w - 26.0 - gw, mid, g);
+            }
+        }
+    };
+    rows(k, false);
     focus_box(k, v.focus, 16.0);
-    for row in 0..MAIN_ROWS {
-        let [x, y, w, h] = main_row(row);
-        let on = row == v.row;
-        let ink = if on { FOCUS_INK } else { INK };
-        let label = match row {
-            PLAY => format!("Play as {}", person.name),
-            NAME if person.named => "Change name".to_owned(),
-            NAME => "Give a name".to_owned(),
-            SETTINGS => "Settings".to_owned(),
-            _ => "Quit".to_owned(),
-        };
-        debug_assert!(row <= QUIT);
-        let mid = y + h / 2.0;
-        if !on {
-            k.panel([x, y, w, h], 16.0);
-        }
-        let bold = row == PLAY || on;
-        let size = k.fitted(&label, 31.0, bold, w - 170.0);
-        k.text(x + 30.0, mid, &label, ink, size, At::Start, bold);
-        // (its own button, from any row)
-        let g = match row {
-            PLAY => Some(Glyph::Text("OPTIONS")),
-            NAME => Some(Glyph::Square),
-            SETTINGS => Some(Glyph::Triangle),
-            _ => None,
-        };
-        if let Some(g) = g {
-            let gw = k.glyph_wide(g);
-            k.glyph(x + w - 26.0 - gw, mid, g);
-        }
-    }
+    rows(k, true);
     let mut all = vec![(confirm_glyph(v.east), "Select"), (Glyph::Ways, "Change person")];
     if v.row != PLAY {
         all.push((Glyph::Text("OPTIONS"), "Play"));
@@ -518,16 +528,22 @@ fn main_page(k: &mut Ink<'_>, v: &View) {
 fn question(k: &mut Ink<'_>, v: &View, ask: &str, no: &str, yes: &str) {
     let [x, y, _, h] = answer(v.page, false);
     k.text(x + 2.0, y - ROW_GAP - h / 2.0, ask, INK, 32.0, At::Start, true);
-    focus_box(k, v.focus, 16.0);
-    for (is_yes, label) in [(false, no), (true, yes)] {
-        let r = answer(v.page, is_yes);
-        let on = v.yes == is_yes;
-        if !on {
-            k.panel(r, 16.0);
+    let answers = |k: &mut Ink<'_>, on: bool| {
+        for (is_yes, label) in [(false, no), (true, yes)] {
+            let r = answer(v.page, is_yes);
+            if lit(v.focus, r) != on {
+                continue;
+            }
+            if !on {
+                k.panel(r, 16.0);
+            }
+            let ink = if on { FOCUS_INK } else { INK };
+            k.text(r[0] + 30.0, r[1] + r[3] / 2.0, label, ink, 31.0, At::Start, on);
         }
-        let ink = if on { FOCUS_INK } else { INK };
-        k.text(r[0] + 30.0, r[1] + r[3] / 2.0, label, ink, 31.0, At::Start, on);
-    }
+    };
+    answers(k, false);
+    focus_box(k, v.focus, 16.0);
+    answers(k, true);
     hints(k, &[(confirm_glyph(v.east), "Select"), (back_glyph(v.east), "Back")]);
 }
 
@@ -551,14 +567,13 @@ fn name_page(k: &mut Ink<'_>, v: &View) {
     }
     k.text(field[0] + field[2], 356.0, &format!("{n} of {NAME_MAX} letters"), DIM, 19.0, At::End, false);
     let done = if n == 0 { "No name" } else { "Done" };
-    let keys = |k: &mut Ink, focus: bool| {
+    let keys = |k: &mut Ink<'_>, on: bool| {
         for (row, letters) in LETTERS.iter().enumerate() {
             for column in 0..letters.len().min(COLUMNS) {
-                let on = v.typing.at == (row, column);
-                if on != focus {
+                let r = key(row, column);
+                if lit(v.focus, r) != on {
                     continue;
                 }
-                let r = key(row, column);
                 if !on {
                     k.panel(r, 12.0);
                 }
@@ -568,11 +583,10 @@ fn name_page(k: &mut Ink<'_>, v: &View) {
             }
         }
         for (span, label) in [(SHIFT, if v.typing.capitals { "ABC" } else { "abc" }), (SPACE, "Space"), (DELETE, "Delete"), (DONE, done)] {
-            let on = v.typing.at.0 == KEYS_ROW && span.contains(&v.typing.at.1);
-            if on != focus {
+            let r = key(KEYS_ROW, span.start);
+            if lit(v.focus, r) != on {
                 continue;
             }
-            let r = key(KEYS_ROW, span.start);
             if !on {
                 k.rect(r, if span == DONE { KEY_DONE } else { KEY_WIDE }, None, 12.0);
             }
@@ -611,58 +625,62 @@ fn settings_page(k: &mut Ink<'_>, v: &View) {
     heading(k, "Settings", "For everyone who plays. All the others are in the options menu while you play.");
     k.push(format_args!("[\"clip\",{:.2},{LIST_TOP:.2},{:.2},{LIST_HEIGHT:.2}]", LEFT - 8.0, WIDTH + 16.0));
     let top = LIST_TOP - v.scroll;
-    let [fx, fy, fw, fh] = v.focus;
-    focus_box(k, [fx, fy + top, fw, fh], 12.0);
-    let mut row = 0;
-    for (item, (y, h)) in logic::ITEMS.iter().zip(list_places()) {
-        let y = y + top;
-        let shown = y + h > LIST_TOP && y < LIST_TOP + LIST_HEIGHT;
-        match item {
-            Item::Group(t) => {
-                if shown {
-                    k.text(LEFT + 2.0, y + h - 18.0, t, PINK, 21.0, At::Start, true);
+    let focus = [v.focus[0], v.focus[1] + top, v.focus[2], v.focus[3]];
+    let list = |k: &mut Ink<'_>, on: bool| {
+        let mut row = 0;
+        for (item, (y, h)) in logic::ITEMS.iter().zip(list_places()) {
+            let y = y + top;
+            let shown = y + h > LIST_TOP && y < LIST_TOP + LIST_HEIGHT;
+            match item {
+                Item::Group(t) => {
+                    if shown && !on {
+                        k.text(LEFT + 2.0, y + h - 18.0, t, PINK, 21.0, At::Start, true);
+                    }
                 }
-            }
-            Item::Row(r) => {
-                let (at, on) = (row, row == v.setting);
-                row += 1;
-                if !shown {
-                    continue;
-                }
-                let mid = y + (h - 4.0) / 2.0;
-                let ink = if on { FOCUS_INK } else { INK };
-                if !on {
-                    k.panel([LEFT, y, WIDTH, h - 4.0], 12.0);
-                }
-                k.text(LEFT + 24.0, mid, r.label, ink, 25.0, At::Start, on);
-                let value = v.values.get(at).copied().unwrap_or(r.default);
-                let right = LEFT + WIDTH - 24.0;
-                match r.kind {
-                    Kind::Reset => {}
-                    Kind::Pick(_) | Kind::Range(..) => {
-                        let word = v.words.get(at).map(String::as_str).unwrap_or_default();
-                        k.text(right - 24.0, mid, word, if on { FOCUS_INK } else { "#cfc4e6" }, 25.0, At::End, on);
-                        let mut left = right - 24.0 - (k.wide)(word, 25.0, on);
-                        if let Kind::Range(lo, hi, _) = r.kind {
-                            #[allow(clippy::cast_precision_loss, reason = "a small range")]
-                            let share = ((value - lo) as f32 / (hi - lo).max(1) as f32).clamp(0.0, 1.0);
-                            // (at one place for every number, the widest one's)
-                            let (bx, bw) = (right - 24.0 - 100.0 - 190.0, 190.0);
-                            k.rect([bx, mid - 4.0, bw, 8.0], if on { "#c3bbd6" } else { TRACK }, None, 4.0);
-                            let fill = if on { "#6a49c9" } else { "#9a84d2" };
-                            k.rect([bx, mid - 4.0, (bw * share).max(8.0), 8.0], fill, None, 4.0);
-                            left = bx;
-                        }
-                        if on {
-                            let x = left - 14.0;
-                            k.shape(&[[x - 9.0, mid], [x, mid - 7.0], [x, mid + 7.0]], Some(FOCUS_MUTED), None);
-                            k.shape(&[[right, mid], [right - 9.0, mid - 7.0], [right - 9.0, mid + 7.0]], Some(FOCUS_MUTED), None);
+                Item::Row(r) => {
+                    let at = row;
+                    row += 1;
+                    if !shown || lit(focus, [LEFT, y, WIDTH, h - 4.0]) != on {
+                        continue;
+                    }
+                    let mid = y + (h - 4.0) / 2.0;
+                    let ink = if on { FOCUS_INK } else { INK };
+                    if !on {
+                        k.panel([LEFT, y, WIDTH, h - 4.0], 12.0);
+                    }
+                    k.text(LEFT + 24.0, mid, r.label, ink, 25.0, At::Start, on);
+                    let value = v.values.get(at).copied().unwrap_or(r.default);
+                    let right = LEFT + WIDTH - 24.0;
+                    match r.kind {
+                        Kind::Reset => {}
+                        Kind::Pick(_) | Kind::Range(..) => {
+                            let word = v.words.get(at).map(String::as_str).unwrap_or_default();
+                            k.text(right - 24.0, mid, word, if on { FOCUS_INK } else { "#cfc4e6" }, 25.0, At::End, on);
+                            let mut left = right - 24.0 - (k.wide)(word, 25.0, on);
+                            if let Kind::Range(lo, hi, _) = r.kind {
+                                #[allow(clippy::cast_precision_loss, reason = "a small range")]
+                                let share = ((value - lo) as f32 / (hi - lo).max(1) as f32).clamp(0.0, 1.0);
+                                // (at one place for every number, the widest one's)
+                                let (bx, bw) = (right - 24.0 - 100.0 - 190.0, 190.0);
+                                k.rect([bx, mid - 4.0, bw, 8.0], if on { "#c3bbd6" } else { TRACK }, None, 4.0);
+                                let fill = if on { "#6a49c9" } else { "#9a84d2" };
+                                k.rect([bx, mid - 4.0, (bw * share).max(8.0), 8.0], fill, None, 4.0);
+                                left = bx;
+                            }
+                            if on {
+                                let x = left - 14.0;
+                                k.shape(&[[x - 9.0, mid], [x, mid - 7.0], [x, mid + 7.0]], Some(FOCUS_MUTED), None);
+                                k.shape(&[[right, mid], [right - 9.0, mid - 7.0], [right - 9.0, mid + 7.0]], Some(FOCUS_MUTED), None);
+                            }
                         }
                     }
                 }
             }
         }
-    }
+    };
+    list(k, false);
+    focus_box(k, focus, 12.0);
+    list(k, true);
     k.push(format_args!("[\"unclip\"]"));
     // (where the list goes on)
     let most = item_top(f32::MAX);
@@ -886,6 +904,41 @@ mod tests {
         // (the picture there at once: its tree first all the same)
         l.tick(Some((&v, Some(&art))), &mut |m| sent.push(m));
         assert!(matches!(&sent[..], [Msg::Batch { .. }, Msg::Image { .. }]));
+    }
+
+    /// The focus takes a moment from one key or row to the next: what is written dark is what it is on now, not what it is on
+    /// its way to (dark on the dark ground until it came: a letter that vanished).
+    #[test]
+    fn only_what_the_focus_is_on_is_written_dark() {
+        let dark = |v: &View| -> Vec<String> {
+            let mut widths = Widths::default();
+            let all = format!("[{}]", draw(v, &mut |t, s, b| widths.of(t, s, b)));
+            let all: Vec<serde_json::Value> = serde_json::from_str(&all).unwrap();
+            let of = |c: &serde_json::Value| c.as_array().unwrap().iter().any(|x| x.as_str() == Some(FOCUS_INK));
+            all.iter().filter(|c| of(c)).map(|c| c.as_array().unwrap().iter().filter_map(|x| x.as_str()).nth(1).unwrap().to_owned()).collect()
+        };
+        let mut v = view(Page::Name);
+        v.typing = logic::Typing { text: String::new(), at: (0, 2), capitals: true };
+        v.focus = key(0, 0);
+        assert_eq!(dark(&v), ["A"], "the focus is still there");
+        v.focus[0] += KEY_PITCH / 2.0;
+        assert_eq!(dark(&v), [""; 0], "between two keys");
+        for (focus, want) in [(key(0, 1), "B"), (key(0, 2), "C"), (key(KEYS_ROW, SPACE.start), "Space")] {
+            v.focus = focus;
+            assert_eq!(dark(&v), [want]);
+        }
+        for (page, want) in [
+            (Page::Main, vec!["Play as Phillip \"P\""]),
+            (Page::Quit, vec!["Stay"]),
+            (Page::Reset, vec!["Keep my settings"]),
+            (Page::Settings, vec!["Button layout", "PlayStation"]),
+        ] {
+            let mut v = view(page);
+            assert_eq!(dark(&v), want);
+            // (the choice moved on, the focus not yet)
+            (v.row, v.yes, v.setting) = (2, true, 3);
+            assert_eq!(dark(&v), want, "{page:?}");
+        }
     }
 
     #[test]
