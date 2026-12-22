@@ -4774,8 +4774,10 @@ bool room_for(ImageNeed& need) {
     const uint64_t bytes = std::max<uint64_t>(need.mr.size, 1);
     if (room_make(bytes) || room_last(bytes)) return true;
     static uint64_t refused;
-    if (refused++ < 40 || refused % 1000 == 0)
-        logf("vk: room: an image of %llu KB NOT MADE with %lld MiB of direct memory free: the title would end itself over it at its "
+    static std::chrono::steady_clock::time_point told;
+    // (the first 40, then one a second: the last line's number is how many there were, but for that second's)
+    if (const auto now = std::chrono::steady_clock::now(); refused++ < 40 || now - told >= std::chrono::seconds(1))
+        told = now, logf("vk: room: an image of %llu KB NOT MADE with %lld MiB of direct memory free: the title would end itself over it at its "
              "memory floor (%llu MiB); asked for again at its next use (%llu so far)", (unsigned long long)(bytes >> 10),
              (long long)(room_free() >> 20), (unsigned long long)(room_floor() >> 20), (unsigned long long)refused);
     return false;
