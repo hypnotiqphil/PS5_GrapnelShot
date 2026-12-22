@@ -25,7 +25,8 @@ RUN_ALL_ARGS = ["--cxx", "g++"]
 ROOT = Path(__file__).resolve().parents[1]
 
 START = "    std::vector<std::pair<uint64_t, Texture*>> order;\n    order.reserve(textures.size());"
-END = "    {   // (longshot) nor one whose storage another image was drawn into after its own last drawing"   # (what follows the loop)
+END = "    // (ps5, lot 63) RX_VK_EVICT_KEEP_FREE_MB (above): of the sampled textures the pass chose, the most recently used stay while"
+# (what follows the loop: the console's rule on what the pass chose, tests/test_tex_keep.py's)
 
 
 def main():
