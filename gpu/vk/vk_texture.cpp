@@ -9086,6 +9086,62 @@ void texture_frame(uint64_t completed) {
         pending_bytes += tex->bytes + tex->pad;
         if (by_hold && !overwritten && !obsolete) hold_live += tex->bytes + tex->pad;
     }
+    // (ps5, lot 63) RX_VK_EVICT_KEEP_FREE_MB (above): of the sampled textures the pass chose, the most recently used stay while
+    // the free direct memory as the pass would leave it allows: tex_peaks.h's KeepRule and KeepPass. What the pass chose it chose
+    // by its own rules, as before; the render targets and all else it chose go. Under memory pressure's own rule
+    // (RX_VK_EVICT_PRESSURE_MB) or the compaction's hold: none.
+    // (Grapnel Shot Next, 2026-12-21: this half was lost when the shared code became 4.1's (eeab8114), the setting still read and
+    // logged as on. A second after the pause menu opened, the pass let go of the 638 textures of the scene behind it with 3.2 GiB
+    // free; closing it made them all again: a frame of ~190 ms, then a scene drawn dark until the rest had come. And so for what
+    // went out of view for a second. One whose texels are gone from its memory (overwritten) is not worth keeping: it goes)
+    std::vector<Texture*> keep_list;
+    uint64_t keep_bytes = 0;
+    static uint64_t keep_again_n, keep_again_b, keep_gave_n, keep_gave_b, keep_offs, keep_logged_at, keep_ids_at;
+    static std::unordered_set<uint32_t> keep_ids;   // (the ids it holds, and the present it chose them at)
+    if (keep_free_mb) {
+        const bool can = !pressed && !compact_on();
+        if (!keep_ids.empty())   // (one it held that the game drew again since: an upload and its conversion saved)
+            for (auto& kv : textures) {
+                const Texture* t = kv.second.get();
+                if (t->last_frame > keep_ids_at && keep_ids.count(t->id)) keep_again_n++, keep_again_b += t->bytes + t->pad;
+            }
+        tex_peaks::KeepPass<Texture> look;
+        if (can)
+            for (const Evict& e : evict) {
+                if (e.overwritten) look.let_go += e.tex->bytes + e.tex->pad;
+                else look.chosen(e.tex, frame_no, keep_unused);
+            }
+        const bool was_on = keep_rule.on;
+        const uint64_t room = keep_rule.room(can ? keep_free_now : -1, look.let_go, keep_free_mb, keep_hyst, keep_cap);
+        keep_bytes = look.pick(room, keep_list);
+        if (!keep_list.empty()) {
+            const std::unordered_set<const Texture*> held(keep_list.begin(), keep_list.end());
+            evict.erase(std::remove_if(evict.begin(), evict.end(), [&](const Evict& e) { return held.count(e.tex) != 0; }),
+                        evict.end());
+        }
+        // (what it held at its last pass and lets go now: given back)
+        for (const Evict& e : evict)
+            if (keep_ids.count(e.tex->id)) keep_gave_n++, keep_gave_b += e.tex->bytes + e.tex->pad;
+        keep_ids.clear();
+        for (const Texture* t : keep_list) keep_ids.insert(t->id);
+        keep_ids_at = frame_no;
+        keep_held = keep_bytes;
+        if (was_on && !keep_rule.on) keep_offs++;
+        if (was_on != keep_rule.on || !keep_logged_at || frame_no >= keep_logged_at + 300) {
+            keep_logged_at = frame_no;
+            logf("vk: textures kept while memory is free: %s; %zu held (%llu MB; room %llu MB, at most %llu) at present %llu; "
+                 "direct memory free %lld MiB now, %llu once the pass let go of all it chose (threshold %llu, back on at %llu); "
+                 "so far drawn again while held %llu (%llu MB), given back %llu (%llu MB), off %llu times (RX_VK_EVICT_KEEP_FREE_MB)",
+                 keep_rule.on ? "on" : !can ? "off (another rule has the pass)" : keep_free_now < 0 ? "off (free memory not known)"
+                                                                                       : "off (under the threshold)",
+                 keep_list.size(), (unsigned long long)(keep_bytes >> 20), (unsigned long long)(room >> 20),
+                 (unsigned long long)(keep_cap >> 20), (unsigned long long)frame_no, (long long)keep_free_now,
+                 (unsigned long long)(keep_free_now < 0 ? 0 : (uint64_t)keep_free_now + (look.let_go >> 20)),
+                 (unsigned long long)keep_free_mb, (unsigned long long)(keep_free_mb + keep_hyst),
+                 (unsigned long long)keep_again_n, (unsigned long long)(keep_again_b >> 20), (unsigned long long)keep_gave_n,
+                 (unsigned long long)(keep_gave_b >> 20), (unsigned long long)keep_offs);
+        }
+    }
     {   // (longshot) nor one whose storage another image was drawn into after its own last drawing (evict_reason.h's
         // write_back_stale): its write-back puts old texels over memory that is the other image's now, and marks those pages
         // written. The game draws its HUD's labels inside the storage of a 1920 x 1080 target it has stopped using; that target's
