@@ -100,6 +100,7 @@ struct Texture {
     VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
     VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT;
     VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+    uint32_t id = 1;
 };
 
 struct PreBloomFrame {};
@@ -112,6 +113,7 @@ struct Camera {
     uint32_t width = 0, height = 0;
     Texture* depth = nullptr;
     uint64_t depth_gen = 0;
+    uint32_t depth_id = 0;
     uint64_t frame = 0;
     VkFormat scene_format = VK_FORMAT_UNDEFINED;
     const Texture* color = nullptr;

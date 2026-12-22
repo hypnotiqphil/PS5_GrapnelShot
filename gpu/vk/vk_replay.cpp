@@ -6788,6 +6788,7 @@ void do_present(const nvn_tex* t, const int crop[4], uint64_t native_generation 
                         }
                     }
                 }
+                static std::shared_ptr<std::vector<uint8_t>> sa, sb, pa, pb;
                 // (Grapnel Shot Next, RX_VK_FLASH_DARK=<percent>: and a part of the picture that falls under that share of its brightness and stays
                 // there, for as many frames as it lasts: dark_watch.h. Its first picture is written as dark_<present>.png)
                 static const int dark_below = getenv("RX_VK_FLASH_DARK") ? atoi(getenv("RX_VK_FLASH_DARK")) : 0;
@@ -6806,7 +6807,6 @@ void do_present(const nvn_tex* t, const int crop[4], uint64_t native_generation 
                     }
                     if (d.over) logf("vk: dark over at present %lld, after %d frames", (long long)at_present, d.frames);
                 }
-                static std::shared_ptr<std::vector<uint8_t>> sa, sb, pa, pb;
                 static int64_t present_b = -1;
                 static int flashes_left = 400, dumps_left = getenv("RX_VK_FLASH_DUMPS") ? atoi(getenv("RX_VK_FLASH_DUMPS")) : 6;
                 if (sa && sb && present_b == at_present - 1) {
