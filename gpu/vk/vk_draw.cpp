@@ -44,6 +44,7 @@
 #include "disk_later.h"   // (ps5: the small lists below written by a thread of their own, RX_VK_DISK_LATER)
 #include "note_pack.h"
 #include "fallback_overlap.h"
+#include "hidden_check.h"   // (RX_VK_HIDDEN_CHECK, RX_VK_HIDDEN_LIVE: the meshlets' hidden-check and what it is given)
 #include "sim_turf_capacity.h"
 #include "sim_turf_population.h"
 #include "host_shaders/turf_population_comp_spv.h"
@@ -5197,6 +5198,78 @@ void draw_overhead_lean_begin_recording() {
     const int v = host && host->ab_value ? host->ab_value("RX_VK_DRAW_OVERHEAD_LEAN", env) : env;
     draw_overhead_lean_mode = std::clamp(v, 0, 2);
 }
+// ---- (Grapnel Shot Next) The meshlets' hidden-check and the block it is given (hidden_check.h) ----
+// What is asked: RX_VK_HIDDEN_CHECK from the start, then the live file's line (hidden_check_frame, the replay's); each recording
+// takes it whole (hidden_begin_recording). A report: the blocks one frame's checks were given (as submitted, as the game's memory
+// is while the draw is recorded, and as the GPU finds it at the draw), and what each mesh draw came to
+std::atomic<uint64_t> hidden_asked{UINT64_MAX};   // (the ways, and above them the tests to take out; all ones: not read yet)
+std::atomic<int> hidden_report{0};                // (0 none, 1 a frame's being collected, 2 collected: the GPU is let finish)
+thread_local hidden_check::Ask hidden_now;
+struct HiddenBlock {
+    uint64_t addr = 0, n = 0, key = 0, draws = 0;
+    std::vector<uint8_t> sent, now;
+    bool copied = false;   // (its place in the buffer holds the GPU's copy)
+};
+struct HiddenDraw {
+    uint64_t key = 0;
+    int32_t groups = 0;
+    bool checks = false, batched = false;
+};
+constexpr size_t kHiddenDraws = 1024, kHiddenBlocks = 8, kHiddenBlockBytes = 0x8000;
+std::mutex hidden_mu;
+std::vector<HiddenBlock> hidden_blocks;   // (hidden_mu, as all below)
+std::vector<HiddenDraw> hidden_draws;
+VkBuffer hidden_buf = VK_NULL_HANDLE;
+VmaAllocation hidden_mem = nullptr;
+uint8_t* hidden_map = nullptr;            // (the draws' headers, 32 bytes each, then the blocks)
+uint64_t hidden_pack(const hidden_check::Ask& a) { return (uint64_t)a.clear << 32 | a.ways; }
+void hidden_begin_recording() {
+    uint64_t v = hidden_asked.load(std::memory_order_relaxed);
+    if (v == UINT64_MAX) {
+        const hidden_check::Ask a = hidden_check::parse(getenv("RX_VK_HIDDEN_CHECK"));
+        uint64_t none = UINT64_MAX;
+        if (hidden_asked.compare_exchange_strong(none, hidden_pack(a)) && a.copies())
+            logf("vk: the meshlets' hidden-check: %s (RX_VK_HIDDEN_CHECK)", hidden_check::told(a).c_str());
+        v = hidden_asked.load(std::memory_order_relaxed);
+    }
+    hidden_now = {(uint32_t)v, (uint32_t)(v >> 32), 0};
+}
+/// Whether a stage is the check: a task stage run as compute that reads c3 at a computed place, the grid
+bool hidden_stage(const Stage& st) {
+    return st.vk_stage == VK_SHADER_STAGE_COMPUTE_BIT && st.nvn_stage != 5 && st.info.constant_buffer_used_sizes[3] >= 0x10000;
+}
+void hidden_note_block(uint64_t addr, uint64_t n) {
+    std::lock_guard lk(hidden_mu);
+    if (hidden_report.load(std::memory_order_relaxed) != 1 || n > kHiddenBlockBytes) return;
+    for (HiddenBlock& b : hidden_blocks)
+        if (b.addr == addr && b.n == n) return void(b.draws++);
+    if (hidden_blocks.size() >= kHiddenBlocks) return;
+    HiddenBlock b;
+    b.addr = addr, b.n = n, b.key = ub_prog_key, b.draws = 1;
+    b.sent.resize(n), b.now.resize(n);
+    if (!memory_read_as_submitted(addr, b.sent.data(), n) || !host->gpu_read(addr, b.now.data(), n)) return;
+    hidden_blocks.push_back(std::move(b));
+}
+/// The check's block as this recording's ways ask for it, in the stream; no buffer: bound where the game keeps it, as ever
+VkDescriptorBufferInfo hidden_range(uint64_t addr, uint64_t n, uint64_t align) {
+    if (hidden_report.load(std::memory_order_relaxed) == 1) hidden_note_block(addr, n);
+    if (!hidden_now.copies()) return {VK_NULL_HANDLE, 0, 0};
+    // (the recording's last copy, while neither the captures nor the stream's updates have moved: a view's draws share a block)
+    static thread_local struct { uint64_t addr = 0, n = 0, epoch = 0, view = 0, gen = 0, at = 0; VkBuffer buf = VK_NULL_HANDLE; } last;
+    const uint64_t view = memory_capture_view(), gen = ub_generation();
+    if (last.buf && last.addr == addr && last.n == n && last.epoch == cur->ub_snap_epoch && last.view == view && last.gen == gen)
+        return {last.buf, last.at, n};
+    if (!stream_reserve(2 * n + align, align)) return {VK_NULL_HANDLE, 0, 0};
+    // (an overlay's copy is other draws' too: this one's changes go into a copy of its own)
+    const uint64_t over = ub_overlay(addr, n, cur->mapped, stream_alloc, align);
+    const uint64_t at = stream_alloc(n, align);
+    if (at == UINT64_MAX) return {VK_NULL_HANDLE, 0, 0};
+    if (over != UINT64_MAX) std::memcpy(cur->mapped + at, cur->mapped + over, n);
+    else if (!memory_read_as_submitted(addr, cur->mapped + at, n)) return {VK_NULL_HANDLE, 0, 0};
+    hidden_check::patch(hidden_now, cur->mapped + at, n);
+    last = {addr, n, cur->ub_snap_epoch, view, gen, at, cur->stream};
+    return {cur->stream, at, n};
+}
 VkDescriptorBufferInfo uniform_range(const NvnState& s, const Stage& st, uint32_t index) {
     VkDescriptorBufferInfo bi{VK_NULL_HANDLE, 0, VK_WHOLE_SIZE};
     const uint64_t align = std::max<uint64_t>(dev.props.limits.minUniformBufferOffsetAlignment, 16);
@@ -5281,6 +5354,8 @@ VkDescriptorBufferInfo uniform_range(const NvnState& s, const Stage& st, uint32_
         const uint64_t want = used ? std::max<uint64_t>(used, 16) : std::max<uint64_t>(u.size, 16);
         const uint64_t n = std::min<uint64_t>(std::min<uint64_t>(want, u.size ? std::max<uint64_t>(u.size, 16) : want),
                                               dev.props.limits.maxUniformBufferRange);
+        if (index == 3 && n > hidden_check::kGrid && ub_prog_key && hidden_stage(st))   // (the meshlets' hidden-check: hidden_check.h)
+            if (const VkDescriptorBufferInfo own = hidden_range(u.addr, n, align); own.buffer) return own;
         // (longshot) the mods' constant hooks (gfx.programs.scaleConstant; program_hooks.h): the copy the GPU reads, never the
         // game's memory (the grass system mod's Grass distance: game/mods/grass)
         if (const program_hooks::Table* hooks = ub_prog_key ? program_hooks_now() : nullptr;
@@ -10348,6 +10423,8 @@ void mesh_conv_begin_recording() {
     const int asked = fallback_overlap_asked();
     const int ov = std::clamp(host && host->ab_value ? host->ab_value("RX_VK_FALLBACK_OVERLAP", asked) : asked, 0, 16);
     fallback_overlap_n = fallback_overlap_able() && ov >= 2 ? 1u << fallback_overlap::slice_shift((uint32_t)ov) : 0u;
+    hidden_begin_recording();   // (the meshlets' hidden-check: hidden_check.h)
+    if (hidden_now.ways & hidden_check::OneByOne) fallback_overlap_n = 0;
     fallback_slot_reap();   // (slot payloads outgrown, or left by a thread that ended, once their recordings completed)
 }
 } // namespace
@@ -11092,6 +11169,30 @@ void fallback_push_data(const Program& p, uint32_t first, uint8_t* data) {
     std::memcpy(data + Shader::Backend::SPIRV::MESH_FALLBACK_FIT_SHIFT_PUSH_OFFSET, &fallback_fit_shift, 4);
 }
 
+/// (a report of the meshlets' hidden-check, hidden_check.h) A fallback draw's header once its stages are done: the meshlets started
+/// and the corners written; and, once a block, the check's block as the GPU finds it now
+void hidden_note_draw(VkCommandBuffer cmd, const Program& p, VkBuffer records, VkDeviceSize offset, int32_t groups, bool batched) {
+    if (hidden_report.load(std::memory_order_relaxed) != 1) return;
+    std::lock_guard lk(hidden_mu);
+    if (hidden_report.load(std::memory_order_relaxed) != 1 || hidden_draws.size() >= kHiddenDraws) return;
+    if (!hidden_buf && !create_buffer_cached(kHiddenDraws * 32 + kHiddenBlocks * kHiddenBlockBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                             hidden_buf, hidden_mem, (void**)&hidden_map)) return;
+    const VkBufferCopy head{offset, hidden_draws.size() * 32, 32};
+    vkCmdCopyBuffer(cmd, records, hidden_buf, 1, &head);
+    bool checks = false;
+    for (const Stage& st : p.stages) checks |= hidden_stage(st);
+    hidden_draws.push_back({p.key, groups, checks, batched});
+    for (size_t i = 0; i < hidden_blocks.size(); i++) {
+        HiddenBlock& b = hidden_blocks[i];
+        if (b.copied) continue;
+        const BufferRef src = gpu_buffer_bind(b.addr, b.n, false);
+        if (!src) continue;
+        const VkBufferCopy region{src.offset, kHiddenDraws * 32 + i * kHiddenBlockBytes, b.n};
+        vkCmdCopyBuffer(cmd, src.buffer, hidden_buf, 1, &region);
+        b.copied = true;
+    }
+}
+
 /// The dispatches of a mesh draw, outside any render pass, and the vertex count its graphics draw then covers.
 bool fallback_record(VkCommandBuffer cmd, Program& p, const DrawArgs& d) {
     if (d.count_addr) {   // (more than one draw in the records: each its own dispatch, not one)
@@ -11188,6 +11289,7 @@ bool fallback_record(VkCommandBuffer cmd, Program& p, const DrawArgs& d) {
     }
     full_barrier(cmd);   // (the records and the draw's command, which the draw reads as indirect arguments)
     fallback_warp_counters(cmd, *f);
+    hidden_note_draw(cmd, p, f->records, 0, d.indirect ? -1 : d.groups[0], false);
     if (rt::on()) rt::scene_fallback_recorded(cmd, p);   // (the ray tracing scene's capture of these records, if asked: outside the pass)
     return true;
 }
@@ -17626,6 +17728,80 @@ bool fallback_batch_able() { return fallback_overlap_able(); }
 bool fallback_batch_room(bool indirect) { return !indirect && fallback_batch().size() < fallback_overlap_draws(); }
 /// The batch's compute, each kind side by side behind one barrier (its slices' headers, then the task stages, then the mesh
 /// stages), then its draws in order, each drawn by draw() with the state it was given
+/// (Grapnel Shot Next, hidden_check.h; the replay, at each present) RX_VK_HIDDEN_LIVE=<path>: a line in that file changes what the
+/// meshlets' hidden-check is given while the game runs, and a new report number asks for a report of the next frame
+void hidden_check_frame(int64_t presents) {
+    static const char* const path = getenv("RX_VK_HIDDEN_LIVE");
+    if (!path || !*path) return;
+    static hidden_check::Ask last;
+    static int64_t began = 0;
+    static hidden_check::Ask of;   // (what was asked when the report's frame was made)
+    const int state = hidden_report.load(std::memory_order_relaxed);
+    if (state == 1 && presents >= began + 2) {
+        std::lock_guard lk(hidden_mu);
+        hidden_report.store(2, std::memory_order_relaxed);
+    } else if (state == 2 && presents >= began + 40) {
+        std::lock_guard lk(hidden_mu);
+        logf("vk: hidden-check report at present %lld (%s): %zu mesh draws, %zu blocks", (long long)began, hidden_check::told(of).c_str(),
+             hidden_draws.size(), hidden_blocks.size());
+        if (hidden_map) {
+            invalidate_mapped(hidden_mem, kHiddenDraws * 32 + kHiddenBlocks * kHiddenBlockBytes);
+            for (size_t i = 0; i < hidden_draws.size(); i++) {
+                const HiddenDraw& d = hidden_draws[i];
+                uint32_t w[8];
+                std::memcpy(w, hidden_map + i * 32, 32);
+                if (d.checks || i < 64)
+                    logf("vk: hidden-check draw %zu: %016llx%s, %d groups%s: %u meshlets, %u corners", i, (unsigned long long)d.key,
+                         d.checks ? " checked" : "", d.groups, d.batched ? " (batched)" : "", w[5], w[0]);
+            }
+        }
+        auto file = std::make_shared<std::string>();
+        for (size_t i = 0; i < hidden_blocks.size(); i++) {
+            const HiddenBlock& b = hidden_blocks[i];
+            const uint8_t* gpu = b.copied ? hidden_map + kHiddenDraws * 32 + i * kHiddenBlockBytes : nullptr;
+            logf("vk: hidden-check block %zu: %#llx +%#llx, %llu draws, first %016llx; as submitted: %s", i, (unsigned long long)b.addr,
+                 (unsigned long long)b.n, (unsigned long long)b.draws, (unsigned long long)b.key,
+                 hidden_check::told(hidden_check::look(b.sent.data(), b.n)).c_str());
+            logf("vk: hidden-check block %zu: while recorded: %s; %s", i,
+                 hidden_check::told(hidden_check::diff(b.sent.data(), b.now.data(), b.n)).c_str(),
+                 hidden_check::told(hidden_check::look(b.now.data(), b.n)).c_str());
+            if (gpu)
+                logf("vk: hidden-check block %zu: as the GPU found it: %s; %s", i,
+                     hidden_check::told(hidden_check::diff(b.sent.data(), gpu, b.n)).c_str(),
+                     hidden_check::told(hidden_check::look(gpu, b.n)).c_str());
+            file->append((const char*)b.sent.data(), b.n), file->append((const char*)b.now.data(), b.n);
+            file->append(gpu ? (const char*)gpu : (const char*)b.now.data(), b.n);
+        }
+        if (!file->empty()) {
+            const std::string name = std::string(path) + "." + std::to_string(began) + ".bin";
+            disk_write_later("the hidden-check's blocks", [file, name] {
+                if (FILE* f = fopen(name.c_str(), "wb")) fwrite(file->data(), 1, file->size(), f), fclose(f);
+            });
+        }
+        hidden_draws.clear(), hidden_blocks.clear();
+        hidden_report.store(0, std::memory_order_relaxed);
+    }
+    if (presents % 15) return;
+    char text[96] = "";
+    FILE* f = fopen(path, "rb");
+    if (!f) return;
+    const size_t got = fread(text, 1, sizeof text - 1, f);
+    fclose(f);
+    if (!got) return;
+    const hidden_check::Ask a = hidden_check::parse(text);
+    if (a == last) return;
+    if (hidden_pack(a) != hidden_pack(last) || hidden_pack(a) != hidden_asked.load(std::memory_order_relaxed)) {
+        hidden_asked.store(hidden_pack(a), std::memory_order_relaxed);
+        logf("vk: the meshlets' hidden-check from present %lld: %s (RX_VK_HIDDEN_LIVE)", (long long)presents, hidden_check::told(a).c_str());
+    }
+    if (a.report != last.report && a.report && hidden_report.load(std::memory_order_relaxed) == 0) {
+        std::lock_guard lk(hidden_mu);
+        hidden_draws.clear(), hidden_blocks.clear();
+        began = presents, of = a;
+        hidden_report.store(1, std::memory_order_relaxed);
+    }
+    last = a;
+}
 void fallback_batch_flush(VkCommandBuffer cmd) {
     auto& batch = fallback_batch();
     if (batch.empty()) return;
@@ -17669,6 +17845,7 @@ void fallback_batch_flush(VkCommandBuffer cmd) {
         }
         for (size_t i = 0; i < run.size(); i++) stage(comps[i], true);
         full_barrier(cmd);   // (the records and the draws' commands, which the draws read as indirect arguments)
+        for (size_t i = 0; i < run.size(); i++) hidden_note_draw(cmd, *comps[i].p, comps[i].records, comps[i].offset, run[i].d.groups[0], true);
         descriptors_disturbed();   // (what this pushed and bound is not what the next draw's caches think)
     }
     for (FallbackPending& e : run) {

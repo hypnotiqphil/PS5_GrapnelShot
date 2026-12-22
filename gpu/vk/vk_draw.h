@@ -117,6 +117,7 @@ void pass_traces_log(uint64_t frame_lo, uint64_t frame_hi);   // (RX_VK_PASS_TRA
 uint64_t linux_pressure_shortfall(uint64_t* seq = nullptr);
 /// Changes with every uniform update the stream makes (vk_replay.cpp): descriptors bound before may be stale
 uint64_t ub_generation();
+void hidden_check_frame(int64_t presents);   // (Grapnel Shot Next, vk_draw.cpp: the live file of the meshlets' hidden-check, at each present)
 // (vk_draw.cpp, RX_VK_FALLBACK_OVERLAP: the mesh fallback's draws waiting in a batch, for the replay's loop. fallback_overlap.h)
 bool fallback_batch_pending();
 bool fallback_batch_able();

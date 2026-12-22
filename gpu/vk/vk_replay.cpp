@@ -6695,6 +6695,7 @@ void do_present(const nvn_tex* t, const int crop[4], uint64_t native_generation 
             }
             was_down = down;
         }
+        hidden_check_frame(presents);   // (Grapnel Shot Next, RX_VK_HIDDEN_LIVE: hidden_check.h)
         {   // (RX_VK_DUMP_FILE=<path>: that file appearing dumps the next frame, and is deleted: a test that steers the
             // game live (HOS_INPUT_LIVE) dumps where it stands)
             // (RX_VK_DUMP_MOD=<m>,<r>[,<n>]: the file arms the next n frames (default 2) whose present is r mod m
