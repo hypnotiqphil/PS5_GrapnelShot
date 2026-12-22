@@ -258,8 +258,8 @@ static void ps5_cache_folder_probe(void) {
                   named && *named ? "MESA_SHADER_CACHE_DIR" : "the title's folder");
     else
         ps5_stage("ps5: stage 4 driver cache folder: %s%s: NOT WRITABLE (errno %d): the driver cannot open its shader cache "
-                  "there; put the folder radv-shader-cache in /data/grapnel and MESA_SHADER_CACHE_DIR=/data/grapnel/radv-shader-cache "
-                  "in hookshot_env.txt", dir, there ? "" : " (not there: /app0 tried)", err);
+                  "there; put the folder radv-shader-cache in %s and MESA_SHADER_CACHE_DIR=%s/radv-shader-cache "
+                  "in hookshot_env.txt", dir, there ? "" : " (not there: /app0 tried)", err, hos_ps5_data_root(), hos_ps5_data_root());
 }
 #endif
 
