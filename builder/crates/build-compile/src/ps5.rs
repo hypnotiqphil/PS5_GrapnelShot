@@ -84,8 +84,14 @@ const COMPILE_HEAP_WRAPS: [&str; 9] = [
     "vk_pipeline_cache_lookup_object",
 ];
 
-/// host/posix/ps5_shader_cache.c's wraps: the driver's shader cache, a part's reads and writes.
-const SHADER_CACHE_WRAPS: [&str; 2] = ["mesa_cache_db_read_entry", "mesa_cache_db_entry_write"];
+/// host/posix/ps5_shader_cache.c's wraps: the driver's shader cache, its and a part's reads and writes.
+const SHADER_CACHE_WRAPS: [&str; 5] = [
+    "mesa_cache_db_read_entry",
+    "mesa_cache_db_entry_write",
+    "mesa_cache_db_multipart_read_entry",
+    "mesa_cache_db_multipart_entry_write",
+    "mesa_cache_db_multipart_close",
+];
 
 /// Names the linker defines itself (left out of the weak references set to 0).
 const LINKER_DEFINED: [&str; 16] = [
