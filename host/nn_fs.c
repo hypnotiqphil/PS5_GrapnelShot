@@ -1409,7 +1409,7 @@ static void save_path_call(Ctx *c, SavePathFn fn) {
     const int resolved = host_path(gstr(ARG(0)), path, sizeof path, &writable);
     if (!resolved || !writable) { RET(R_PATH_NOT_FOUND); return; }
     Save *save = resolved == 2 ? save_for_path(path, relative) : NULL;
-    const int away = save ? hos_vcore_away() : 0;
+    const int away = hos_vcore_away();   /* (in place too: the temporary storage is on the same disk) */
     if (save) AcquireSRWLockExclusive(&save_lock);
     if (save && (!save_relative(relative) || !save_path(checked, save->work, relative))) RET(R_PATH_NOT_FOUND);
     else fn(c, path, save, relative);
@@ -1730,7 +1730,7 @@ HLE(_ZN2nn2fs10RenameFileEPKcS2_) {
     if (!r2 || !w2) { RET(R_PATH_NOT_FOUND); return; }
     Save *sa = r1 == 2 ? save_for_path(a, ra) : NULL, *sb = r2 == 2 ? save_for_path(b, rb) : NULL;
     const int saving = sa || sb;
-    const int away = saving ? hos_vcore_away() : 0;
+    const int away = hos_vcore_away();
     if (saving) AcquireSRWLockExclusive(&save_lock);
     if ((saving && sa != sb) || (sa && (!save_relative(ra) || !save_path(checked, sa->work, ra))) ||
         (sb && (!save_relative(rb) || !save_path(checked, sb->work, rb)))) RET(R_PATH_NOT_FOUND);
@@ -1767,10 +1767,16 @@ static int is_mod_dir(const char *guest) {
 HLE(_ZN2nn2fs12GetEntryTypeEPNS0_18DirectoryEntryTypeEPKc) {
     char path[HOS_FS_PATH];
     if (!host_path(gstr(ARG(1)), path, sizeof path, NULL)) { RET(R_PATH_NOT_FOUND); return; }
-    hos_blank_cached_icon(gstr(ARG(1)), path);
+    /* (Grapnel Shot Next) the virtual core given up while the host looks at a file or a folder, here and in the directory calls
+       below, as every other file call does. The PS5 answers for a save it is writing only on its disk's ~0.96 s tick: the autosave's
+       thread, which asks between its writes, kept the others off its core meanwhile, until they went on without one (0.25 s
+       each time; freezes of 0.5 and 0.75 s at an autosave, 22/12/2026) */
     const int in_romfs = romfs_rel(path) ? hos_romfs_stat(romfs_rel(path), NULL) : -1;
+    const int away = in_romfs < 0 ? hos_vcore_away() : 0;
+    hos_blank_cached_icon(gstr(ARG(1)), path);
     DWORD at = in_romfs < 0 ? GetFileAttributesA(path)
                : in_romfs == 1 ? FILE_ATTRIBUTE_NORMAL : in_romfs == 2 ? FILE_ATTRIBUTE_DIRECTORY : INVALID_FILE_ATTRIBUTES;
+    if (away) hos_vcore_back();
     if (at == INVALID_FILE_ATTRIBUTES && is_mod_dir(gstr(ARG(1)))) at = FILE_ATTRIBUTE_DIRECTORY;   /* (only in mods) */
     if (fs_trace())
         hos_log("fs: GetEntryType(%s): %s", gstr(ARG(1)), at == INVALID_FILE_ATTRIBUTES ? "not found"
@@ -1800,7 +1806,9 @@ HLE(_ZN2nn2fs13OpenDirectoryEPNS0_15DirectoryHandleEPKci) {
         dh->find = INVALID_HANDLE_VALUE, dh->find_done = 1, dh->path[0] = 0;
         if (hos_romfs_list(in_romfs, add_extra, dh) >= 0) dh->find = NULL;
     } else {
+        const int away = hos_vcore_away();
         dh->find = FindFirstFileA(pat, &dh->fd);
+        if (away) hos_vcore_back();
         if (dh->find == INVALID_HANDLE_VALUE) dh->find_done = 1;
     }
     if (rom_rel(gstr(ARG(1)))) hos_mods_dir_extras(rom_rel(gstr(ARG(1))), 0, add_extra, dh);
@@ -1816,6 +1824,7 @@ HLE(_ZN2nn2fs13OpenDirectoryEPNS0_15DirectoryHandleEPKci) {
 static SRWLOCK dir_lock = SRWLOCK_INIT;
 /* ReadDirectory(long* count, DirectoryEntry* entries, DirectoryHandle, long max) */
 HLE(_ZN2nn2fs13ReadDirectoryEPlPNS0_14DirectoryEntryENS0_15DirectoryHandleEl) {
+    const int away = hos_vcore_away();   /* (before the lock, and back after it: no thread waits for a core holding it) */
     AcquireSRWLockExclusive(&dir_lock);
     Handle *dh = get_handle(c, ARG(2));
     int64_t n = 0, max = (int64_t)ARG(3);
@@ -1844,11 +1853,13 @@ HLE(_ZN2nn2fs13ReadDirectoryEPlPNS0_14DirectoryEntryENS0_15DirectoryHandleEl) {
         n++;
     }
     ReleaseSRWLockExclusive(&dir_lock);
+    if (away) hos_vcore_back();
     G64(ARG(0)) = (uint64_t)n;
     RET(0);
 }
 /* (longshot) GetDirectoryEntryCount(long* count, DirectoryHandle): every entry the open mode lists, read or not */
 HLE(_ZN2nn2fs22GetDirectoryEntryCountEPlNS0_15DirectoryHandleE) {
+    const int away = hos_vcore_away();
     AcquireSRWLockExclusive(&dir_lock);
     Handle *dh = get_handle(c, ARG(1));
     int64_t n = 0;
@@ -1866,15 +1877,18 @@ HLE(_ZN2nn2fs22GetDirectoryEntryCountEPlNS0_15DirectoryHandleE) {
     for (int i = 0; i < dh->nextras; i++)
         n += (dh->extras[i].is_dir && (dh->is_dir & 1)) || (!dh->extras[i].is_dir && (dh->is_dir & 2));
     ReleaseSRWLockExclusive(&dir_lock);
+    if (away) hos_vcore_back();
     G64(ARG(0)) = (uint64_t)n;
     RET(0);
 }
 HLE(_ZN2nn2fs14CloseDirectoryENS0_15DirectoryHandleE) {
+    const int away = hos_vcore_away();
     AcquireSRWLockExclusive(&dir_lock);
     Handle *dh = get_handle(c, ARG(0));
     if (dh->find != INVALID_HANDLE_VALUE && dh->find) FindClose(dh->find);
     free_handle(ARG(0));
     ReleaseSRWLockExclusive(&dir_lock);
+    if (away) hos_vcore_back();
     free(dh->extras);
     free(dh);
 }
