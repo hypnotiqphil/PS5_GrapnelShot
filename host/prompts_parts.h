@@ -61,3 +61,5 @@ typedef GamePromptsRun Run;   /* (idx: its place in textures.bin) */
    blocks, written again only when its key (keypath: the hash h of what chose the runs) changed; 1 when it is there */
 int hos_prompts_write_patched(const char *rel, const void *base, const char *out, const char *keypath, uint64_t h, Run *runs,
                               size_t nruns);
+/* 1 when out is there with the runs h chose already: hos_prompts_write_patched would write nothing */
+int hos_prompts_patched_there(const char *out, const char *keypath, uint64_t h);

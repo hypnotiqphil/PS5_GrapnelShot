@@ -443,7 +443,9 @@ static const int *texture_bind(int face, const int *bind, int *own) {
 }
 
 static void live_textures_start(const void *base, const Run *runs, size_t nruns);
+static int tex_known(void);
 static void part_served(int p, int face, const int *bind);
+static void part_own_for_now(int p, int face, const int *bind);
 enum { PART_TEXTURES, PART_LAYOUTS, PART_FONT, PARTS };
 static int tex_n64_part, tex_n64_served;   /* (the Ocarina controls row the textures show, and their file as served) */
 
@@ -474,6 +476,32 @@ static int game_base(const char *dir, const char *name, const char *rel, const v
 
 static const void *tex_base, *lay_base;   /* (read once; the live part reads them while the game runs) */
 
+/* (Grapnel Shot Next) 1, a PC: the textures' and the layouts' files are written when the face or the controls changed since the last
+   start. 0, the console: the game loads its own, and what this face and these controls change is written where it keeps them once
+   it has loaded them, as a change while it runs is (hos_prompts_live). The console's disk took Common.bntx's 244 MB at 0.4 MB/s:
+   the start after a change of the controls or the icons stood at a black screen for ten minutes (22/12/2026). A file of an earlier
+   start that is still the right one is served there too. HOS_PROMPTS_FILES=0 or 1: the other way */
+static int files_written(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("HOS_PROMPTS_FILES");
+#ifdef __PROSPERO__
+        on = e && *e == '1';
+#else
+        on = !e || *e != '0';
+#endif
+    }
+    return on;
+}
+/* (0 above) what a write cut short left beside out: the title ended by the player at that black screen */
+static void drop_cut_write(const char *out) {
+    char tmp[MAX_PATH + 8];
+    snprintf(tmp, sizeof tmp, "%s.tmp", out);
+    if (GetFileAttributesA(tmp) != INVALID_FILE_ATTRIBUTES) DeleteFileA(tmp);
+}
+/* the builders' answers (hos_prompts_romfs) */
+enum { OWN = 0, SERVED = 1, OWN_FOR_NOW = 2 };   /* the game's own file; ours; its own, ours written over it in its memory */
+
 static int build_textures(char *out, size_t cap) {
     char dir[MAX_PATH], path[MAX_PATH];
     int face;
@@ -493,11 +521,21 @@ static int build_textures(char *out, size_t cap) {
                      t, (size_t)tn);
     size_t nruns;
     Run *runs = texture_runs(t, tn, texture_bind(face, bind, own), n64, &nruns);
-    live_textures_start(tex_base, runs, nruns);   /* (before write_patched sorts them: the ranges only) */
     char keypath[MAX_PATH], made[MAX_PATH];
     const int have = made_dir(made, sizeof made);
     snprintf(out, cap, "%sCommon.bntx.zs", made);
     snprintf(keypath, sizeof keypath, "%sCommon.key", made);
+    if (!files_written() && !(have && hos_prompts_patched_there(out, keypath, h))) {
+        if (have) drop_cut_write(out);
+        live_textures_start(tex_base, NULL, 0);
+        if (tex_known()) part_own_for_now(PART_TEXTURES, face, bind);
+        hos_log("prompts: %s textures, %zu runs for this pad's controls: %s", faces[face], nruns,
+                tex_known() ? "the game's own file, they are written once it has loaded it" : "the game's own (its file is not known)");
+        free(runs);
+        free(t);
+        return tex_known() ? OWN_FOR_NOW : OWN;
+    }
+    live_textures_start(tex_base, runs, nruns);   /* (before write_patched sorts them: the ranges only) */
     const int ok = have && hos_prompts_write_patched(TEXTURES_ROMFS, tex_base, out, keypath, h, runs, nruns);
     hos_log("prompts: %s textures, %zu runs for this pad's controls%s", faces[face], nruns,
             ok ? "" : ": could not be written");
@@ -550,11 +588,17 @@ static void part_served(int p, int face, const int *bind) {   /* (its file writt
     memcpy(part_bind[p], bind, sizeof part_bind[p]);
     live_start(face, bind);
 }
+static void part_own_for_now(int p, int face, const int *bind) {   /* (the game's own file served: no face's yet, so the live part
+    writes this one's as soon as it finds where the game keeps it) */
+    served_face[p] = part_face[p] = -1;
+    live_start(face, bind);
+}
 
 /* (build_textures) the file's texture data and the start's runs, to the mod: it looks for their pool from now on */
 static void live_textures_start(const void *base, const Run *runs, size_t nruns) {
     tex.known = game_prompts_textures_served(base, runs, nruns);
 }
+static int tex_known(void) { return tex.known; }
 
 /* the face's textures.bin, read once (before the writes: a finalize waits for the writes alone); 0 none */
 static int texture_bin(const char *dir, int face) {
@@ -776,6 +820,11 @@ static int live_face(void) {
     return auto_face(name, sdl, type);
 }
 
+/* hos_prompts_romfs: the font, the textures, the layouts: 0 not built, 1 being built, 2 built, 3 none (a build without
+   them, a mod's own file, a mod's size table that cannot take ours: the same whatever the face), 4 the game's own for now
+   (files_written: ours are written once the game has loaded it) */
+static volatile LONG romfs_state[3];
+
 /* nn_hid.c, as the game reads its controller (every frame; looked at every 100 ms): the face or the controls changed, or a
    part found since that still shows what was before? */
 int hos_prompts_live_parts(void);
@@ -793,6 +842,8 @@ void hos_prompts_live(void) {
     if (now - last >= 100000000) {
         last = now;
         find_layouts();
+        /* (the game's own layouts, looked for and not found: they stay so, and do not hold the textures up) */
+        if (!__atomic_load_n(&lay_n, __ATOMIC_ACQUIRE) && !game_prompts_layouts_at()) InterlockedCompareExchange(&romfs_state[2], 3, 4);
         int bind[BINDS];
         hos_prompts_current_binds(bind);
         const int face = live_face();
@@ -834,10 +885,6 @@ void hos_prompts_live(void) {
     }
     InterlockedExchange(&busy, 0);
 }
-
-/* hos_prompts_romfs: the font, the textures, the layouts: 0 not built, 1 being built, 2 built, 3 none (a build without
-   them, a mod's own file, a mod's size table that cannot take ours: the same whatever the face) */
-static volatile LONG romfs_state[3];
 
 /* what the Insert menu's Button prompts row can change at once (vk_api.h HOS_PROMPTS_LIVE_*): the parts the game has loaded
    from files served here, found, and the ones none was served for (a restart changes them no more); 0 with none found */
@@ -914,11 +961,21 @@ static int build_layouts(char *out, size_t cap) {
     snprintf(out, cap, "%sCommon.blarc.zs", made);
     snprintf(keypath, sizeof keypath, "%sCommon.blarc.key", made);
     const int headed = game_prompts_base_at(lay_base, 0, lay_head, sizeof lay_head) && !in_runs(0, sizeof lay_head, o.runs, o.n);
-    lay_tail_n = headed ? read_layout_tail(lay_base, o.runs, o.n, lay_tail) : 0;
-    const int ok = have && hos_prompts_write_patched(LAYOUTS_ROMFS, lay_base, out, keypath, o.h, o.runs, o.n);
+    const int own = !files_written() && !(have && hos_prompts_patched_there(out, keypath, o.h));
+    if (own && have) drop_cut_write(out);
+    const int ok = own ? headed : have && hos_prompts_write_patched(LAYOUTS_ROMFS, lay_base, out, keypath, o.h, o.runs, o.n);
     hos_log("prompts: the Talk ring's A B X Y at places %d %d %d %d, the ocarina hint %s%s", o.place[0], o.place[1],
-            o.place[2], o.place[3], o.spread ? "spread" : "as is", ok ? "" : ": could not be written");
-    if (ok) part_served(PART_LAYOUTS, face, bind);
+            o.place[2], o.place[3], o.spread ? "spread" : "as is",
+            own ? ok ? ": the game's own file, written once it has loaded it" : ": the game's own (its file is not known)"
+                : ok ? "" : ": could not be written");
+    if (own) {   /* (no run is in the file the game loads) */
+        layout_free(&o);
+        memset(&o, 0, sizeof o);
+        if (ok) part_own_for_now(PART_LAYOUTS, face, bind);
+    } else if (ok) {
+        part_served(PART_LAYOUTS, face, bind);
+    }
+    lay_tail_n = headed ? read_layout_tail(lay_base, o.runs, o.n, lay_tail) : 0;
     if (ok && headed) {   /* (for find_layouts: the file, and the runs served) */
         lay_src = lay_base;
         lay_start = o;
@@ -926,7 +983,7 @@ static int build_layouts(char *out, size_t cap) {
     } else {
         layout_free(&o);
     }
-    return ok;
+    return own && ok ? OWN_FOR_NOW : ok;
 }
 
 /* the runs over the game's Common.blarc for this face and these controls (o: freed with layout_free); 0 without the file */
@@ -1064,8 +1121,9 @@ int hos_prompts_romfs(const char *key, const char *mod, char *out, size_t cap) {
         return 0;
     }
     static int (*const builders[3])(char *, size_t) = {build, build_textures, build_layouts};
+    static const LONG after[3] = {[OWN] = 3, [SERVED] = 2, [OWN_FOR_NOW] = 4};
     if (InterlockedCompareExchange(&state[which], 1, 0) == 0)
-        InterlockedExchange(&state[which], builders[which](path[which], MAX_PATH) ? 2 : 3);
+        InterlockedExchange(&state[which], after[builders[which](path[which], MAX_PATH)]);
     while (state[which] == 1) Sleep(1);
     if (state[which] != 2) return 0;
     snprintf(out, cap, "%s", path[which]);

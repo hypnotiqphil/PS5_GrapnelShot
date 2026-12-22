@@ -13,13 +13,8 @@ static int run_cmp(const void *a, const void *b) {
     return x->off != y->off ? (x->off < y->off ? -1 : 1) : (x->idx > y->idx) - (x->idx < y->idx);
 }
 
-/* out: the game's file (rel in the RomFS; base: what the build kept of it) with the runs written over it (a later one over
-   an earlier where they meet), as raw zstd blocks; written again only when its key (keypath: the hash h of what chose the
-   runs) changed. Written beside it first (out.tmp), and moved over it with the key removed until then: a failed write
-   leaves the last good file and its key, a stop between the steps leaves no key (written again at the next start) */
-int hos_prompts_write_patched(const char *rel, const void *base, const char *out, const char *keypath, uint64_t h,
-                              Run *runs, size_t nruns) {
-    qsort(runs, nruns, sizeof *runs, run_cmp);
+/* out is there with the runs h chose (its key says so) */
+int hos_prompts_patched_there(const char *out, const char *keypath, uint64_t h) {
     char keyline[32] = "", want[32];
     FILE *f;
     if ((f = fopen(keypath, "r"))) {
@@ -27,7 +22,20 @@ int hos_prompts_write_patched(const char *rel, const void *base, const char *out
         fclose(f);
     }
     snprintf(want, sizeof want, "%016llx", (unsigned long long)h);
-    int ok = !strcmp(keyline, want) && GetFileAttributesA(out) != INVALID_FILE_ATTRIBUTES;
+    return !strcmp(keyline, want) && GetFileAttributesA(out) != INVALID_FILE_ATTRIBUTES;
+}
+
+/* out: the game's file (rel in the RomFS; base: what the build kept of it) with the runs written over it (a later one over
+   an earlier where they meet), as raw zstd blocks; written again only when its key (keypath: the hash h of what chose the
+   runs) changed. Written beside it first (out.tmp), and moved over it with the key removed until then: a failed write
+   leaves the last good file and its key, a stop between the steps leaves no key (written again at the next start) */
+int hos_prompts_write_patched(const char *rel, const void *base, const char *out, const char *keypath, uint64_t h,
+                              Run *runs, size_t nruns) {
+    qsort(runs, nruns, sizeof *runs, run_cmp);
+    char want[32];
+    FILE *f;
+    snprintf(want, sizeof want, "%016llx", (unsigned long long)h);
+    int ok = hos_prompts_patched_there(out, keypath, h);
     if (!ok) {   /* the game's file as it streams out of the RomFS, the chosen runs written over it, out as raw zstd blocks */
         char tmp[MAX_PATH + 8];
         snprintf(tmp, sizeof tmp, "%s.tmp", out);

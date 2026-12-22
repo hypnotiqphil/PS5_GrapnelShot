@@ -50,7 +50,8 @@ static LAYOUTS_AT: AtomicU64 = AtomicU64::new(0);
 #[must_use]
 pub fn patch_file(rel: &str, base: &Base, runs: Vec<Run<'_>>, out: &std::path::Path) -> bool {
     let Ok(f) = std::fs::File::create(out) else { return false };
-    let Some(mut patch) = Patch::begin(std::io::BufWriter::new(f), base, runs) else { return false };
+    // (in pieces of 4 MB: the PS5's disk took 128 KB at a time, a block's 3-byte header apart, at 0.4 MB a second)
+    let Some(mut patch) = Patch::begin(std::io::BufWriter::with_capacity(4 << 20, f), base, runs) else { return false };
     let streamed = host_sys::romfs::zs_stream(rel, |piece| patch.feed(piece));
     streamed && patch.end()
 }
