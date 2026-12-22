@@ -3738,6 +3738,7 @@ uint64_t pipeline_key(const Program& p, const NvnState& s, const Targets& at, Vk
 
 bool predicted_key(uint64_t key);   // (the predicted pipelines' keys, below)
 void predicted_use(int how);
+bool targets_persistent(const Targets& at);   // (below, with the targets)
 PipeEntry* graphics_pipeline(const Program& p, const NvnState& s, const Targets& at, VkPrimitiveTopology topo, const uint8_t color_types[8]) {
     // the key: what is baked into it (the rest is dynamic state)
     // (longshot: and which variant: p.key is the same for all the variants of a program by its textures' types, and a draw of
@@ -3902,7 +3903,9 @@ PipeEntry* graphics_pipeline(const Program& p, const NvnState& s, const Targets&
             return remember(e);
         }
         // The loader yielded this noted state to first use. Try its cache before queuing a build.
-        if (deferred && dev.vk13.pipelineCreationCacheControl) {
+        // (ps5, Grapnel Shot Next: with the loads away from the draws, only for a draw that may not be left out. The caches are on
+        // the disk there: a worker asks them for the others)
+        if (deferred && !(programs_load_away && targets_persistent(at)) && dev.vk13.pipelineCreationCacheControl) {
             bool cold = false;
             const quick_pipe::Raise asking(ask_start_first);
             if (const VkPipeline pl = build_graphics(p, s, at, topo, -1, &cold)) {
@@ -10750,6 +10753,9 @@ bool fallback_slot_buffers_of(const Program& p, FallbackBuffers*& out, uint32_t 
     return true;
 }
 
+/// (fallback_pipelines_from_caches, on its thread) the pipelines asked of the caches alone: one that none has is not compiled,
+/// nothing is kept and nothing noted as failed
+thread_local bool fallback_ask_only = false;
 bool fallback_compute_pipelines(Program& p) {
     static std::mutex mu;
     // (the programs whose compute pipeline the driver refused or faulted on, by key and variant: not tried again. Each try
@@ -10866,14 +10872,16 @@ bool fallback_compute_pipelines(Program& p) {
         ci.layout = p.layout;
         if (dev.task_mesh_fallback || env_on("RX_VK_NOOPT"))
             ci.flags |= VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT;
+        const bool ask_only = fallback_ask_only;
+        if (ask_only) ci.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
         if (const VkResult r = cached_compute(&ci, &made[i]); r != VK_SUCCESS) {
-            {
+            if (!ask_only) {
                 std::lock_guard lk(mu);
                 failed.insert({p.key, p.variant});   // (not compiled again at every draw)
             }
             // (what failed and against which limits: "could not be made" alone does not say why. -77: the driver faulted. The workgroup and shared memory are the mesh stage's, against the GPU's)
             static std::atomic<int> told{0};
-            if (told++ < 8)
+            if (!ask_only && told++ < 8)
                 logf("vk: fallback: the compute pipeline of %016llx (stage %zu of %zu, workgroup %ux%ux%u, shared memory %u bytes, the GPU's "
                      "most %u bytes and %u invocations) could not be made: %d; its draws are left out",
                      (unsigned long long)p.key, i, p.stages.size(), p.workgroup[0], p.workgroup[1], p.workgroup[2], p.shared_memory,
@@ -10895,6 +10903,23 @@ bool fallback_compute_pipelines(Program& p) {
 /// room with foliage (RX 5500M). The draw that starts the build waits up to 50 ms for it, which covers NVIDIA's compiles; a draw
 /// while it still compiles is left out, as a dispatch is. compute_state, which only compute programs use otherwise: 0 before, 1
 /// while it compiles, 2 after (made, or refused and left out for good: fallback_compute_pipelines)
+/// RX_VK_FALLBACK_WAIT: whether a draw that may be left out waits those 50 ms too (one whose targets hold no earlier picture
+/// always does). Not on the console (Grapnel Shot Next): a build that is not in the driver's cache took up to a second there, so
+/// the 50 ms were lost each time, on the thread replaying: 45 of the 187 pauses of 30 ms or more in a session of 30 minutes. Most
+/// are made before their first draw now, from the caches or compiled (fallback_pipelines_from_caches, fallback_pipelines_ahead)
+bool fallback_waits() {
+    static const bool on = [] {
+        const char* e = getenv("RX_VK_FALLBACK_WAIT");
+        if (e && *e) return !env_value_off(e);
+#ifdef __PROSPERO__
+        return false;
+#else
+        return true;
+#endif
+    }();
+    return on;
+}
+thread_local bool fallback_no_wait = false;   // (draw(), for such a draw)
 bool fallback_pipelines_ready(Program& p) {
     if (p.compute_state.load(std::memory_order_acquire) == 2) return !p.fallback_compute.empty();
     int none = 0;
@@ -10916,7 +10941,7 @@ bool fallback_pipelines_ready(Program& p) {
         else jobs_push(std::move(build), true, nullptr, failed);
     }
     const auto t0 = std::chrono::steady_clock::now();
-    while (fresh && p.compute_state.load(std::memory_order_acquire) != 2 &&
+    while (fresh && !fallback_no_wait && p.compute_state.load(std::memory_order_acquire) != 2 &&
            std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(50))
         std::this_thread::sleep_for(std::chrono::microseconds(200));
     if (p.compute_state.load(std::memory_order_acquire) != 2) {
@@ -10926,6 +10951,24 @@ bool fallback_pipelines_ready(Program& p) {
         return false;
     }
     return !p.fallback_compute.empty();
+}
+
+bool fallback_pipelines_from_caches(Program& p) {
+    int none = 0;
+    if (!p.fallback || p.failed || !dev.vk13.pipelineCreationCacheControl || !p.compute_state.compare_exchange_strong(none, 1)) return false;
+    const quick_pipe::Raise asking(ask_start_first), only(fallback_ask_only);
+    const bool made = fallback_compute_pipelines(p);
+    p.compute_state.store(made ? 2 : 0, std::memory_order_release);
+    return made;
+}
+bool fallback_pipelines_ahead(Program& p) {
+    int none = 0;
+    if (!p.fallback || p.failed || serial_builds_on() || !p.compute_state.compare_exchange_strong(none, 1)) return false;
+    struct Done {   // (made, refused or thrown out of: never left under way)
+        Program& p;
+        ~Done() { p.compute_state.store(2, std::memory_order_release); }
+    } done{p};
+    return fallback_compute_pipelines(p);
 }
 
 /// (vk_rt_lit.cpp) A lit variant's fallback compute pipelines: their build started on a worker behind the game's own builds
@@ -12003,6 +12046,14 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
     const bool actor_turf = d.mesh && turf_mesh_uses_actor(d.indirect);
     const Program* cp;
     ProgramUse use(s.prog, s.has_prog, false);   // (the program's first draw, for the census: vk_programs.h)
+    // (ps5, Grapnel Shot Next: its program still on the disk, for a draw whose targets hold an earlier frame's picture: left out
+    // while a worker reads it, as one still translating is below. RX_VK_PIPE_SKIP set to upstream's rule or to always wait: read here)
+    if (programs_load_away && s.has_prog && !actor_turf) {
+        static const bool may = !getenv("RX_VK_PIPE_SKIP") || atoi(getenv("RX_VK_PIPE_SKIP")) == 2;
+        if (may && program_on_its_way(s.prog, s.vattr, types,
+                                      [](const void* t) { return targets_persistent(*static_cast<const Targets*>(t)); }, &at))
+            return use.skipped(), void(st_pending_skips++);
+    }
     {
         PROF_HOT(PROF_PROGRAM);
 #ifdef TRACY_ENABLE
@@ -12275,6 +12326,13 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
     if (use.on) use.pipeline_made(pe->how.load(std::memory_order_relaxed));
     const VkPipeline pl = pe->pipeline;
     if (!pl) SKIP_HERE();
+    // (ps5, Grapnel Shot Next: a mesh fallback program's compute pipelines not made yet, for a draw that may be left out: their build
+    // is started and the draw left out here, with nothing of it recorded and no wait: fallback_waits)
+    if (p.fallback && d.mesh && !actor_turf && p.compute_state.load(std::memory_order_acquire) != 2 && !fallback_waits() &&
+        targets_persistent(at) && !writes_memory(p)) {
+        const quick_pipe::Raise at_once(fallback_no_wait);
+        if (!fallback_pipelines_ready(p) && p.compute_state.load(std::memory_order_acquire) != 2) return use.skipped();
+    }
     static const bool kHasDlssTrace = getenv("RX_VK_DLSS_TRACE") && atoi(getenv("RX_VK_DLSS_TRACE")) > 0;
     if (lean_mode != 1 || kHasDlssTrace) [[unlikely]]
     dlss_trace_draw(s, p, d, at);
@@ -17370,11 +17428,24 @@ void pipeline_cache_play() {
                 notes_open_locked(&none);
             }
         }
-        if (!env_on("RX_VK_NO_STATE_LIST")) {
+#ifdef __PROSPERO__   // (ps5, Grapnel Shot Next: the state list is opened by the thread that writes it (disk_later.h): it is read
+        // through, and gets what play dispatched before, a write of up to a second on the console's disk. Neither the start nor the
+        // first new pipeline's draw waits for that. And the compute programs listed are only counted by the index: not worth reading
+        // the shipped list's 48 MB at each start)
+        const bool state_lists = false;
+        if (!env_on("RX_VK_NO_STATE_LIST"))
+            disk_write_later("the pipeline states' list, opened", [] {
+                std::lock_guard lk(state_mu);
+                if (!state_file) state_open_locked();
+            });
+#else
+        const bool state_lists = !env_on("RX_VK_NO_STATE_LIST");
+#endif
+        if (state_lists) {
             std::lock_guard lk(state_mu);
             if (!state_file) state_open_locked();
         }
-        const ComputePlan plan = computes_plan(precompile_computes_which(), !env_on("RX_VK_NO_STATE_LIST"));
+        const ComputePlan plan = computes_plan(precompile_computes_which(), state_lists);
         programs_index(std::move(refs), plan.none ? std::unordered_set<uint64_t>{} : plan.keys);
     }
     programs_play_begin();   // (the census: what is made from here on is made in play)

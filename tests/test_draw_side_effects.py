@@ -57,6 +57,7 @@ struct Stages {
 struct Program {
     std::atomic<bool> ready{false};
     bool failed = false, fallback = false, fallback_task = false, compute = false;
+    std::atomic<int> compute_state{0};
     int layout = 1, fallback_topology = 0;
     Stages stages{&ready, {}};
 };
@@ -70,7 +71,7 @@ struct { bool on = false; void skipped() {} void pipeline(bool, bool) {} void pi
 struct { long long pipes_new = 0; } use_counters;
 struct Targets { bool persistent = true; };
 struct NvnState {};
-struct DrawArgs { bool indirect = true; int groups[3]{1, 1, 1}; int first_task = 0; void* occ_pool = nullptr; };
+struct DrawArgs { bool indirect = true, mesh = false; int groups[3]{1, 1, 1}; int first_task = 0; void* occ_pool = nullptr; };
 #define VK_NULL_HANDLE nullptr
 enum OccNotBegun { kOccTaskBatches };   // (vk_draw.cpp's occlusion query guard: the task batches leave it unbegun)
 struct OccGuard { OccGuard(int, const DrawArgs&) {} void drop(OccNotBegun) {} };
@@ -89,6 +90,17 @@ inline int mode() { return 0; }
 inline Program* lit_variant(const Program&) { std::abort(); }
 }
 bool fallback_pipelines_made_late(Program&) { std::abort(); }
+// (a mesh fallback program's compute pipelines: the build asked for, whether it is over at once, whether such a draw waits for it)
+int fallback_asked;
+bool fallback_wait_on, fallback_quick, mesh_draw;
+thread_local bool fallback_no_wait = false;
+bool fallback_waits() { return fallback_wait_on; }
+bool fallback_pipelines_ready(Program& p) {
+    if (!fallback_no_wait) std::abort();   // (a draw that is to be left out never waits 50 ms first)
+    ++fallback_asked;
+    p.compute_state = fallback_quick ? 2 : 1;
+    return fallback_quick;
+}
 Program* current;
 PipeEntry pipe_entry;
 int effect;
@@ -145,6 +157,7 @@ PipeEntry* graphics_pipeline(const Program&, NvnState&, const Targets&, int, con
 @WRITES_MEMORY@
 void decision(const Program* cp, const Targets& at) {
     NvnState s; DrawArgs d; int cmd = 0, topo = 0; unsigned char types[8]{};
+    d.mesh = mesh_draw;
 @BLOCK@
     // Fake draw/consumer witness only: not actual GPU shader execution or resource binding.
     ++draws;
@@ -227,6 +240,28 @@ int main() {
         quick_case("skippable, none quick, not built within it: left out", 0, true, false, 100, false, 0, 1, false, 1, 0, 0);
         quick_case("memory writer, none quick: waits for the full build", 1, true, false, 100, false, 1, 1, true, 0, 1, 0);
         quick_case("untranslated: the translation waited out, then quick", 0, false, true, 100, false, 1, 1, false, 0, 0, 1);
+        // a mesh fallback draw whose graphics pipeline is there and whose compute pipelines may not be
+        const auto fallback_case = [](const char* label, int kind, bool persistent, bool waits, bool quick, int state, int want_draws,
+                                      int want_asked) {
+            Program p; current = &p; effect = kind;
+            publish();
+            p.fallback = true, p.compute_state = state;
+            pipe_entry.ready.store(true), pipe_entry.pipeline.store(1);
+            draws = fallback_asked = 0, fallback_wait_on = waits, fallback_quick = quick, mesh_draw = true;
+            decision(&p, {persistent});
+            mesh_draw = false;
+            const int before = failures;
+            check(draws == want_draws && fallback_asked == want_asked && !fallback_no_wait, label);
+            std::printf("%s fallback %s\n", failures == before ? "PASS" : "RED", label);
+        };
+        // label, kind, persistent, RX_VK_FALLBACK_WAIT, over at once, compute_state, draws, builds asked for
+        fallback_case("not made, may be left out: asked for and left out, no wait", 0, true, false, false, 0, 0, 1);
+        fallback_case("under way: left out", 0, true, false, false, 1, 0, 1);
+        fallback_case("over by the time it was asked: drawn", 0, true, false, true, 0, 1, 1);
+        fallback_case("made: drawn", 0, true, false, false, 2, 1, 0);
+        fallback_case("a target made this frame: goes on to its wait", 0, false, false, false, 0, 1, 0);
+        fallback_case("a memory writer: goes on to its wait", 1, true, false, false, 0, 1, 0);
+        fallback_case("RX_VK_FALLBACK_WAIT: goes on to its wait", 0, true, true, false, 0, 1, 0);
     }
     // (the switch's value: a typo is not read as 0)
     double v = 0;
@@ -287,6 +322,7 @@ def main():
                         sum(l.startswith("PASS kind") for l in lines) == expected_cases)
             if mode is None and wait is None:   # (the quick path's cases run here)
                 complete = complete and sum(l.startswith("PASS quick") for l in lines) == 7
+                complete = complete and sum(l.startswith("PASS fallback") for l in lines) == 7
             ok = result.returncode == 0 and complete
             print(f"RX_VK_PIPE_SKIP={mode if mode is not None else 'unset'} RX_VK_TRANSLATE_WAIT_MS={wait if wait is not None else 'unset'}: "
                   f"{'PASS' if ok else 'FAIL'}")

@@ -30,6 +30,7 @@
 #include "vk_shader.h"
 #include "vk_progcache.h"
 #include "vk_pipelines.h"
+#include "flat_map.h"
 #include "program_life.h"
 #include "module_ids.h"
 #include "load_default.h"
@@ -38,11 +39,16 @@
 #include "settings/settings.h"   // (settings_start: the load workers' settings)
 #include "setting_text.h"          // (program_load as RX_VK_LOAD's text, for load_default::choose)
 
+#ifdef __PROSPERO__
+extern "C" int64_t hos_ps5_free_estimate;   // (host/posix/ps5_early.c: the direct memory not given out, in bytes; -1 not known)
+#endif
+
 namespace mkwvk {
 
 ProgramCensus census;
 thread_local UseCounters use_counters;
 bool programs_life_flag = false;
+bool programs_load_away = false;
 std::atomic<bool> programs_in_play{false};
 
 namespace {
@@ -108,16 +114,24 @@ struct LoadJob {
     uint64_t unit = 0;
     bool compute = false;
     std::vector<uint64_t> keys;
+    bool asked = false;     // (queued by a draw, program_on_its_way: read whatever the memory)
+    bool put_off = false;   // (nothing read, too little memory free: load_work)
+    std::atomic<bool> hurried{false};
     std::atomic<bool> draw_waiting{false};
     std::atomic<int> state{0};   // 0 queued, 1 running, 2 done
     std::mutex mu;
     std::condition_variable cv;
     std::vector<std::pair<uint64_t, std::unique_ptr<Program>>> made;
+    std::vector<Program*> cold;   // (of those, the mesh fallback programs to compile for: load_worker)
     bool published = false;
 };
 std::mutex jobs_mu;
 std::condition_variable jobs_cv;
 std::deque<std::shared_ptr<LoadJob>> job_queue;
+std::deque<std::shared_ptr<LoadJob>> job_hurried;   // (the ones a draw is left out for, before the others: program_on_its_way)
+std::unordered_set<uint64_t> asked_keys;            // (jobs_mu: the program keys a draw queued a job for, each once)
+std::deque<Program*> fallback_cold;                 // (jobs_mu: loaded mesh fallback programs no cache had the compute pipelines of)
+bool fallback_cold_on = false;                      // (jobs_mu: a worker compiles one of them: one at a time)
 std::unordered_map<uint64_t, std::shared_ptr<LoadJob>> job_by_key;   // (until published)
 std::atomic<int> jobs_in_flight{0};
 bool workers_started = false;
@@ -140,6 +154,55 @@ FILE* own_handle(const std::string& path, int which) {
     static thread_local bool tried[2];
     if (!tried[which]) tried[which] = true, f[which] = path.empty() ? nullptr : fopen(path.c_str(), "rb");
     return f[which];
+}
+
+// ---- (ps5, Grapnel Shot Next) loading away from the draws, and only while there is memory for it ----
+/// RX_VK_LOAD_AWAY: a draw whose program is still on the disk is left out until a worker has read it (program_on_its_way), where
+/// it was read on the thread replaying: 80 of the 187 pauses of 30 ms or more in a session's 30 minutes on the console, 6.6 s of
+/// it. Only a draw a translation still under way would be left out for too (its targets hold an earlier frame's picture). On by
+/// default on the console alone
+bool load_away_wanted() {
+    static const bool on = [] {
+        const char* e = getenv("RX_VK_LOAD_AWAY");
+        if (e && *e) return !env_value_off(e);
+#ifdef __PROSPERO__
+        return true;
+#else
+        return false;
+#endif
+    }();
+    return on;
+}
+/// RX_VK_LOAD_ROOM_MB=<n> (1456; 0: always): with less direct memory than that not given out, what the game makes is not loaded
+/// ahead: its first draw asks for it. The number is where the textures' rule is on again after a shortage (vk_texture.cpp,
+/// RX_VK_EVICT_KEEP_FREE_MB=1200 and 256 more): a program stays for the session, and a texture let go for it is made again at its next
+/// draw. Only the console measures its free memory; RX_VK_LOAD_ROOM_TEST_MB=<n> (a PC's test): as if that much were free
+int64_t load_room_bytes() {
+    static const int64_t v = [] {
+        const char* e = getenv("RX_VK_LOAD_ROOM_MB");
+        return (int64_t)(e && *e ? std::clamp(atoi(e), 0, 1 << 20) : 1456) << 20;
+    }();
+    return v;
+}
+bool load_room_short() {
+    if (!load_room_bytes()) return false;
+#ifdef __PROSPERO__
+    const int64_t free_bytes = __atomic_load_n(&hos_ps5_free_estimate, __ATOMIC_RELAXED);
+#else
+    static const int64_t free_bytes = getenv("RX_VK_LOAD_ROOM_TEST_MB") ? (int64_t)atoi(getenv("RX_VK_LOAD_ROOM_TEST_MB")) << 20 : -1;
+#endif
+    return free_bytes >= 0 && free_bytes < load_room_bytes();
+}
+
+/// RX_VK_FALLBACK_AHEAD=0: a mesh fallback program whose compute pipelines no cache has gets them at its first draw, as before. With
+/// the loads away from the draws a worker compiles them once nothing is left to read: walking into Hyrule Field for the first time,
+/// its castle and trees were left out for up to 25 s while two workers made theirs one after the other
+bool fallback_ahead_wanted() {
+    static const bool on = [] {
+        const char* e = getenv("RX_VK_FALLBACK_AHEAD");
+        return !(e && *e) || !env_value_off(e);
+    }();
+    return on;
 }
 
 /// The job's work, with no lock held that a draw holds: the records read by position, modules and layouts made, the noted
@@ -172,6 +235,11 @@ bool module_id_known(uint64_t key, uint64_t variant, module_ids::Id* out) { retu
 
 void load_work(LoadJob& job) {
     const auto t0 = Clock::now();
+    // (nothing taken: its records stay on the disk's list, and its first draw asks for them)
+    if (!job.asked && !job.draw_waiting.load(std::memory_order_relaxed) && load_room_short()) {
+        job.put_off = true;
+        return void(census.load_put_off++);
+    }
     FILE* in = own_handle(program_cache_path(), 0);
     FILE* notes_in = own_handle(pipe_notes_file(), 1);
     PipelineSource& source = pipeline_source();
@@ -182,8 +250,9 @@ void load_work(LoadJob& job) {
         if (recs.empty() || !in) continue;
         const auto notes = index_notes.find(key);
         // (one variant, not all: of a key with several kept variants, those a note names. A compute program's are all read:
-        // which one a dispatch takes is only known from what is bound then)
-        if (!job.compute && recs.size() > 1) {
+        // which one a dispatch takes is only known from what is bound then. With the loads away from the draws, all: the ones
+        // left would be read by the first draw's pick, on the thread replaying)
+        if (!job.compute && recs.size() > 1 && !programs_load_away) {
             std::vector<DiskRecord> named;
             for (const DiskRecord& d : recs) {
                 uint64_t variant = 0;
@@ -242,6 +311,10 @@ void load_work(LoadJob& job) {
         }
         for (auto& p : made) {
             program_layout(*p);
+            if (p->fallback && programs_load_away) {
+                if (fallback_pipelines_from_caches(*p)) census.load_fallbacks++;
+                else if (use_counters.background && !p->failed && fallback_ahead_wanted()) job.cold.push_back(p.get());
+            }
             if (p->compute) {
                 if (const VkPipeline pl = source.compute(*p)) {
                     p->compute_pipeline = pl;
@@ -298,8 +371,14 @@ void load_done(LoadJob& job) {
     {
         std::lock_guard lk(job.mu);
         job.state.store(2, std::memory_order_release);
+        if (!job.put_off || job.published) return job.cv.notify_all();
+        job.published = true;   // (nothing to publish: its keys are free for the job the next create call or a draw queues)
     }
     job.cv.notify_all();
+    std::lock_guard lk(jobs_mu);
+    for (const uint64_t key : job.keys)
+        if (const auto it = job_by_key.find(key); it != job_by_key.end() && it->second.get() == &job) job_by_key.erase(it);
+    jobs_in_flight.fetch_sub(1, std::memory_order_release);
 }
 /// (shader_mu held, by the pick that asks for one of the job's keys) what the job read goes to the programs' lists, once.
 /// Only ever here, on the thread that picks: a worker never takes shader_mu, so a pick never waits for that lock behind a
@@ -325,10 +404,17 @@ void load_publish(const std::shared_ptr<LoadJob>& job) {
 int workers_cap(bool loading) {
     // (0, a measurement: no worker at all, so only what a draw or dispatch asks for is loaded, by the draw itself)
     // (the load_workers setting: 0 Auto, 2, else n + 1; load_workers_loading: 0 Auto, as in play)
-    static const int play = std::clamp(settings_start().load_workers > 0 ? settings_start().load_workers - 1 : 2, 0, 16);
+#ifdef __PROSPERO__   // (ps5, Grapnel Shot Next: 3 of the 13 processors a title has, of which the game keeps about 4.4 busy)
+    constexpr int kAuto = 3;
+#else
+    constexpr int kAuto = 2;
+#endif
+    static const int play = std::clamp(settings_start().load_workers > 0 ? settings_start().load_workers - 1 : kAuto, 0, 16);
     static const int load = std::clamp(settings_start().load_workers_loading > 0 ? settings_start().load_workers_loading : play, play, 16);
     return loading ? load : play;
 }
+/// How many worker threads there are: with the loads away from the draws, one more than read ahead, for what a draw waits for
+int workers_count() { return std::max(workers_cap(true), programs_load_away ? workers_cap(false) + 1 : 0); }
 std::atomic<int> workers_running{0};
 std::atomic<int> workers_busy{0};   // (workers inside a job now: the life log)
 void load_worker(int index) {
@@ -337,23 +423,44 @@ void load_worker(int index) {
     use_counters.background = true;
     for (;;) {
         std::shared_ptr<LoadJob> job;
+        Program* cold = nullptr;
         {
             std::unique_lock lk(jobs_mu);
             // (a worker past the cap in play sleeps until the game seems to load, looked at again every 20 ms)
             for (;;) {
+                if (!job_hurried.empty()) break;   // (a draw is left out until it is done: whichever worker is free)
                 if (!job_queue.empty() && index < workers_cap(programs_in_load())) break;
+                if (job_queue.empty() && !fallback_cold.empty() && !fallback_cold_on) {   // (nothing left to read)
+                    cold = fallback_cold.front();
+                    fallback_cold.pop_front(), fallback_cold_on = true;
+                    break;
+                }
                 if (job_queue.empty()) jobs_cv.wait(lk);
                 else jobs_cv.wait_for(lk, std::chrono::milliseconds(20));
             }
-            job = std::move(job_queue.front());
-            job_queue.pop_front();
+            if (!cold) {
+                std::deque<std::shared_ptr<LoadJob>>& from = job_hurried.empty() ? job_queue : job_hurried;
+                job = std::move(from.front());
+                from.pop_front();
+            }
+        }
+        if (cold) {   // (a program stays in memory once it is read: play frees none)
+            census.fallbacks_ahead += !load_room_short() && fallback_pipelines_ahead(*cold);
+            std::lock_guard lk(jobs_mu);
+            fallback_cold_on = false;
+            continue;
         }
         int queued = 0;
         if (!job->state.compare_exchange_strong(queued, 1)) continue;   // (a first use took it)
         workers_busy++;
         load_work(*job);
+        const std::vector<Program*> to_compile = std::move(job->cold);
         load_done(*job);
         workers_busy--;
+        if (!to_compile.empty()) {   // (this worker looks at them next, or the last one with something to read does)
+            std::lock_guard lk(jobs_mu);
+            fallback_cold.insert(fallback_cold.end(), to_compile.begin(), to_compile.end());
+        }
         module_ids_flush();   // (what this job's modules taught, for the next run)
     }
 }
@@ -508,19 +615,24 @@ void programs_index(std::vector<NoteRef> notes, const std::unordered_set<uint64_
     index_computes = compute_keys;
     index_kept = program_cache_kept_keys();
     for (const auto& [key, variant] : compute_variants_learned()) index_compute_variants[key].push_back(variant);
+    programs_load_away = load_away_wanted();   // (before the first worker, and before the game's first draw)
     index_ready.store(true, std::memory_order_release);
     {
         std::lock_guard lk(jobs_mu);
         if (!workers_started) {
             workers_started = true;
-            const int n = workers_cap(true);
-            for (int i = 0; i < n; i++) std::thread(load_worker, i).detach();
+            const int n = workers_count();
+            for (int i = 0; i < n; i++) CompileThread([i] { load_worker(i); }).detach();   // (ps5: they build pipelines: compile threads)
         }
     }
     logf("vk: programs: load at create: %zu notes of %zu programs indexed, %zu type signatures, %zu compute programs listed, in "
          "%.1f ms (%zu kept program keys); %d workers in play, %d while the game loads; pipelines from: %s",
          notes.size(), index_notes.size(), index_signatures.size(), index_computes.size(), ms_between(t0, Clock::now()), index_kept.size(),
          workers_cap(false), workers_cap(true), pipeline_source().name());
+    if (programs_load_away)
+        logf("vk: programs: a draw whose program is still on the disk is left out until a worker has read it (%d workers; "
+             "RX_VK_LOAD_AWAY=0: read at the draw, as before); nothing is loaded ahead with less than %lld MB of memory free "
+             "(RX_VK_LOAD_ROOM_MB)", workers_count(), (long long)(load_room_bytes() >> 20));
 }
 
 void programs_slow_upload(double ms, uint32_t width, uint32_t height, uint32_t nvn_format) {
@@ -600,6 +712,80 @@ void programs_load_wait(uint64_t key) {
     load_publish(job);
 }
 
+// ---- (ps5, Grapnel Shot Next) a draw's program still on its way from the disk ----
+namespace {
+/// (each recording thread's) the programs seen loaded, by the bound program's serial and what its key is made of besides: a draw
+/// of one asks nothing more. The last one apart, most draws being of the program before them
+struct Arrived {
+    uint64_t serial = 0, types = 0;
+    uint32_t vattr[16]{};
+    FlatMap<uint64_t, uint8_t> seen;
+};
+thread_local Arrived arrived;
+uint64_t arrived_key(uint64_t serial, const uint32_t vattr[16], uint64_t types) {
+    uint64_t h = serial * 0x9E3779B97F4A7C15ull;
+    for (int i = 0; i < 16; i++) h = h * 1099511628211ull ^ (uint64_t)vattr[i];
+    return h * 1099511628211ull ^ types;
+}
+}   // namespace
+bool program_on_its_way(const nvn_prog& prog, const uint32_t vattr[16], const uint8_t color_types[8], bool (*may_leave_out)(const void*),
+                        const void* draw) {
+    Arrived& a = arrived;   // (once: each use is a thread-local read, a call on the console)
+    uint64_t types = 0;
+    std::memcpy(&types, color_types, 8);
+    if (a.serial == prog.serial && a.types == types && !std::memcmp(a.vattr, vattr, sizeof a.vattr)) return false;
+    const uint64_t h = arrived_key(prog.serial, vattr, types);
+    const auto here = [&] {
+        a.serial = prog.serial, a.types = types;
+        std::memcpy(a.vattr, vattr, sizeof a.vattr);
+        return false;
+    };
+    if (a.seen.find(h)) return here();
+    const auto settled = [&] {
+        if (a.seen.size() > 65536) a.seen.clear();
+        a.seen[h] = 1;
+        return here();
+    };
+    const uint64_t key = program_created_key(prog.serial, vattr, color_types);
+    if (!key) return settled();   // (no create call was seen for it, or the game has freed it: as before)
+    std::shared_ptr<LoadJob> job;
+    {
+        std::lock_guard lk(jobs_mu);
+        if (const auto it = job_by_key.find(key); it != job_by_key.end()) job = it->second;
+    }
+    if (job && job->state.load(std::memory_order_acquire) != 2) {
+        if (!may_leave_out(draw)) return false;   // (it is run here, or waited for: programs_load_wait)
+        if (!job->hurried.exchange(true)) {
+            census.away_hurried++;
+            std::lock_guard lk(jobs_mu);
+            job_hurried.push_back(job);   // (its first entry finds it taken: load_worker)
+            jobs_cv.notify_all();
+        }
+        census.away_draws++;
+        return true;
+    }
+    if (job) {   // (what it read goes to the programs' lists now: another of the same key can then be queued)
+        std::lock_guard lk(shader_mu);
+        load_publish(job);
+    }
+    if (!program_cache_has(key)) return settled();   // (read, or never kept: a translation, as before)
+    if (!may_leave_out(draw)) return false;
+    job = std::make_shared<LoadJob>();
+    job->keys = {key}, job->asked = true, job->hurried = true;   // (no unit: the create calls' table has nothing of it)
+    {
+        std::lock_guard lk(jobs_mu);
+        if (job_by_key.count(key)) return census.away_draws++, true;   // (another recording thread's, or a create call's, just now)
+        // (once a key: one whose records did not read is the draw's own to find out about, as before)
+        if (!asked_keys.insert(key).second) return settled();
+        job_by_key[key] = job;
+        jobs_in_flight.fetch_add(1, std::memory_order_release);
+        job_hurried.push_back(std::move(job));
+        jobs_cv.notify_all();
+    }
+    census.away_asked++, census.away_draws++;
+    return true;
+}
+
 namespace {
 /// (the game's thread, at a create call) the program's unit queued if the prepare kept something for its stages
 void load_at_create(const nvn_prog& prog, const CreatedProgram& made) {
@@ -640,10 +826,15 @@ void load_at_create(const nvn_prog& prog, const CreatedProgram& made) {
     job->unit = unit, job->compute = made.compute, job->keys = std::move(keys);
     census.units_queued++;
     std::lock_guard lk(jobs_mu);
+    // (a key a draw has queued a job for is that job's: of two reading the same records, one would find none, and its draws would
+    // translate the program again)
+    if (programs_load_away) std::erase_if(job->keys, [](uint64_t key) { return job_by_key.count(key) != 0; });
     for (const uint64_t key : job->keys) job_by_key[key] = job;
     jobs_in_flight.fetch_add(1, std::memory_order_release);
     job_queue.push_back(std::move(job));
-    jobs_cv.notify_one();
+    // (all: the one woken could be a worker past the cap, which leaves the job to the others)
+    if (workers_count() > workers_cap(false)) jobs_cv.notify_all();
+    else jobs_cv.notify_one();
 }
 } // namespace
 
@@ -864,6 +1055,12 @@ void programs_census_log(const char* when) {
          load_default::kLongMs, wait_short_ns.load() / 1e6, struck_last_session.load() ? "yes" : "no",
          n(c.pipes_taken), n(c.units_nothing),
          n(c.units_early), units, ready, loading, alive, n(c.load_pipes_deferred));
+    if (programs_load_away)
+        logf("vk: program loads away from the draws (%s): %lld draws left out while a worker read their program (%lld of the loads "
+             "at create hurried for it, %lld programs queued by a draw); %lld fallback programs' compute pipelines from the caches, "
+             "%lld compiled ahead of their first draw (RX_VK_FALLBACK_AHEAD); %lld loads at create put off, less than %lld MB of "
+             "memory free", when, n(c.away_draws), n(c.away_hurried), n(c.away_asked), n(c.load_fallbacks), n(c.fallbacks_ahead),
+             n(c.load_put_off), (long long)(load_room_bytes() >> 20));
     if (drop_loaded_modules_on())
         logf("vk: program loads at create (%s): %lld shader modules let go once their programs' noted pipelines were built, %lld "
              "programs' modules made again for a new pipeline state (RX_VK_DROP_LOADED_MODULES=0 keeps them)",

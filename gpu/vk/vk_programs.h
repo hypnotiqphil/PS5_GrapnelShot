@@ -34,6 +34,13 @@ void programs_index(std::vector<NoteRef> notes, const std::unordered_set<uint64_
 /// (program_cache_load, shader_mu held) a load queued for that program key is run here if no worker has begun it, or waited for,
 /// and what it read is published before this returns
 void programs_load_wait(uint64_t key);
+/// (ps5, Grapnel Shot Next; RX_VK_LOAD_AWAY, on by default on the console alone) Loads away from the draws: set with the index,
+/// before the first draw. A draw then asks program_on_its_way before program_for: whether its program is still on the disk or being
+/// read, so that the draw is left out (as one whose program is still being translated) while a worker reads it, before the others.
+/// may_leave_out(draw): asked only then; where it says no the draw reads the program itself, as before
+extern bool programs_load_away;
+bool program_on_its_way(const nvn_prog& prog, const uint32_t vattr[16], const uint8_t color_types[8], bool (*may_leave_out)(const void*),
+                        const void* draw);
 
 /// (the life log) a texture upload of over 15 ms on the replay thread: when it began, on the load units' clock, and how many
 /// load jobs were running at its end
@@ -103,6 +110,11 @@ struct ProgramCensus {
     std::atomic<int64_t> load_ns{0}, load_bytes{0};
     std::atomic<int64_t> pipes_taken{0};        // (pipelines made at create that a draw then took)
     std::atomic<int64_t> load_modules_dropped{0};   // (modules let go once a loaded program's noted pipelines were built)
+    std::atomic<int64_t> load_put_off{0};       // (loads at create left to the first draw: too little memory free)
+    std::atomic<int64_t> load_fallbacks{0};     // (mesh fallback programs whose compute pipelines came from the caches at the load)
+    std::atomic<int64_t> fallbacks_ahead{0};    // (... that no cache had, compiled by a load worker before a draw asked)
+    // (program_on_its_way) draws left out while a worker read their program; the loads at create hurried for one, and those it queued
+    std::atomic<int64_t> away_draws{0}, away_hurried{0}, away_asked{0};
 };
 extern ProgramCensus census;
 /// One line of the census (every 600 presents with RX_VK_LOG_PROGRAM_LIFE=1, and when the window closes)

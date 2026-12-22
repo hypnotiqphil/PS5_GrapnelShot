@@ -41,6 +41,12 @@ VkPipeline pipeline_from_caches(const Program& p, const PipeNote& n, bool* cold)
 VkPipeline compute_pipeline_from_caches(const Program& p);
 /// The same for a program read without its code (no module): by its module's identifier. Null: no cache has it
 VkPipeline compute_pipeline_by_module_id(const Program& p, const uint8_t* id, uint32_t size);
+/// A mesh fallback program's compute pipelines the same way, for the loader's program before any draw has it. False: a cache lacks
+/// one (none is kept: its first draw starts their build, as before), or it is no fallback program
+bool fallback_pipelines_from_caches(Program& p);
+/// (a load worker with nothing left to read) Those compiled, for a program no cache had them of: ahead of its first draw, which
+/// otherwise asks for them and is left out until they are made. False: a draw has asked already, or the driver refused them
+bool fallback_pipelines_ahead(Program& p);
 /// A pipeline made ahead of its first draw: the draw's lookup takes it (graphics_pipeline). False: that key has one already,
 /// and pl is destroyed
 bool pipeline_keep_ready(uint64_t key, VkPipeline pl);

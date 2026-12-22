@@ -2452,6 +2452,7 @@ int start(void* hwnd) {
             return 0;
         }
         start_menu_shown();
+        pipeline_cache_play();   // (play begins: with it what the game makes is loaded ahead of its first draw, programs_index)
         return 1;
     }
 #endif

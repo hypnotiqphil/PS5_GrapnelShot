@@ -269,6 +269,8 @@ inline size_t program_cache_drop_modules() { return 0; }
 #endif
 #endif
 
+static bool programs_load_away = false;   // (the loads away from the draws, vk_programs.cpp: tests/test_load_away.py)
+inline bool targets_persistent(const Targets&) { return true; }
 inline int topology_class(VkPrimitiveTopology t) { return t; }
 inline bool pipe_same(uint64_t, uint64_t, int, uint32_t, int, uint32_t, const uint32_t[8], int, const uint32_t[16],
                       const uint32_t[16], uint32_t, const uint64_t[8], uint32_t, uint32_t, uint32_t, uint32_t,
@@ -373,6 +375,10 @@ static bool workers_started = false;
 static inline uint32_t attribute_type_of(uint32_t a) { return a & 0xFFu; }
 static inline std::vector<std::pair<uint64_t, uint64_t>> compute_variants_learned() { return {{0x9999, 7}}; }
 static inline int workers_cap(bool) { return 0; }
+static inline int workers_count() { return 0; }
+static inline bool load_away_wanted() { return false; }
+static inline int64_t load_room_bytes() { return 0; }
+using CompileThread = std::thread;
 static inline void load_worker(int) {}
 struct PipeSource { const char* name() const { return "pipeline caches"; } };
 static inline PipeSource pipeline_source() { return {}; }
