@@ -254,6 +254,10 @@ int hos_cores(void);
    answers 1 when its first attempt found the mutex owned by another thread */
 int hos_guest_mutex_lock(uint64_t guest, uint64_t lr);
 void hos_guest_mutex_unlock(uint64_t guest, uint64_t lr);
+/* (next: HOS_WAIT_LONG_MS) 1 while the long waits' lines of this kind have room this second (hos_thread.c: 0 the host's own waits, 1 events,
+   2 system calls, 3 nn_fs.c's file calls) */
+int hos_wait_long_room(int kind);
+void hos_file_call_note(const char *name, int64_t took_ns, const char *path);   /* (a file call that has ended: logged when it was slow) */
 /* virtual cores (hos_thread.c, HOS_VCORES=1): a guest thread gives its core up for a block (hos_vcore_away: 1 if it
    held one, or ran without one since an escape) and takes one again after it (hos_vcore_back); checkpoints hand it to a
    better waiter that asked */

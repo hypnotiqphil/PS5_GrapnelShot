@@ -1376,8 +1376,7 @@ static int event_wait(Obj *e, int64_t timeout_ns, int try_only) {
                 limit_ns = le ? (int64_t)(atof(le) * 1e6) : 100000000LL;
             }
             const int64_t blocked = hos_now_ns() - block_t0;
-            static volatile long long_logged;
-            if (limit_ns > 0 && blocked >= limit_ns && __atomic_fetch_add(&long_logged, 1, __ATOMIC_RELAXED) < 6000) {
+            if (limit_ns > 0 && blocked >= limit_ns && hos_wait_long_room(1)) {
                 Ctx *gc = hos_ctx();
                 const int64_t ls = __atomic_load_n(&e->last_sig_ns, __ATOMIC_ACQUIRE);
                 char sigtxt[96] = "never signalled";

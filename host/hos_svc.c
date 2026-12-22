@@ -404,7 +404,7 @@ static void a64_svc_impl(Ctx *c, uint32_t imm);
 /* (next: HOS_SVC_LONG_MS=<ms>, default 100, 0 off) every guest SVC that took that long or longer is logged, with the thread, the SVC's
    number, its first arguments as the guest gave them and the caller's LR, for finding what a game thread waits on during a stutter
    (a frame gap of 300, 1000 or 2000 ms with the renderer idle). Waits that block for the game's own reasons are in it as well, an idle
-   worker's among them: read against the "vk: hitch" lines by their time. At most 6000 lines */
+   worker's among them: read against the "vk: hitch" lines by their time. A limited number a second: hos_wait_long_room */
 void a64_svc(Ctx *c, uint32_t imm) {
     static int64_t limit_ns = -1;
     if (limit_ns < 0) {
@@ -420,8 +420,7 @@ void a64_svc(Ctx *c, uint32_t imm) {
     a64_svc_impl(c, imm);
     const int64_t took = hos_now_ns() - t0;
     if (took < limit_ns) return;
-    static volatile long logged;
-    if (__atomic_fetch_add(&logged, 1, __ATOMIC_RELAXED) >= 6000) return;
+    if (!hos_wait_long_room(2)) return;
     char name[64] = "";
     hos_thread_name_copy(hos_self(), name, sizeof name);
     hos_log("svc: %s took %.1f ms: svc %#x (x0 %#llx, x1 %#llx, x2 %#llx, x3 %#llx), lr %#llx, result %#llx", name[0] ? name : "(unnamed)",

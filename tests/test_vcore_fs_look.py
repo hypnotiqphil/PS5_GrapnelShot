@@ -6,7 +6,8 @@ without one after 0.25 s, three times over: freezes of 0.5 and 0.75 s at an auto
 The actual GetEntryType, OpenDirectory, ReadDirectory, GetDirectoryEntryCount, CloseDirectory, save_path_call and RenameFile are
 compiled with stand-ins that record whether the thread holds its core in each host call:
 
-- the host's file and folder calls run without the core, and it is held again on every way out, taken once;
+- the host's file and folder calls run without the core, host_path for a save's path among them (its checks look at the disk: root,
+  folders and file), and it is held again on every way out, taken once;
 - no thread waits for a core with the folders' lock or the saves' lock held;
 - a thread that holds no core takes none;
 - a look into the RomFS (its index is in memory) keeps the core;
@@ -87,9 +88,20 @@ static HANDLE FindFirstFileA(const char *p, WIN32_FIND_DATAA *fd) {
 static int FindNextFileA(HANDLE h, WIN32_FIND_DATAA *fd) { (void)h; look(); if (++at_entry >= entries) return 0; entry(fd); return 1; }
 static int FindClose(HANDLE h) { (void)h; look(); return 1; }
 static int MoveFileExA(const char *a, const char *b, DWORD f) { (void)a, (void)b, (void)f; look(); return 1; }
-/* the mounts: "rom:" the RomFS, "savt:" written in place, "save:" staged, "none:" unknown */
+/* the mounts: "rom:" the RomFS, "savt:" written in place, "save:" staged, "none:" unknown; "modded" is a mod's file in the RomFS's place */
+static SRWLOCK mount_lock;
+typedef struct { char name[32]; char root[HOS_FS_PATH]; int writable; } Mount;
+static Mount mounts[16] = {{"rom", "rom:", 0}, {"savt", "savt:", 1}, {"save", "save:", 1}};
+static int nmounts = 3;
+static int index_open;
+static void *hos_romfs_index = &index_open;
+static const char *hos_romfs_dir = "rom:";
+static void AcquireSRWLockShared(SRWLOCK *l) { (void)l; locked++; }
+static void ReleaseSRWLockShared(SRWLOCK *l) { (void)l; locked--; }
+static int path_looks, path_looks_held;   /* (host_path's own looks at the disk: a save's path) */
 static int host_path(const char *g, char *out, size_t cap, int *writable) {
-    snprintf(out, cap, "%%s", g);
+    if (!strncmp(g, "save:", 5)) path_looks++, path_looks_held += held;
+    snprintf(out, cap, "%%s%%s", strstr(g, "modded") ? "mods/" : "", g);
     if (writable) *writable = strncmp(g, "rom:", 4) != 0;
     return !strncmp(g, "none:", 5) ? 0 : !strncmp(g, "save:", 5) ? 2 : 1;
 }
@@ -139,8 +151,9 @@ static uint64_t call(void (*fn)(Ctx *), int core, uint64_t a, uint64_t b, uint64
     Ctx c;
     memset(&c, 0, sizeof c);
     c.x[0] = a, c.x[1] = b, c.x[2] = d, c.x[3] = e;
-    held = core, takes = looks = looks_held = core_awaited_locked = 0;
+    held = core, takes = looks = looks_held = core_awaited_locked = path_looks_held = 0;
     fn(&c);
+    check(path_looks_held == 0, "a save's path is checked on the disk with the core held");
     check(locked == 0, "a lock is still held after the call");
     check(!core_awaited_locked, "a core is waited for with a lock held");
     check(held == core, core ? "the core is not held again after the call" : "a thread that held no core took one");
@@ -159,6 +172,8 @@ int main(void) {
         attributes = FILE_ATTRIBUTE_NORMAL;
         r = call(imp__ZN2nn2fs12GetEntryTypeEPNS0_18DirectoryEntryTypeEPKc, core, P(&kind), P("rom:/UI"), 0, 0);
         check(r == 0 && kind == 0 && looks == 0 && takes == 0, "GetEntryType in the RomFS keeps the core");
+        r = call(imp__ZN2nn2fs12GetEntryTypeEPNS0_18DirectoryEntryTypeEPKc, core, P(&kind), P("rom:/modded.bin"), 0, 0);
+        check(r == 0 && kind == 1 && looks == 1 && looks_held == 0, "GetEntryType of a mod's file in the RomFS's place looks without the core");
         r = call(imp__ZN2nn2fs12GetEntryTypeEPNS0_18DirectoryEntryTypeEPKc, core, P(&kind), P("none:/x"), 0, 0);
         check(r == R_PATH_NOT_FOUND && looks == 0, "GetEntryType on an unknown mount");
 
@@ -189,6 +204,7 @@ int main(void) {
         r = call(path_call, core, P("rom:/x"), 0, 0, 0);
         check(r == R_PATH_NOT_FOUND && looks == 0, "no file is made in the RomFS");
     }
+    check(path_looks > 0, "no save's path was checked");
     if (!bad) puts("ok");
     return bad;
 }
@@ -202,6 +218,7 @@ def main():
     a = p.parse_args()
     c = a.source.read_text(encoding="utf-8")
     cut = "\n".join([
+        block(c, "static int on_disk(const char *guest) {") if "static int on_disk(" in c else "",
         block(c, "HLE(_ZN2nn2fs12GetEntryTypeEPNS0_18DirectoryEntryTypeEPKc) {"),
         block(c, "static void add_extra(void *arg, const char *name, int is_dir, uint64_t size) {"),
         block(c, "HLE(_ZN2nn2fs13OpenDirectoryEPNS0_15DirectoryHandleEPKci) {"),

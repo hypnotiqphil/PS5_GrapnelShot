@@ -2267,7 +2267,21 @@ static void wake_word(volatile uint32_t *word, int all) { hos_posix_wake_atomic3
 #endif
 /* (next: HOS_WAIT_LONG_MS=<ms>, default 100, 0 off) a wait of the host's own, on a word or a condition variable, that lasted that long or
    longer: the thread, which wait, what it was asked (ms, the word's address) and how long it took. Idle workers' waits are in it as well:
-   read against the "vk: hitch" lines by time and by thread. At most 12000 lines */
+   read against the "vk: hitch" lines by time and by thread. At most HOS_WAIT_LONG_LINES (default 150) lines a second of each
+   kind: a limit for the whole run (12000 lines) was used up after ten minutes, and the freezes after that had no waits in the log */
+int hos_wait_long_room(int kind) {
+    static int per_s = -1;
+    if (per_s < 0) {
+        const char *e = getenv("HOS_WAIT_LONG_LINES");
+        per_s = e ? atoi(e) : 150;
+    }
+    static volatile int64_t second[4];
+    static volatile long said[4];
+    const int64_t s = hos_now_ns() / 1000000000;
+    /* (two threads at a second's change: a few lines more or less, which is all right) */
+    if (__atomic_exchange_n(&second[kind], s, __ATOMIC_RELAXED) != s) __atomic_store_n(&said[kind], 0, __ATOMIC_RELAXED);
+    return __atomic_fetch_add(&said[kind], 1, __ATOMIC_RELAXED) < per_s;
+}
 void hos_wait_long_note(const char *what, int64_t took_ns, uint64_t ask_ms, uint64_t where) {
     static int64_t limit_ns = -1;
     if (limit_ns < 0) {
@@ -2275,12 +2289,24 @@ void hos_wait_long_note(const char *what, int64_t took_ns, uint64_t ask_ms, uint
         limit_ns = e ? (int64_t)(atof(e) * 1e6) : 100000000LL;
     }
     if (limit_ns <= 0 || took_ns < limit_ns) return;
-    static volatile long logged;
-    if (__atomic_fetch_add(&logged, 1, __ATOMIC_RELAXED) >= 12000) return;
+    if (!hos_wait_long_room(0)) return;
     char name[64] = "";
     if (hos_self()) hos_thread_name_copy(hos_self(), name, sizeof name);   /* (a host thread of its own has none) */
     hos_log("wait: %s took %.1f ms in %s (asked %llu ms, at %#llx)", name[0] ? name : "(unnamed)", took_ns / 1e6, what,
             (unsigned long long)ask_ms, (unsigned long long)where);
+}
+/* (next: HOS_WAIT_LONG_MS too) the same for a file call of the game (nn_fs.c): its thread, its name and the last path it was at */
+void hos_file_call_note(const char *name, int64_t took_ns, const char *path) {
+    static int64_t limit_ns = -1;
+    if (limit_ns < 0) {
+        const char *e = getenv("HOS_WAIT_LONG_MS");
+        limit_ns = e ? (int64_t)(atof(e) * 1e6) : 100000000LL;
+    }
+    if (limit_ns <= 0 || took_ns < limit_ns || !hos_wait_long_room(3)) return;
+    if (!strncmp(name, "_ZN2nn2fs", 9)) for (name += 9; *name >= '0' && *name <= '9'; name++) {}   /* (without its mangled head) */
+    char who[64] = "(host thread)";
+    if (hos_self()) hos_thread_name_copy(hos_self(), who, sizeof who);
+    hos_log("fs: slow: %s: %.18s took %.1f ms (%s)", who, name, took_ns / 1e6, path);
 }
 void hos_wait_on(volatile uint32_t *word, uint32_t expected, uint32_t ms) {
     const int64_t t0 = hos_now_ns();

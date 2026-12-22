@@ -23,6 +23,26 @@
 #endif
 #include "../game/game.h"   /* (the game's hooks this file calls) */
 
+/* (Grapnel Shot Next) each file call of the game is timed, and the last path it was at kept for the line of a slow one
+   (hos_thread.c hos_file_call_note): on the PS5 a freeze of the picture is most often one of these */
+static _Thread_local char fs_at[96];
+static void fs_now_at(const char *path) { snprintf(fs_at, sizeof fs_at, "%.95s", path); }
+#undef HLE
+#define HLE(sym) \
+    static void fs_##sym(Ctx *c __attribute__((unused))); \
+    static void hle_##sym(Ctx *c) { \
+        const int64_t began = hos_now_ns(); \
+        fs_at[0] = 0; \
+        fs_##sym(c); \
+        hos_file_call_note(#sym, hos_now_ns() - began, fs_at); \
+    } \
+    void imp_##sym(Ctx *c) { \
+        static HleCount h = {.name = #sym}; \
+        if (hos_hle_stats) hos_hle_counted(&h, hle_##sym, c); \
+        else hle_##sym(c); \
+    } \
+    static void fs_##sym(Ctx *c __attribute__((unused)))
+
 /* (longshot) A game folder whose deepest file passes 260 characters (MAX_PATH: "E:\Games\...\romfs\Event\EventSetting\
    Ev..." at 262) is read too. The host paths here are up to HOS_FS_PATH bytes, and on Windows each file call goes through
    its wide function: the path converted from the game's UTF-8 strings and, when it is
@@ -251,28 +271,49 @@ static int save_guard(const char *root, const char *rel);
 static int host_path(const char *guest_mem, char *out, size_t cap, int *writable) {
     /* (longshot) one copy of the path, read once: another guest thread may change guest memory between the check and
        the use */
-    char guest[FS_PATH_MAX];
+    char guest[FS_PATH_MAX], root[HOS_FS_PATH];
     if ((size_t)snprintf(guest, sizeof guest, "%s", guest_mem) >= sizeof guest) return 0;
+    fs_now_at(guest);
     const char *colon = strchr(guest, ':');
     if (!colon) return 0;
     size_t n = (size_t)(colon - guest);
-    int ok = 0;
+    int found = 0, may_write = 0, staged = 0;
     AcquireSRWLockShared(&mount_lock);
     for (int i = 0; i < nmounts; i++) {
         if (strlen(mounts[i].name) == n && !strncmp(mounts[i].name, guest, n)) {
-            const char *rest = colon + 1;
-            while (*rest == '/') rest++;
-            if (!guest_path_ok(rest) || (mounts[i].save && !save_guard(mounts[i].root, rest))) break;
-            if (mounts[i].writable || !hos_mods_romfs(rest, out, cap))
-                if ((size_t)snprintf(out, cap, "%s/%s", mounts[i].root, rest) >= cap) break;   /* (cut short: not this path) */
-            if (writable) *writable = mounts[i].writable;
-            ok = mounts[i].save ? 2 : 1;
+            snprintf(root, sizeof root, "%s", mounts[i].root);
+            found = 1, may_write = mounts[i].writable, staged = mounts[i].save != NULL;
             break;
         }
     }
     ReleaseSRWLockShared(&mount_lock);
-    for (char *p = out; ok && *p; p++) if (*p == '/') *p = '\\';
-    return ok;
+    if (!found) return 0;
+    /* (Grapnel Shot Next: the rest without the lock) A save's path is checked on the disk (save_guard), and on the PS5 a look there can take
+       a second while a save is being written: a mount made or let go meanwhile waited for it, with every open after that one */
+    const char *rest = colon + 1;
+    while (*rest == '/') rest++;
+    if (!guest_path_ok(rest) || (staged && !save_guard(root, rest))) return 0;
+    if (may_write || !hos_mods_romfs(rest, out, cap))
+        if ((size_t)snprintf(out, cap, "%s/%s", root, rest) >= cap) return 0;   /* (cut short: not this path) */
+    if (writable) *writable = may_write;
+    for (char *p = out; *p; p++) if (*p == '/') *p = '\\';
+    return staged ? 2 : 1;
+}
+/* (Grapnel Shot Next) 0 when a look at this path ends in the RomFS's index, which is in memory; 1 when it may reach the disk, and the
+   virtual core is to be given up for it, from before host_path on */
+static int on_disk(const char *guest) {
+    const char *colon = strchr(guest, ':');
+    if (!colon || !hos_romfs_index || !hos_romfs_dir) return 1;
+    const size_t n = (size_t)(colon - guest);
+    int disk = 1;
+    AcquireSRWLockShared(&mount_lock);
+    for (int i = 0; i < nmounts; i++)
+        if (strlen(mounts[i].name) == n && !strncmp(mounts[i].name, guest, n)) {
+            disk = mounts[i].writable || strcmp(mounts[i].root, hos_romfs_dir);
+            break;
+        }
+    ReleaseSRWLockShared(&mount_lock);
+    return disk;
 }
 
 /* For other OS layer parts that open game files themselves (videos): "mount:/a/b" -> host path, 0 if unknown. */
@@ -303,11 +344,10 @@ typedef struct {
     ExtraEntry *extras; int nextras, extra_pos;
     Save *save; char relative[HOS_FS_PATH]; int written;
     HosRomfsFile *rom;   /* (longshot: a file of the RomFS, read through romfs.h; h is none) */
+    int calls, closing;   /* (under handle_lock: the host calls on it now, and its CloseFile has begun) */
 } Handle;
 static Handle *handles[4096];
 static SRWLOCK handle_lock = SRWLOCK_INIT;
-/* Protect file handle lifetime across lookup and the complete host operation. */
-static SRWLOCK file_call_lock = SRWLOCK_INIT;
 
 static uint64_t new_handle(Handle *h) {
     AcquireSRWLockExclusive(&handle_lock);
@@ -326,6 +366,39 @@ static void free_handle(uint64_t id) {
     AcquireSRWLockExclusive(&handle_lock);
     if (id && id <= 4096) handles[id - 1] = NULL;
     ReleaseSRWLockExclusive(&handle_lock);
+}
+/* (Grapnel Shot Next) A file's handle lives as long as a host call on it runs: a CloseFile on another thread waits for the calls on that
+   file, and on that file alone. (One lock for all files did this before, held by each close to its end. The close of a file just
+   written comes back on the PS5's disk tick, up to 0.96 s: every other thread's read of any file waited for it, and a close of
+   any file waited for the slowest read or write running) */
+static CONDITION_VARIABLE handle_done = CONDITION_VARIABLE_INIT;
+static Handle *hold_handle(Ctx *c, uint64_t id) {
+    AcquireSRWLockExclusive(&handle_lock);
+    Handle *h = id && id <= 4096 ? handles[id - 1] : NULL;
+    if (h && h->closing) h = NULL;
+    if (h) h->calls++;
+    ReleaseSRWLockExclusive(&handle_lock);
+    if (!h) hos_fatal(c, "fs: bad handle %#llx", (unsigned long long)id);
+    fs_now_at(h->path);
+    return h;
+}
+static void let_handle(Handle *h) {
+    AcquireSRWLockExclusive(&handle_lock);
+    const int last = !--h->calls && h->closing;   /* (h may be gone once the lock is let go) */
+    ReleaseSRWLockExclusive(&handle_lock);
+    if (last) WakeAllConditionVariable(&handle_done);
+}
+/* (for a CloseFile: no other call on the file is running, and none comes after) */
+static Handle *closing_handle(Ctx *c, uint64_t id) {
+    AcquireSRWLockExclusive(&handle_lock);
+    Handle *h = id && id <= 4096 ? handles[id - 1] : NULL;
+    if (h && h->closing) h = NULL;
+    if (h) h->closing = 1;
+    while (h && h->calls) SleepConditionVariableSRW(&handle_done, &handle_lock, INFINITE, 0);
+    ReleaseSRWLockExclusive(&handle_lock);
+    if (!h) hos_fatal(c, "fs: bad handle %#llx", (unsigned long long)id);
+    fs_now_at(h->path);
+    return h;
 }
 
 /* (longshot) Which of the game's saves are on the disk, for the power menu's Save (host-sys files::save_progress).
@@ -1029,6 +1102,7 @@ void hos_saves_profile(const char *folder) {
 static int user_mount(const char *name, const char *sub) {
     char root[HOS_FS_PATH];
     const int is_save = !strncmp(sub, "save\\", 5);
+    const int away = hos_vcore_away();
     if (is_save) AcquireSRWLockExclusive(&save_lock);
     snprintf(root, sizeof root, "%s\\%s", is_save ? hos_saves_root() : hos_user_dir, sub);
     make_dirs(root);
@@ -1040,6 +1114,7 @@ static int user_mount(const char *name, const char *sub) {
         ReleaseSRWLockExclusive(&mount_lock);
     }
     if (is_save) ReleaseSRWLockExclusive(&save_lock);
+    if (away) hos_vcore_back();
     return ok;
 }
 
@@ -1170,7 +1245,10 @@ HLE(_ZN2nn2fs18IsSaveDataExistingENS_13ApplicationIdERKNS_7account3UidE) {
     char root[HOS_FS_PATH];
     snprintf(root, sizeof root, "%s\\save\\%016llx%016llx", hos_saves_root(), (unsigned long long)G64(ARG(1) + 8),
              (unsigned long long)G64(ARG(1)));
-    RET(GetFileAttributesA(root) != INVALID_FILE_ATTRIBUTES);
+    const int away = hos_vcore_away();
+    const DWORD at = GetFileAttributesA(root);
+    if (away) hos_vcore_back();
+    RET(at != INVALID_FILE_ATTRIBUTES);
 }
 /* MountSaveData(char const*, account::Uid const&) */
 HLE(_ZN2nn2fs13MountSaveDataEPKcRKNS_7account3UidE) {
@@ -1389,15 +1467,12 @@ HLE(_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci) {
 typedef void (*SaveHandleFn)(Ctx *c, Handle *fh);
 static void save_handle_call(Ctx *c, SaveHandleFn fn, int closing) {
     const int away = hos_vcore_away();
-    if (closing) AcquireSRWLockExclusive(&file_call_lock);
-    else AcquireSRWLockShared(&file_call_lock);
-    Handle *fh = get_handle(c, ARG(0));
+    Handle *fh = closing ? closing_handle(c, ARG(0)) : hold_handle(c, ARG(0));
     const int saving = fh->save != NULL;
     if (saving) AcquireSRWLockExclusive(&save_lock);
-    fn(c, fh);
+    fn(c, fh);   /* (a close frees it) */
     if (saving) ReleaseSRWLockExclusive(&save_lock);
-    if (closing) ReleaseSRWLockExclusive(&file_call_lock);
-    else ReleaseSRWLockShared(&file_call_lock);
+    if (!closing) let_handle(fh);
     if (away) hos_vcore_back();
 }
 
@@ -1406,10 +1481,10 @@ typedef void (*SavePathFn)(Ctx *c, const char *path, Save *save, const char *rel
 static void save_path_call(Ctx *c, SavePathFn fn) {
     char path[HOS_FS_PATH], relative[HOS_FS_PATH], checked[HOS_FS_PATH];
     int writable = 0;
+    const int away = hos_vcore_away();   /* (before host_path, which looks at the disk for a save's path, and for what is written in place too) */
     const int resolved = host_path(gstr(ARG(0)), path, sizeof path, &writable);
-    if (!resolved || !writable) { RET(R_PATH_NOT_FOUND); return; }
+    if (!resolved || !writable) { if (away) hos_vcore_back(); RET(R_PATH_NOT_FOUND); return; }
     Save *save = resolved == 2 ? save_for_path(path, relative) : NULL;
-    const int away = hos_vcore_away();   /* (in place too: the temporary storage is on the same disk) */
     if (save) AcquireSRWLockExclusive(&save_lock);
     if (save && (!save_relative(relative) || !save_path(checked, save->work, relative))) RET(R_PATH_NOT_FOUND);
     else fn(c, path, save, relative);
@@ -1422,8 +1497,7 @@ static uint64_t read_at(Ctx *c, uint64_t id, int64_t off, uint64_t buf, uint64_t
     uint64_t done = 0;
     if (!hos_guest_range(buf, size)) return 0;   /* (longshot: the file's bytes go into guest memory only) */
     const int away = hos_vcore_away();
-    AcquireSRWLockShared(&file_call_lock);
-    Handle *fh = get_handle(c, id);
+    Handle *fh = hold_handle(c, id);
     static int64_t delay_ns = -1, delay_after_ns;   /* HOS_FS_DELAY_MS=<ms>[,<after s>] (experiment): slower reads */
     if (delay_ns < 0) {
         const char *e = getenv("HOS_FS_DELAY_MS");
@@ -1441,7 +1515,7 @@ static uint64_t read_at(Ctx *c, uint64_t id, int64_t off, uint64_t buf, uint64_t
        committed for it first, or the read fails with ERROR_NOACCESS. Refused (the commit limit, logged with the out-of-memory
        notice): nothing is read, and the caller reports an error rather than a short read) */
     if (size && !hos_commit(buf, size)) {
-        ReleaseSRWLockShared(&file_call_lock);
+        let_handle(fh);
         if (away) hos_vcore_back();
         *oom = 1;
         return 0;
@@ -1474,7 +1548,7 @@ static uint64_t read_at(Ctx *c, uint64_t id, int64_t off, uint64_t buf, uint64_t
             hos_log("fs: read into watched memory: %s at %lld, %llu bytes to %#llx", fh->path, (long long)off,
                     (unsigned long long)done, (unsigned long long)buf);
     }
-    ReleaseSRWLockShared(&file_call_lock);
+    let_handle(fh);
     if (away) hos_vcore_back();
     return done;
 }
@@ -1500,11 +1574,10 @@ HLE(_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvmRKNS0_10ReadOptionE) {
 HLE(_ZN2nn2fs11GetFileSizeEPlNS0_10FileHandleE) {
     LARGE_INTEGER sz = {0};   /* (longshot: a folder's handle has no size: 0, not the host stack's bytes) */
     const int away = hos_vcore_away();
-    AcquireSRWLockShared(&file_call_lock);
-    Handle *sized = get_handle(c, ARG(1));
+    Handle *sized = hold_handle(c, ARG(1));
     if (sized->rom) sz.QuadPart = (int64_t)hos_romfs_file_size(sized->rom);
     else GetFileSizeEx(sized->h, &sz);
-    ReleaseSRWLockShared(&file_call_lock);
+    let_handle(sized);
     if (away) hos_vcore_back();
     G64(ARG(0)) = (uint64_t)sz.QuadPart;
     RET(0);
@@ -1724,13 +1797,13 @@ static void fs_rename_file(Ctx *c, const char *a, const char *b, Save *sa, Save 
 HLE(_ZN2nn2fs10RenameFileEPKcS2_) {
     char a[HOS_FS_PATH], b[HOS_FS_PATH], ra[HOS_FS_PATH], rb[HOS_FS_PATH], checked[HOS_FS_PATH];
     int w1 = 0, w2 = 0;
+    const int away = hos_vcore_away();
     const int r1 = host_path(gstr(ARG(0)), a, sizeof a, &w1);
-    if (!r1 || !w1) { RET(R_PATH_NOT_FOUND); return; }
+    if (!r1 || !w1) { if (away) hos_vcore_back(); RET(R_PATH_NOT_FOUND); return; }
     const int r2 = host_path(gstr(ARG(1)), b, sizeof b, &w2);
-    if (!r2 || !w2) { RET(R_PATH_NOT_FOUND); return; }
+    if (!r2 || !w2) { if (away) hos_vcore_back(); RET(R_PATH_NOT_FOUND); return; }
     Save *sa = r1 == 2 ? save_for_path(a, ra) : NULL, *sb = r2 == 2 ? save_for_path(b, rb) : NULL;
     const int saving = sa || sb;
-    const int away = hos_vcore_away();
     if (saving) AcquireSRWLockExclusive(&save_lock);
     if ((saving && sa != sb) || (sa && (!save_relative(ra) || !save_path(checked, sa->work, ra))) ||
         (sb && (!save_relative(rb) || !save_path(checked, sb->work, rb)))) RET(R_PATH_NOT_FOUND);
@@ -1743,15 +1816,15 @@ static void count_extra(void *arg, const char *name, int is_dir, uint64_t size) 
 static const char *rom_rel(const char *guest) {   /* the path inside the RomFS mount, or NULL */
     const char *colon = strchr(guest, ':');
     if (!colon || !hos_romfs_dir) return NULL;
-    char root[HOS_FS_PATH];
-    if (!host_path(guest, root, sizeof root, NULL)) return NULL;
     AcquireSRWLockShared(&mount_lock);
     int rom = 0;
     for (int i = 0; i < nmounts; i++)
         if (strlen(mounts[i].name) == (size_t)(colon - guest) && !strncmp(mounts[i].name, guest, (size_t)(colon - guest)))
             rom = !mounts[i].writable && !strcmp(mounts[i].root, hos_romfs_dir);
     ReleaseSRWLockShared(&mount_lock);
-    if (!rom) return NULL;
+    if (!rom) return NULL;   /* (before the path's checks: a save's look at the disk) */
+    char root[HOS_FS_PATH];
+    if (!host_path(guest, root, sizeof root, NULL)) return NULL;
     const char *rest = colon + 1;
     while (*rest == '/') rest++;
     return rest;
@@ -1766,18 +1839,19 @@ static int is_mod_dir(const char *guest) {
 /* GetEntryType(DirectoryEntryType*, char const*): 0 directory, 1 file */
 HLE(_ZN2nn2fs12GetEntryTypeEPNS0_18DirectoryEntryTypeEPKc) {
     char path[HOS_FS_PATH];
-    if (!host_path(gstr(ARG(1)), path, sizeof path, NULL)) { RET(R_PATH_NOT_FOUND); return; }
     /* (Grapnel Shot Next) the virtual core given up while the host looks at a file or a folder, here and in the directory calls
        below, as every other file call does. The PS5 answers for a save it is writing only on its disk's ~0.96 s tick: the autosave's
        thread, which asks between its writes, kept the others off its core meanwhile, until they went on without one (0.25 s
        each time; freezes of 0.5 and 0.75 s at an autosave, 22/12/2026) */
+    int away = on_disk(gstr(ARG(1))) ? hos_vcore_away() : 0;
+    if (!host_path(gstr(ARG(1)), path, sizeof path, NULL)) { if (away) hos_vcore_back(); RET(R_PATH_NOT_FOUND); return; }
     const int in_romfs = romfs_rel(path) ? hos_romfs_stat(romfs_rel(path), NULL) : -1;
-    const int away = in_romfs < 0 ? hos_vcore_away() : 0;
+    if (in_romfs < 0 && !away) away = hos_vcore_away();   /* (a mod's file in the RomFS's place: on the disk) */
     hos_blank_cached_icon(gstr(ARG(1)), path);
     DWORD at = in_romfs < 0 ? GetFileAttributesA(path)
                : in_romfs == 1 ? FILE_ATTRIBUTE_NORMAL : in_romfs == 2 ? FILE_ATTRIBUTE_DIRECTORY : INVALID_FILE_ATTRIBUTES;
-    if (away) hos_vcore_back();
     if (at == INVALID_FILE_ATTRIBUTES && is_mod_dir(gstr(ARG(1)))) at = FILE_ATTRIBUTE_DIRECTORY;   /* (only in mods) */
+    if (away) hos_vcore_back();
     if (fs_trace())
         hos_log("fs: GetEntryType(%s): %s", gstr(ARG(1)), at == INVALID_FILE_ATTRIBUTES ? "not found"
                 : (at & FILE_ATTRIBUTE_DIRECTORY) ? "directory" : "file");
@@ -1796,7 +1870,8 @@ static void add_extra(void *arg, const char *name, int is_dir, uint64_t size) {
 }
 HLE(_ZN2nn2fs13OpenDirectoryEPNS0_15DirectoryHandleEPKci) {
     char path[HOS_FS_PATH], pat[HOS_FS_PATH];
-    if (!host_path(gstr(ARG(1)), path, sizeof path, NULL)) { RET(R_PATH_NOT_FOUND); return; }
+    int away = on_disk(gstr(ARG(1))) ? hos_vcore_away() : 0;   /* (given back once the folder is open, below) */
+    if (!host_path(gstr(ARG(1)), path, sizeof path, NULL)) { if (away) hos_vcore_back(); RET(R_PATH_NOT_FOUND); return; }
     snprintf(pat, sizeof pat, "%s\\*", path);
     Handle *dh = (Handle *)calloc(1, sizeof *dh);
     dh->is_dir = (int)ARG(2);   /* mode: 1 directories, 2 files, 3 both */
@@ -1806,11 +1881,11 @@ HLE(_ZN2nn2fs13OpenDirectoryEPNS0_15DirectoryHandleEPKci) {
         dh->find = INVALID_HANDLE_VALUE, dh->find_done = 1, dh->path[0] = 0;
         if (hos_romfs_list(in_romfs, add_extra, dh) >= 0) dh->find = NULL;
     } else {
-        const int away = hos_vcore_away();
+        if (!away) away = hos_vcore_away();   /* (a mod's folder in the RomFS's place) */
         dh->find = FindFirstFileA(pat, &dh->fd);
-        if (away) hos_vcore_back();
         if (dh->find == INVALID_HANDLE_VALUE) dh->find_done = 1;
     }
+    if (away) hos_vcore_back();
     if (rom_rel(gstr(ARG(1)))) hos_mods_dir_extras(rom_rel(gstr(ARG(1))), 0, add_extra, dh);
     if (fs_trace())
         hos_log("fs: OpenDirectory(%s, mode %d)%s, %d entries from mods", gstr(ARG(1)), (int)ARG(2),
