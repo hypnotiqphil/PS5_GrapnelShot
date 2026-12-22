@@ -528,7 +528,13 @@ impl Services {
         let has = f.checked || f.granted || f.give || f.held;
         let watch = (read || grant) && has;
         let disk = std::sync::Arc::clone(&self.disk);
-        self.items.get_mut().frames += 1;
+        let it = self.items.get_mut();
+        it.frames += 1;
+        if it.frames == 1 && it.path.is_some() {
+            // (the file read as the game starts: at the first save into another slot, where it was read before, the PS5's
+            // disk is busy with that save, and the main thread stood here until it was done)
+            it.load(disk.as_ref());
+        }
         // (what became of the slots: followed whether or not a mod grants now, as the file holds their grants)
         let changes = self.storage.get_mut().take_slot_changes(main);
         if !changes.is_empty() {

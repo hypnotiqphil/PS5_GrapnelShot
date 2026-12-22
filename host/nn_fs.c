@@ -1079,6 +1079,20 @@ int hos_fs_save_root(char *out, size_t cap) {
     return have;
 }
 void hos_fs_save_end(void) { ReleaseSRWLockShared(&save_lock); }
+/* (Grapnel Shot Next) the same folder for who only asks whose saves are played: from what is mounted, with no look at the disk and no wait for a
+   save being written. The mods' stores ask some twenty times in the frame after a save, on the game's main thread; on the PS5 the look above for the
+   journal just taken away stood there until the disk's next tick, and the picture with it: 0.95 s, some of the saves (runs of 22/12/2026) */
+int hos_fs_save_folder(char *out, size_t cap) {
+    AcquireSRWLockShared(&mount_lock);
+    const Save *s = saves;
+    while (s && strcmp(s->committed, save_root)) s = s->next;
+    int have = s && !s->direct && strlen(save_root) < cap;
+    for (int i = 0; have && i < nmounts; i++)
+        if (mounts[i].writable && !mounts[i].save && !strcmp(mounts[i].root, save_root)) have = 0;
+    if (have) snprintf(out, cap, "%s", save_root);
+    ReleaseSRWLockShared(&mount_lock);
+    return have;
+}
 
 /* (longshot, game_host.h) A mod's save profile (game/crates/api's profiles: a mod with "saves": "separate", or one that
    adds flags to the game's save): its folder, <saves>/save/.profiles/<name> (inside the save folder the sandbox already

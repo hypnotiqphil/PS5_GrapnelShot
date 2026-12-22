@@ -86,6 +86,26 @@ pub fn save_root() -> Option<String> {
     }
 }
 
+/// The save folder's host path (`/` separators) for who asks whose saves are played, `None` before the game mounted it:
+/// nothing is held and the disk is not looked at, so any thread may ask at any time.
+#[must_use]
+pub fn save_folder() -> Option<String> {
+    #[cfg(not(feature = "fake"))]
+    {
+        let mut buf = vec![0 as core::ffi::c_char; 4096];
+        // SAFETY: buf is writable for its length.
+        if unsafe { crate::ffi::hos_fs_save_folder(buf.as_mut_ptr(), buf.len()) } == 0 {
+            return None;
+        }
+        // SAFETY: the host wrote a NUL-terminated path into buf.
+        Some(unsafe { core::ffi::CStr::from_ptr(buf.as_ptr()) }.to_string_lossy().replace('\\', "/"))
+    }
+    #[cfg(feature = "fake")]
+    {
+        None
+    }
+}
+
 /// The game's saves by number, one for each `progress.sav` opened for writing.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SaveProgress {

@@ -197,6 +197,9 @@ unsafe extern "C" {
     pub fn hos_fs_save_root(out: *mut c_char, cap: usize) -> c_int;
     /// host/nn_fs.c: lets go of what `hos_fs_save_root` held.
     pub fn hos_fs_save_end();
+    /// host/nn_fs.c: the save folder's host path into `out`, nothing held and the disk not looked at: 1, or 0 before the
+    /// game mounted it. For who asks whose saves are played, not for reading them.
+    pub fn hos_fs_save_folder(out: *mut c_char, cap: usize) -> c_int;
     /// host/nn_fs.c: the game's saves by number, one for each progress.sav opened for writing: the latest opened, the latest
     /// committed with its caption (0 none), and when that was (hos_now_ns).
     pub fn hos_fs_save_progress(begun: *mut u32, done: *mut u32, done_ns: *mut i64);

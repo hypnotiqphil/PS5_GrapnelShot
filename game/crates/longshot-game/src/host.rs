@@ -83,10 +83,12 @@ pub fn zs_read_file(path: &Path, limit: usize) -> Option<Vec<u8>> {
     host_sys::files::zs_read(path, limit)
 }
 
-/// The save folder's last part (the user id), `None` before the game mounted its saves (storage's `save_user`).
+/// The save folder's last part (the user id), `None` before the game mounted its saves (storage's `save_user`). Asked for
+/// each mod's store in the frame after a save, on the game's main thread: never a look at the disk
+/// ([`host_sys::files::save_folder`]).
 #[must_use]
 pub fn save_user() -> Option<String> {
-    host_sys::files::save_root().and_then(|root| last_part(&root))
+    host_sys::files::save_folder().and_then(|root| last_part(&root))
 }
 
 /// A path's last part, its trailing slashes dropped.

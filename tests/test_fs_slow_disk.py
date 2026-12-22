@@ -6,6 +6,8 @@ in one thread while another uses other files. On the PS5 what touches a file bei
 - the same file read and closed at once: the close waits for the read, which gets all its bytes;
 - a look at a save's path that is slow (host_path's checks of it): another thread mounts a storage, opens a file and lets the storage
   go at once (the mounts' lock was held through those checks);
+- whose saves are played (hos_fs_save_folder: the mods' stores ask some twenty times in the frame after a save, on the game's main
+  thread): answered at once while a save is being written, and with no look at the disk at all;
 - many threads opening, reading and closing at once: every read right, no handle lost;
 - a slow call is told to hos_file_call_note with its name, its time and its path, and a quick one with its own.
 
@@ -149,6 +151,26 @@ def cases(lib, tmp):
     _, t = beside(3, lib, slow_look, mounts)
     check(t < QUICK, "a mount and an open waited %.0f ms for the checks of a save's path" % (t * 1000))
     check(got["look"] == (0, 1) and got["r"] == b"\4" * 512, "what the look and the open found: %s" % (got["look"],))
+
+    folder, root = lib.hos_fs_save_folder, lib.hos_fs_save_root
+    for f in (folder, root):
+        f.argtypes, f.restype = [ctypes.c_char_p, ctypes.c_size_t], ctypes.c_int
+    out = ctypes.create_string_buffer(1024)
+
+    def who(f):
+        lib.test_slow(3, SLOW)   # (a look at the disk from here would be slow too)
+        out.value = b""
+        got["who"] = (f(out, 1024), out.value.decode().replace("\\", "/"))
+        lib.test_slow(0, 0.0)
+
+    for f, may_wait in ((folder, False), (root, True)):
+        fs.replace("option.sav", b"y" * 65)
+        _, t = beside(3, lib, lambda: got.update(c=fs.commit()), lambda: who(f))
+        if may_wait:
+            lib.hos_fs_save_end()   # (the one that holds the folder: it waits for the save and looks for its journal)
+        check((t >= QUICK) == may_wait, "whose saves are played: %.0f ms beside a save being written" % (t * 1000))
+        check(got["c"] == 0 and got["who"] == (1, str(fs.c)), "the save, and whose it is: %s" % ((got["c"], got["who"]),))
+    check((fs.c / "option.sav").read_bytes() == b"y" * 65, "the save written meanwhile")
 
     wrong = []
 

@@ -268,6 +268,9 @@ int hos_zs_write(const char *path, const uint8_t *data, size_t n);
 int hos_fs_save_root(char *out, size_t cap);
 /* host/nn_fs.c: lets go of what `hos_fs_save_root` held. */
 void hos_fs_save_end(void);
+/* host/nn_fs.c: the save folder's host path into `out`, nothing held and the disk not looked at: 1, or 0 before the game
+   mounted it. For who asks whose saves are played, not for reading them. */
+int hos_fs_save_folder(char *out, size_t cap);
 /* host/nn_fs.c: the game's saves by number, one for each progress.sav opened for writing: the latest opened, the latest
    committed with its caption (0 none), and when that was (hos_now_ns). */
 void hos_fs_save_progress(uint32_t *begun, uint32_t *done, int64_t *done_ns);
