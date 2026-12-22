@@ -17,7 +17,7 @@
 extern "C" {
 #endif
 
-/* ---- the guest window: A64_HOST_BASE (0x80_0000_0000 here, nx2/toolchain_ps5.py), HOS_GUEST_SPACE (512 GiB) ----
+/* ---- the guest window: A64_HOST_BASE (0x7C_0000_0000 here, builder/rt/a64_config.h), HOS_GUEST_SPACE (512 GiB) ----
    (host/posix/ps5_window.c) Reserved at start (one reservation, else adjacent pieces of 16 GiB at the same addresses: the
    window's addresses are the same either way; or, when its top is refused, the part from the base up, the guest's address
    space then ending there: hos_space_end) and backed with direct memory in 64 KiB units as the runtime hands memory

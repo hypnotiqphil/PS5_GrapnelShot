@@ -315,7 +315,7 @@ static int reserve_guest(void) {
     hos_commit_init();
     return VirtualAlloc((void *)A64_HOST_BASE, GUEST_SPACE, MEM_RESERVE, PAGE_NOACCESS) == (void *)A64_HOST_BASE;
 #elif defined(__PROSPERO__)
-    /* (ps5) Reserved whole at A64_HOST_BASE (0x80_0000_0000: the console grants nothing at or above 1 TiB), backed with
+    /* (ps5) Reserved whole at A64_HOST_BASE (0x7C_0000_0000: the console grants nothing at or above 0xFC_0000_0000), backed with
        direct memory in 64 KiB units as Windows commits: what the runtime hands out (hos_commit) and, on first touch, the
        rest (mkw_glue.c commit_on_touch, through host/posix's VirtualAlloc). No write watch: the soft one marks pages
        (A64_WRITE_TRACK), as on Linux. Whether 512 GiB is granted in one reservation is phase 4's first probe
@@ -1459,7 +1459,8 @@ int main(int argc, char **argv) {
                   "address space ends at %llu GiB%s",
                   (unsigned long long)(w.size >> 30), (unsigned long long)w.base, guest_window ? how[w.mode & 3] : how[0],
                   (unsigned)w.whole_result, w.pieces, (unsigned long long)(w.space_end >> 30),
-                  w.space_end < GUEST_SPACE ? " (shorter: the heap and the regions fit under it)" : "");
+                  w.space_end < GUEST_SPACE ? " (SHORTER: the address regions lie below the window of the renderer's page table "
+                                              "meant for them, so a shader's pointer into them reads 0)" : "");
     }
     {
         struct stat st;

@@ -50,7 +50,7 @@ def main():
     # (where guest address 0 is: the lift ABI's fixed choice, builder/rt/a64_config.h)
     config = read("builder/rt/a64_config.h")
     base = re.findall(r"^#define A64_HOST_BASE (0x[0-9a-fA-F]+)ULL", config, re.M)
-    assert len(base) == 1, base
+    assert base, "no A64_HOST_BASE"   # (the PC's first, then the console's)
     constants = "\n".join([define(hos, "HOS_SYSTEM_BASE"), define(hos, "HOS_SPACE_END"), define(hos, "HOS_GUEST_SPACE"),
                            define(native, "VBASE"), define(native, "VPAGE"),
                            "#define A64_HOST_BASE %sULL" % base[0]])

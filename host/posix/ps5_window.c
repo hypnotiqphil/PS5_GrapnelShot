@@ -2,8 +2,11 @@
    HOOKSHOT_PS5_HOST_MODEL against PS5_PayloadSDK's model of the console's kernel (platform/tests/host_kernel.c), where the
    platform probe's memory checks run before they run on the console (scripts/ps5/build-plat-probe.sh host-test).
 
-   The window is A64_HOST_BASE (0x80_0000_0000) + [0, 512 GiB): a guest address is the base plus the address, with no lookup
-   (rt/a64.h A64_PTR). It is reserved at start, before any other reservation can take its place (hos_main.c main), in one
+   The window is A64_HOST_BASE (0x7C_0000_0000) + [0, 512 GiB): a guest address is the base plus the address, with no lookup
+   (rt/a64.h A64_PTR). It ends where the console's user address space does (0xFC_0000_0000). Its first 16 GiB are the last of
+   the range RADV gives its own memory from (0x40_0000_0000 to 0x80_0000_0000, PS5_Mesa winsys/ps5/radv_ps5_platform.c): it
+   gives them from the bottom up, and from the top only for buffers asked for with capture and replay, which the renderer
+   never does. It is reserved at start, before any other reservation can take its place (hos_main.c main), in one
    reservation or, when the kernel refuses one so large, in adjacent pieces of 16 GiB (the size measured to be granted at
    the hint itself, PS5_PayloadSDK platform/docs/PROBE.md "Virtual space"): the addresses are the same either way.
    HOOKSHOT_PS5_WINDOW=whole|pieces forces one way (the probe's), HOOKSHOT_PS5_WINDOW_PIECE_GB the pieces' size.

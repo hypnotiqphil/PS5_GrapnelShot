@@ -63,10 +63,11 @@ pub mod abi {
     pub const DIRTY_PAGES: u64 = 1 << 27;
     /// Where guest address 0 is in the host (A64_HOST_BASE).
     pub const MEMORY_BASE: u64 = 0x1000_0000_0000;
-    /// (Grapnel Shot Next) The console's (A64_HOST_BASE with `__PROSPERO__`): its user address space ends below 1 TiB,
-    /// so the window is at 512 GiB. A PS5 build's lift (RX_TARGET=ps5) is written with it, and its runtime is compiled
-    /// with it; its game is linked whole into the title, never loaded as a module by another runtime.
-    pub const MEMORY_BASE_PS5: u64 = 0x80_0000_0000;
+    /// (Grapnel Shot Next) The console's (A64_HOST_BASE with `__PROSPERO__`): its user address space ends at 1008 GiB,
+    /// so the window is at 496 GiB and its 512 GiB are all there. A PS5 build's lift (RX_TARGET=ps5) is written with it,
+    /// and its runtime is compiled with it; its game is linked whole into the title, never loaded as a module by another
+    /// runtime.
+    pub const MEMORY_BASE_PS5: u64 = 0x7C_0000_0000;
 }
 
 /// What the build asks of the lifted code, decided when the IR is written. The ABI's part (polls, the bitmap, the
