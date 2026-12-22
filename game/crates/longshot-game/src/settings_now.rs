@@ -1126,9 +1126,9 @@ pub(crate) fn write_whole(path: &Path, text: &str) -> std::io::Result<()> {
         let mut f = std::fs::File::create(&part)?;
         std::io::Write::write_all(&mut f, text.as_bytes())?;
         if let Some(p) = perms {
-            f.set_permissions(p)?;
+            if_let(f.set_permissions(p), crate::console::CONSOLE)?;
         }
-        f.sync_all()?;
+        if_let(f.sync_all(), crate::console::CONSOLE)?;
         drop(f);
         move_durably(&part, &real)
     })();
@@ -1136,6 +1136,16 @@ pub(crate) fn write_whole(path: &Path, text: &str) -> std::io::Result<()> {
         let _ = std::fs::remove_file(&part);
     }
     beside
+}
+
+/// A step of [`write_whole`] after which the text is in the file all the same: what the PS5 (`console`) does not let a title do is
+/// passed over there, so that a name or a setting is not lost for it. A disk that fails or is full stays an error.
+fn if_let(done: std::io::Result<()>, console: bool) -> std::io::Result<()> {
+    use std::io::ErrorKind::{InvalidInput, PermissionDenied, Unsupported};
+    match done {
+        Err(e) if console && matches!(e.kind(), InvalidInput | PermissionDenied | Unsupported) => Ok(()),
+        done => done,
+    }
 }
 
 /// `from` moved over `to` (in one folder), the move itself on the disk when this returns.
@@ -1909,6 +1919,19 @@ fog_sky_scattering_percent = 150
         let d = doc("", &[]);
         assert!(!d.flush());
         assert_eq!(d.text(), "");
+    }
+
+    /// What the console may refuse a title (EPERM 1, EINVAL 22, ENOSYS: Linux's 38) does not lose the file there; a full or failing
+    /// disk does (ENOSPC 28, EIO 5), and a PC takes every one as an error.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_step_the_console_refuses_does_not_lose_the_file() {
+        for (errno, passed) in [(1, true), (13, true), (22, true), (38, true), (28, false), (5, false)] {
+            let refused = || Err(std::io::Error::from_raw_os_error(errno));
+            assert_eq!(if_let(refused(), true).is_ok(), passed, "errno {errno} on the console");
+            assert!(if_let(refused(), false).is_err(), "errno {errno} on a PC");
+        }
+        assert!(if_let(Ok(()), true).is_ok() && if_let(Ok(()), false).is_ok());
     }
 
     #[test]
