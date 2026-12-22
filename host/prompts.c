@@ -846,14 +846,20 @@ void hos_prompts_live(void) {
         if (!__atomic_load_n(&lay_n, __ATOMIC_ACQUIRE) && !game_prompts_layouts_at()) InterlockedCompareExchange(&romfs_state[2], 3, 4);
         int bind[BINDS];
         hos_prompts_current_binds(bind);
-        const int face = live_face();
-        if ((hos_prompts_live_parts() & HOS_PROMPTS_LIVE_ALL) != HOS_PROMPTS_LIVE_ALL) {   /* (the menu asks for a restart then:
+        int face = live_face();
+        const int all = (hos_prompts_live_parts() & HOS_PROMPTS_LIVE_ALL) == HOS_PROMPTS_LIVE_ALL;
+        if (all) {
+            live_face_now = face;
+            memcpy(live_bind_now, bind, sizeof live_bind_now);
+        } else if (served_face[PART_TEXTURES] >= 0 && served_face[PART_LAYOUTS] >= 0) {   /* (the menu asks for a restart then:
             nothing changes before, no part on another face than the rest) */
             InterlockedExchange(&busy, 0);
             return;
+        } else {   /* (the game's own file for now: that part gets the start's face and controls, as the rest has them in its file,
+            as soon as it is found: the textures before the title screen, not once all three are) */
+            face = live_face_now;
+            memcpy(bind, live_bind_now, sizeof bind);
         }
-        live_face_now = face;
-        memcpy(live_bind_now, bind, sizeof live_bind_now);
         if (found_times != tex.found) {   /* (the pool made again since: it holds the file as served; a change since is
             written now) */
             tex.found = found_times;
@@ -865,13 +871,15 @@ void hos_prompts_live(void) {
         const int found[PARTS] = {pool, game_prompts_layouts_at() != 0, game_prompts_font_at() != 0};
         char dir[MAX_PATH];
         int start, ready = -1;
-        if (pool && (part_face[PART_TEXTURES] != face || memcmp(part_bind[PART_TEXTURES], bind, BUTTON_BINDS * sizeof *bind) ||
-                     tex_n64_part != n64) &&
+        if (pool && (all || part_face[PART_TEXTURES] < 0) &&
+            (part_face[PART_TEXTURES] != face || memcmp(part_bind[PART_TEXTURES], bind, BUTTON_BINDS * sizeof *bind) ||
+             tex_n64_part != n64) &&
             (ready = setup(dir, sizeof dir, &start)))
             texture_bin(dir, face);   /* (read before the mod's writes take its lock) */
         for (int p = 0; p < PARTS; p++) {
             const int here = found[p];   /* (the textures' pool finalized since: the mod writes nothing, live_textures 0) */
             const size_t follows = (p == PART_FONT ? BINDS : BUTTON_BINDS) * sizeof *bind;   /* (the movement keys: the font alone) */
+            if (!all && part_face[p] >= 0) continue;
             if (here && (part_face[p] != face || memcmp(part_bind[p], bind, follows) || (p == PART_TEXTURES && tex_n64_part != n64))) {
                 if (ready < 0) ready = setup(dir, sizeof dir, &start);
                 if (ready && p == PART_TEXTURES) live_textures(dir, face, bind, n64);
