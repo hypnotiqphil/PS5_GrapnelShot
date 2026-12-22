@@ -1270,6 +1270,14 @@ static int game_main(int argc, char **argv) {
     const double trail_r = trail_ms();
 #endif
     hos_display_start();  /* the game's window; HOS_HEADLESS=1 for none */
+#ifndef __PROSPERO__
+    {   /* (Grapnel Shot Next) the start menu on a PC (HOOKSHOT_PS5_LAUNCHER=1, to try the console's): there the renderer starts beside
+           the game, which would ask who plays before the menu says. Its first instruction waits, as on the console */
+        void hos_renderer_wait(void);
+        const char *menu = getenv("HOOKSHOT_PS5_LAUNCHER");
+        if (menu && !strcmp(menu, "1")) hos_renderer_wait();
+    }
+#endif
     hos_start_mark("display");
 #ifdef __PROSPERO__
     {
