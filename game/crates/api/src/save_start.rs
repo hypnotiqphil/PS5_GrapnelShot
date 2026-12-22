@@ -71,13 +71,22 @@ fn profile_save(profile: &Path) -> Option<NewestSave> {
 
 /// The newest `progress.sav` under `saves/save/<profile>/slot_*` (`hos_game_newest_save`; `saves` the saves' folder:
 /// the profile's `saves/`, `LONGSHOT_PROFILE`, else the user folder): `None` when there is none. Profiles whose name starts with a dot are not
-/// looked in.
+/// looked in. Once somebody was chosen in the start menu ([`crate::people`]), theirs alone: the game opens no other's.
 #[must_use]
 pub fn newest_save(saves_dir: &Path) -> Option<NewestSave> {
+    newest_save_of(saves_dir, crate::people::folder_in_use().as_deref())
+}
+
+/// [`newest_save`] in the folder `user` of `save/` alone (`None`: in every one).
+#[must_use]
+pub fn newest_save_of(saves_dir: &Path, user: Option<&str>) -> Option<NewestSave> {
     if saves_dir.as_os_str().is_empty() {
         return None;
     }
     let saves = saves_dir.join("save");
+    if let Some(user) = user {
+        return profile_save(&saves.join(user));
+    }
     let mut best: Option<NewestSave> = None;
     for profile in folders(&saves)?.into_iter().filter(|p| !p.starts_with('.')) {
         if let Some(found) = profile_save(&saves.join(profile))
@@ -87,6 +96,17 @@ pub fn newest_save(saves_dir: &Path) -> Option<NewestSave> {
         }
     }
     best
+}
+
+/// How many slots of `save/<user>/` hold a save, and the newest one's time (seconds since the epoch, 0: not known):
+/// what the start menu says of a person.
+#[must_use]
+pub fn saves_of(saves_dir: &Path, user: &str) -> (usize, u64) {
+    let profile = saves_dir.join("save").join(user);
+    let slots = folders(&profile).unwrap_or_default();
+    let held: Vec<PathBuf> =
+        slots.iter().filter(|s| is_slot(s)).map(|s| profile.join(s)).filter(|p| saved(p)).collect();
+    (held.len(), held.iter().map(|p| file_time(&p.join("progress.sav"))).max().unwrap_or(0))
 }
 
 /// [`newest_save`] in the run's saves folder (the profile's `saves/`, else the user folder).
@@ -269,6 +289,33 @@ mod tests {
         let found = newest_save(&root).expect("the save");
         assert_eq!(found.path, slot.join("progress.sav"));
         assert!(found.mtime > 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_persons_saves_are_theirs_alone() {
+        let root = std::env::temp_dir().join(format!("longshot-people-saves-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (one, two, three) = (crate::people::folder(1), crate::people::folder(2), crate::people::folder(3));
+        let at = |person: &str, slot: &str, secs: u64, text: &[u8]| {
+            let d = root.join("save").join(person).join(slot);
+            std::fs::create_dir_all(&d).expect("a slot");
+            std::fs::write(d.join("progress.sav"), text).expect("a save");
+            let f = std::fs::File::options().write(true).open(d.join("progress.sav")).expect("the save");
+            f.set_modified(UNIX_EPOCH + std::time::Duration::from_secs(secs)).expect("its time");
+        };
+        at(&one, "slot_00", 1_000_000, b"x");
+        at(&one, "slot_01", 1_000_005, b"x");
+        at(&one, "slot_02", 1_000_009, b"");
+        at(&two, "slot_04", 2_000_000, b"x");
+        let of = |p: &str| newest_save_of(&root, Some(p)).map(|s| s.path);
+        assert_eq!(of(&one), Some(root.join("save").join(&one).join("slot_02").join("progress.sav")));
+        assert_eq!(of(&two), Some(root.join("save").join(&two).join("slot_04").join("progress.sav")));
+        assert_eq!(of(&three), None, "no saves yet, and never another's");
+        assert_eq!(newest_save_of(&root, None).map(|s| s.mtime), Some(2_000_000), "nobody chosen: everyone's");
+        assert_eq!(saves_of(&root, &one), (2, 1_000_005), "an empty save is none");
+        assert_eq!(saves_of(&root, &two), (1, 2_000_000));
+        assert_eq!(saves_of(&root, &three), (0, 0));
         let _ = std::fs::remove_dir_all(&root);
     }
 

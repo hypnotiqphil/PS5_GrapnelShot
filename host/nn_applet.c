@@ -302,29 +302,53 @@ HLE(_ZN2nn2oe22PopNotificationMessageEv) { for (;;) hos_sleep_ns(1000000000LL); 
 
 /* ---- nn::account: one user ------------------------------------------------------------------------------------ */
 static const uint64_t user_uid[2] = {0x0000000000000001ULL, 0x5a3c9e1f0b7d2468ULL};
+/* (Grapnel Shot Next) the one who plays, chosen in the start menu (game/game.h game_person, 1 to 4): the first person is
+   user_uid, whose saves are the ones there always were, the others the ids after it, each with a save folder of their own
+   (host/nn_fs.c names it by the id; game/crates/api/src/people.rs). Asked once, by the game's first account call, and the
+   same for the run: the game keeps the id it was given then. Where there is no start menu it is user_uid */
+static const uint64_t *active_uid(void) {
+    static uint64_t uid[2];
+    static volatile LONG state;   /* 0 not asked, 1 asking, 2 known */
+    if (InterlockedCompareExchange(&state, 1, 0) == 0) {
+        const int person = game_person();
+        uid[0] = user_uid[0] - 1 + (uint64_t)(person >= 1 && person <= 4 ? person : 1);
+        uid[1] = user_uid[1];
+        if (uid[0] != user_uid[0])
+            hos_log("account: person %d plays: the saves in save/%016llx%016llx", person, (unsigned long long)uid[1],
+                    (unsigned long long)uid[0]);
+        InterlockedExchange(&state, 2);
+    }
+    while (state != 2) Sleep(0);
+    return uid;
+}
 HLE(_ZN2nn7account10InitializeEv) {}
 /* TryOpenPreselectedUser(UserHandle*) -> bool. A handle is three words; ours carries the uid. */
 HLE(_ZN2nn7account22TryOpenPreselectedUserEPNS0_10UserHandleE) {
-    G64(ARG(0)) = user_uid[0];
-    G64(ARG(0) + 8) = user_uid[1];
+    const uint64_t *u = active_uid();
+    G64(ARG(0)) = u[0];
+    G64(ARG(0) + 8) = u[1];
     G64(ARG(0) + 16) = 1;
     RET(1);
 }
 HLE(_ZN2nn7account9CloseUserERKNS0_10UserHandleE) {}
 /* GetUserId(Uid*, UserHandle const&) -> Result */
 HLE(_ZN2nn7account9GetUserIdEPNS0_3UidERKNS0_10UserHandleE) {
-    G64(ARG(0)) = user_uid[0];
-    G64(ARG(0) + 8) = user_uid[1];
+    const uint64_t *u = active_uid();
+    G64(ARG(0)) = u[0];
+    G64(ARG(0) + 8) = u[1];
     RET(0);
 }
 /* GetNickname(Nickname*, Uid const&) -> Result: Nickname is char[33] */
 HLE(_ZN2nn7account11GetNicknameEPNS0_8NicknameERKNS0_3UidE) {
+    char name[33] = "";
+    if (!game_person_name(name, sizeof name)) memcpy(name, "Player", sizeof "Player");   /* (the start menu's name: 12 letters) */
     memset(GP(ARG(0)), 0, 33);
-    memcpy(GP(ARG(0)), "Player", 6);
+    memcpy(GP(ARG(0)), name, strlen(name));
     RET(0);
 }
 HLE(_ZN2nn7account16GetUserExistenceEPbRKNS0_3UidE) {
-    *(uint8_t *)GP(ARG(0)) = G64(ARG(1)) == user_uid[0] && G64(ARG(1) + 8) == user_uid[1];
+    const uint64_t *u = active_uid();
+    *(uint8_t *)GP(ARG(0)) = G64(ARG(1)) == u[0] && G64(ARG(1) + 8) == u[1];
     RET(0);
 }
 
@@ -474,8 +498,9 @@ HLE(_ZN2nn5prepo12AsyncContextD1Ev) {}
 HLE(_ZN2nn7account12ListAllUsersEPiPNS0_3UidEi) {
     const int n = (int)ARG(2) > 0 ? 1 : 0;
     if (n && ARG(1)) {
-        G64(ARG(1)) = user_uid[0];
-        G64(ARG(1) + 8) = user_uid[1];
+        const uint64_t *u = active_uid();
+        G64(ARG(1)) = u[0];
+        G64(ARG(1) + 8) = u[1];
     }
     if (ARG(0)) G32(ARG(0)) = (uint32_t)n;
     RET(0);

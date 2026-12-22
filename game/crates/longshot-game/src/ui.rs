@@ -18,6 +18,7 @@ use game_ui::input::{Input, InputC, Output, OutputC};
 use game_ui::style::SizeToken;
 use game_ui::thread::UiThread;
 
+use crate::screens::launcher::{self, Launcher};
 use crate::screens::menu_frame::MenuFrame;
 use crate::screens::startup::Startup;
 
@@ -75,6 +76,8 @@ struct Presents {
     asked: Output,
     /// The start-up screen's state (the engine's screen, `crate::screens::startup`).
     startup: Startup,
+    /// The PS5's start menu's (the engine's screen, `crate::screens::launcher`).
+    launcher: Launcher,
     /// The Insert menu's frame's state.
     menu_frame: MenuFrame,
     /// Whether the last frame had the hosted page.
@@ -206,6 +209,9 @@ pub unsafe extern "C" fn game_ui_present(
         msgs.push(Msg::Themes(api::themes::list()));
     }
     p.startup.tick(startup.as_ref(), &mut |m| msgs.push(m));
+    // (the PS5's start menu, once the renderer has started: gone with the game's first picture)
+    let start_menu = crate::start_menu::shown();
+    p.launcher.tick(start_menu.as_ref().map(|(v, a)| (v, a.as_ref())), &mut |m| msgs.push(m));
     if let Some(v) = startup.as_ref() {
         let code = host_sys::settings_link::c_text(&v.menu_lang[..]);
         if !code.is_empty() && code != p.language {
@@ -285,6 +291,9 @@ pub unsafe extern "C" fn game_ui_present(
     let (frame, o) = g.present_with(msgs, inp, width, height);
     let hosted = frame.is_some_and(|f| f.roots.iter().any(|r| r.kind == game_ui::draw::root::HOSTED));
     p.hosted = hosted;
+    if start_menu.is_some() && frame.is_some_and(|f| f.roots.iter().any(|r| r.key >> 32 == u64::from(launcher::SERIAL))) {
+        crate::start_menu::drawn();
+    }
     crate::menu_input::presented(hosted, &o);
     let view = frame.map(|f| View(f.view()));
     drop(g);

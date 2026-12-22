@@ -221,10 +221,59 @@ impl DocOptions {
         aspect: Option<f32>,
         overrides: &[(String, String)],
     ) -> Self {
-        let doc = Self::open_file(path, decls, aspect, overrides);
+        let mut doc = Self::open_file(path, decls, aspect, overrides);
+        if crate::console::CONSOLE {
+            doc.for_console();
+        }
         doc.read_launcher();
         doc.load_binds();
         doc
+    }
+
+    /// The PS5's start ([`crate::console`]): the rows it has when the file has none, and the rows that could keep the
+    /// start menu from being seen left at their defaults. Never Auto (this PC)'s first start, which would move the rows
+    /// while the game runs.
+    pub(crate) fn for_console(&mut self) {
+        let mut doc = lock(&self.doc);
+        // (a setting with no line reads its default)
+        let mut left: Vec<String> = doc.keys().into_iter().map(str::to_owned).collect();
+        left.retain(|k| crate::console::left_out(k, self.schema.owner(k).map(|o| o.mod_id.as_str())) && doc.remove(k));
+        if self.first_start {
+            for (k, v) in crate::console::first_rows() {
+                doc.set(k, &v.to_string());
+            }
+        }
+        drop(doc);
+        self.first_start = false;
+        if !left.is_empty() {
+            host_sys::log::info(&format!(
+                "game: settings left at their defaults on this console, whatever the file says: {}",
+                left.join(", ")
+            ));
+        }
+    }
+
+    /// The file `name` in the settings file's folder, `None` when there is no such file for this run.
+    #[must_use]
+    pub fn beside(&self, name: &str) -> Option<PathBuf> {
+        self.path.as_ref().map(|p| p.with_file_name(name))
+    }
+
+    /// Every setting back to what a first start has (the start menu's Reset settings).
+    pub fn reset_all(&self) {
+        let fresh = Self::from_text("", None, self.decls.clone(), None, &[]);
+        let fresh = if crate::console::CONSOLE {
+            let mut f = fresh;
+            f.for_console();
+            f
+        } else {
+            fresh
+        };
+        *lock(&self.doc) = lock(&fresh.doc).clone();
+        lock(&self.owners).clear();
+        self.load_binds();
+        self.changed();
+        host_sys::log::info("game: every setting put back to its first value (the start menu's Reset settings)");
     }
 
     /// A launcher's settings ([`settings_file::LAUNCHER_FILE`], beside the file) set over the file's: each line of a
@@ -380,6 +429,11 @@ impl DocOptions {
     #[must_use]
     pub fn keys(&self) -> Vec<String> {
         self.doc().keys().into_iter().map(str::to_owned).collect()
+    }
+
+    /// Every key's line, as the file holds it.
+    fn lines(&self) -> BTreeMap<String, String> {
+        self.keys().into_iter().filter_map(|k| Some((k.clone(), self.file_line(&k)?))).collect()
     }
 
     /// Writes the file when a write is owed. False: not written. One at a time: a flush that finds another writing
@@ -936,7 +990,7 @@ impl DocOptions {
     fn republish(&self) -> bool {
         let now = self.publish_host();
         let first = AT_START.get_or_init(|| now.clone());
-        let at_start = AT_START_LISTED.get().unwrap_or(first);
+        let at_start = at_start().unwrap_or(first);
         host_sys::settings_link::apply(now, at_start)
     }
 
@@ -1059,7 +1113,7 @@ fn same_text(key: &str, a: &str, b: &str) -> bool {
 /// nothing can be written beside it (a full disk, a folder that takes no new file) the old file is kept whole and the
 /// error returned, so a write cut short never leaves the file cut short. A read-only file is kept. One writer at a time
 /// ([`DocOptions::flush`]): the `.part` is its own.
-fn write_whole(path: &Path, text: &str) -> std::io::Result<()> {
+pub(crate) fn write_whole(path: &Path, text: &str) -> std::io::Result<()> {
     let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
     let perms = std::fs::metadata(&real).ok().map(|m| m.permissions());
     if perms.as_ref().is_some_and(std::fs::Permissions::readonly) {
@@ -1090,7 +1144,9 @@ fn move_durably(from: &Path, to: &Path) -> std::io::Result<()> {
     std::fs::rename(from, to)?;
     // (the folder's entry: without this a power cut can bring back the old name's file, or none)
     let dir = to.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-    std::fs::File::open(dir)?.sync_all()
+    let synced = std::fs::File::open(dir).and_then(|d| d.sync_all());
+    // (the PS5 may not let a title open or sync a folder: the file itself is on the disk and moved, which is what counts)
+    if crate::console::CONSOLE { Ok(()) } else { synced }
 }
 
 /// `from` moved over `to` (in one folder), the move itself on the disk when this returns: `MoveFileExW` with
@@ -1146,15 +1202,19 @@ pub fn open() -> Arc<DocOptions> {
             &overrides,
         );
         let _ = AT_START.set(doc.snapshot());
-        let _ =
-            LINES_AT_START.set(doc.keys().into_iter().filter_map(|k| Some((k.clone(), doc.file_line(&k)?))).collect());
+        let _ = LINES_AT_START.set(doc.lines());
         doc.publish_host();
         // (the devices the settings name, and their buttons, are the game's: before the renderer is asked anything)
         api::services::devices::install();
         api::services::devices::set_share(crate::pipeline_share::press, crate::pipeline_share::state);
         api::settings::on_native_switched(switched);
+        // (not here on the PS5, whose disk can take a second to answer a write: its writer thread does it)
         if doc.dirty.load(Ordering::Acquire) {
-            doc.flush();
+            if crate::console::CONSOLE {
+                writer_wake();
+            } else {
+                doc.flush();
+            }
         }
         if !overrides.is_empty() {
             let keys: Vec<&str> = overrides.iter().map(|(k, _)| k.as_str()).collect();
@@ -1181,6 +1241,16 @@ pub fn opened() -> Option<Arc<DocOptions>> {
     DOC.get().cloned()
 }
 
+/// The start menu is played through ([`crate::start_menu`]): the run starts with the settings as it left them. What is
+/// read of the start after this (the button icons, Skip title screen) is read from these, and the options menu asks no
+/// restart for them. The renderer started before it, and is given them again at the game's first frame ([`frame`]).
+pub(crate) fn played() {
+    let Some(doc) = opened() else { return };
+    let _ = AT_PLAY.set(doc.snapshot());
+    let _ = LINES_AT_PLAY.set(doc.lines());
+    HAND_AGAIN.store(true, Ordering::Release);
+}
+
 /// Writes the options file now if a write is owed (`game_shutdown`).
 pub fn flush() {
     if let Some(doc) = DOC.get() {
@@ -1202,6 +1272,10 @@ pub fn frame() -> bool {
             api::services::devices::frame(s);
         }
         doc.take_facts();
+        // (the start menu's changes, made before the renderer could take them)
+        if HAND_AGAIN.load(Ordering::Acquire) && doc.republish() {
+            HAND_AGAIN.store(false, Ordering::Release);
+        }
         // (a mod's theme's place in the list moved: the Menu theme's number made again for the renderer)
         static THEMES: AtomicU64 = AtomicU64::new(0);
         let themes = api::themes::generation();
@@ -1210,6 +1284,11 @@ pub fn frame() -> bool {
         }
         doc.set_fog_area(&game_core::travel::perf_place().map)
     })
+}
+
+/// The writer told that the start menu's people are owed to their file ([`crate::people`]).
+pub(crate) fn wake_writer() {
+    writer_wake();
 }
 
 /// Starts the writer (once) and tells it a write is owed: it waits [`WRITE_AFTER`] from the last change, then writes.
@@ -1234,6 +1313,7 @@ fn writer_wake() {
                 }
                 drop(owed);
                 flush();
+                crate::people::flush();
             }
         });
         if let Err(e) = spawned {
@@ -1256,9 +1336,16 @@ static AT_START: OnceLock<LsSettings> = OnceLock::new();
 /// The start's again once the lists were made ([`DocOptions::lists_made`]); [`AT_START`] stays where it was handed out.
 static AT_START_LISTED: OnceLock<LsSettings> = OnceLock::new();
 
+/// The settings as the start menu left them ([`played`]), the start's from then on.
+static AT_PLAY: OnceLock<LsSettings> = OnceLock::new();
+/// The options file's lines then, in [`LINES_AT_START`]'s place.
+static LINES_AT_PLAY: OnceLock<BTreeMap<String, String>> = OnceLock::new();
+/// The renderer is owed the snapshot: it took none while it was starting ([`played`]).
+static HAND_AGAIN: AtomicBool = AtomicBool::new(false);
+
 /// The settings as this run started with them, `None` before the file was read.
 pub(crate) fn at_start() -> Option<&'static LsSettings> {
-    AT_START_LISTED.get().or_else(|| AT_START.get())
+    AT_PLAY.get().or_else(|| AT_START_LISTED.get()).or_else(|| AT_START.get())
 }
 
 /// `start` with the values that are places in lists made after it taken from `now`.
@@ -1349,7 +1436,7 @@ impl api::services::host::SettingsAtStart for AtStart {
         // SAFETY: game_settings's snapshot is never freed in the run.
         let Some(now) = (unsafe { game_settings().as_ref() }) else { return Vec::new() };
         let doc = opened();
-        let lines = LINES_AT_START.get();
+        let lines = LINES_AT_PLAY.get().or_else(|| LINES_AT_START.get());
         keys.iter()
             .filter(|k| match **k {
                 "output_res" => (now.output_res_w, now.output_res_h) != started_output(start),
@@ -1546,6 +1633,36 @@ mod tests {
         let again = next_start(&d);
         again.set_line("sprint", "0");
         assert_eq!(sprint_buttons(&next_start(&again)), SPRINT_UNBOUND, "off after a restart puts them back");
+    }
+
+    /// The PS5's starts ([`crate::console`]): the second one has what the first had, and what the player chose since; a row
+    /// that could keep the start menu from being seen is never read.
+    #[test]
+    fn a_console_start_has_the_rows_of_the_one_before_and_none_that_could_hide_the_menu() {
+        let _one = lock(&FAKE_LINK);
+        let start = |d: DocOptions| {
+            let mut d = d;
+            d.for_console();
+            d
+        };
+        let rows = |d: &DocOptions| LsSettings { generation: 0, ..d.snapshot() };
+        let first = start(doc("", &[]));
+        assert!(!first.first_start, "never Auto (this PC)'s first start");
+        assert_eq!(first.line("resolution").as_deref(), Some("2"));
+        assert_eq!(first.line("quality_preset").as_deref(), Some("0"));
+        let second = start(next_start(&first));
+        assert_eq!(rows(&second), rows(&first), "{}", first.file_text());
+        assert_eq!(rows(&start(next_start(&second))), rows(&first));
+
+        for (k, v) in [("volume", "40"), ("resolution", "4"), ("fps_counter", "1")] {
+            second.set_line(k, v);
+        }
+        let chosen = rows(&second);
+        for (k, v) in [("dlss", "1"), ("fullscreen_mode", "2"), ("output_res", "1280x720"), ("rt_mode", "1"), ("vsync", "0")] {
+            second.set_line(k, v);
+        }
+        let third = start(next_start(&second));
+        assert_eq!(rows(&third), chosen, "{}", second.file_text());
     }
 
     #[test]

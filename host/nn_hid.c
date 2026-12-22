@@ -745,6 +745,20 @@ static volatile LONG pad_raw_now;   /* the gamepads' inputs at the last read, 1 
 static uint64_t pad_after_menu;     /* (the pads' inputs the Insert menu had, 1 << HOS_PAD_*: each waits until let go) */
 static uint64_t pad_raw_game;       /* (pads_read: the last read's inputs without the menu's Back+Start chord) */
 uint32_t hos_pad_raw(void) { return (uint32_t)pad_raw_now; }
+/* (Grapnel Shot Next) the gamepads' buttons (1 << HOS_PAD_*) for the start menu, before the game's first instruction: nothing
+   reads the pads for the game yet, so they are read here, the left stick past 60% as the D-pad. By the thread that starts the
+   renderer, one read a picture (host/rx_backend.c host_start_menu) */
+uint32_t hos_pad_raw_early(void) {
+    int hos_sdl_pads(uint64_t *buttons, int32_t stick[4], int *deck_builtin_input);
+    uint64_t raw = 0;
+    int32_t s[4] = {0};
+    hos_sdl_pads(&raw, s, NULL);
+    if (s[0] < -19660) raw |= 1ULL << HOS_PAD_LEFT;
+    if (s[0] > 19660) raw |= 1ULL << HOS_PAD_RIGHT;
+    if (s[1] > 19660) raw |= 1ULL << HOS_PAD_UP;   /* (up is positive) */
+    if (s[1] < -19660) raw |= 1ULL << HOS_PAD_DOWN;
+    return (uint32_t)raw;
+}
 
 /* Apply the Insert menu's Stick dead zone to each stick as a pair, for XInput and SDL.
    Keep both components outside the circle so the filter does not snap toward an axis. */

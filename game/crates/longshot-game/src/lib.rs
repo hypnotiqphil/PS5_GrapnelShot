@@ -20,6 +20,8 @@
 //! - [`sysmods`]: Sprint and Walk's reads, the widescreen picture, its present tick and the HUD's toggle and screens;
 //! - [`romfs`], [`tables`], [`layout`], [`modtool`]: the RomFS layers and the damaged files, the inline sites' tables,
 //!   the game folder's layout, `longshot --version` and `--help`;
+//! - [`start_menu`], [`people`]: the PS5's start menu, before the game's first instruction: who plays, each with saves
+//!   of their own, their names and a few settings;
 //! - [`mod_tests`]: the game's test mode (`--mod-tests`): its start's switches, each mod's tests, the results and the
 //!   exit;
 #![allow(unsafe_code)]
@@ -27,6 +29,7 @@
 pub mod binds;
 pub mod builder_link;
 pub mod cheats;
+pub mod console;
 pub mod control;
 pub mod control_mods;
 pub mod engine_rules;
@@ -50,6 +53,7 @@ pub mod net;
 pub mod options;
 pub mod options_store;
 pub mod pad_routes;
+pub mod people;
 pub mod perf;
 mod pipeline_share;
 pub mod post;
@@ -67,6 +71,7 @@ pub mod save_notes;
 pub mod screens;
 pub mod settings_file;
 pub mod settings_now;
+pub mod start_menu;
 pub mod switches;
 pub mod sysmods;
 pub mod tables;
@@ -154,6 +159,9 @@ pub extern "C" fn game_init() -> c_int {
     settings_now::open().lists_made();
     // (the save profile before the game reads a save: a mod's own keeps the player's saves unopened)
     let saves = runtime::choose_saves(&loader);
+    // (who plays, on a start with the start menu: the last one, until the menu says another. Before the title skip, which
+    // looks in their saves)
+    start_menu::prepare();
     // (the title skip before the game reads its title graph: Skip title screen's row, or the launcher's slot)
     runtime::arm_title_skip(&loader);
     // (the mods' ExeFS patches built in behind switches: set as their mods are at this start)
@@ -190,6 +198,7 @@ pub extern "C" fn game_init() -> c_int {
 pub extern "C" fn game_shutdown() {
     runtime::shutdown();
     settings_now::flush();
+    people::flush();
     // (HOS_CLOTH_DECLINES: the cloth's last counts in the log)
     cloth::end();
     // (HOS_NATIVE_OCC_RASTER=check: the compares' last counts in the log)

@@ -7,7 +7,9 @@
    written; the game chooses, moves and copies nothing (game_builder_said, game/game.h). Under the builder the profile's
    settings/ is read alone by the confined game (docs/dev/reference/sandbox.md): the builder writes settings.toml (its channel's
    settings_write). The build's own choice stays in the game folder's file: compile_shaders=, which longshot-builder writes there
-   (gpu/vk/vk_draw.cpp compile_all). */
+   (gpu/vk/vk_draw.cpp compile_all).
+   (Grapnel Shot Next) The console has no builder: there it is settings/settings.toml in the title's data folder, which the game
+   writes itself, as it does wherever no builder said another (longshot-game's settings_now.rs write_whole). */
 #include "hos_paths.h"   /* (first: windows.h, host/posix's on Linux) */
 #include <stdio.h>
 #include <string.h>
@@ -23,6 +25,13 @@ void hos_options_choose(void) {
     if (chosen) return;
     chosen = 1;
     if (game_builder_said("settings", file, sizeof file) <= 0) file[0] = 0;   /* (none said: every setting at its default) */
+#ifdef __PROSPERO__
+    const char *hos_ps5_data_root(void);   /* (host/posix/ps5_platform.c: chosen before this, hos_main.c's stage 4) */
+    if (!file[0] && snprintf(file, sizeof file, "%s/settings", hos_ps5_data_root()) < (int)(sizeof file - sizeof "/settings.toml")) {
+        CreateDirectoryA(file, NULL);
+        strcat(file, "/settings.toml");
+    }
+#endif
 }
 
 const char *hos_options_file(void) { return file; }

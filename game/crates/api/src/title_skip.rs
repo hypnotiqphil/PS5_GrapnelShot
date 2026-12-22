@@ -128,6 +128,13 @@ pub fn arm(on: bool) {
     }
 }
 
+/// [`arm`] again, as if for the first time: the start menu is played through, and who plays, their saves and the row may
+/// be others than at `game_init`. Only before the game's first instruction: nothing has read the title's graph yet.
+pub fn arm_again(on: bool) {
+    reset();
+    arm(on);
+}
+
 /// Asks for this run's skip: the launcher's slot, else the newest. One a run: a later call gives the first one's
 /// state.
 pub fn skip() -> TitleSkip {
@@ -282,7 +289,7 @@ pub fn step(caller: &mut impl game_core::call::Caller) {
     }
 }
 
-/// Back to no skip (the tests').
+/// Back to no skip ([`arm_again`]'s, and the tests').
 pub fn reset() {
     *lock() = Skip::default();
     LIVE.store(false, Ordering::Release);

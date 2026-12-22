@@ -601,6 +601,25 @@ static uintptr_t host_vulkan_loader_proc(void) {
 }
 #endif
 
+/* (version 102, Grapnel Shot Next) the start menu (game/game.h game_start_menu) with the pads' buttons as they are now. A quit
+   ends the title from here: on the console as the options menu's Quit would (host/posix/ps5_relaunch.c, on a thread of its own,
+   which closes the renderer first), so this does not return; where that cannot begin, the game goes on */
+static int host_start_menu(void) {
+    uint32_t hos_pad_raw_early(void);   /* (host/nn_hid.c) */
+    const int state = game_start_menu(hos_pad_raw_early(), hos_now_ns());
+    if (state != 2) return state;
+    hos_log("rx: the start menu's Quit: the title closes");
+#ifdef __PROSPERO__
+    int hos_ps5_quit(void);
+    if (!hos_ps5_quit()) return 0;
+#else
+    void rx_close_asked(void);
+    rx_close_asked();
+    hos_log_flush();
+    ExitProcess(0);
+#endif
+    for (;;) Sleep(100);
+}
 const char *hos_game_language_chosen(void);   /* (host/nn_applet.c, host/game_host.h) */
 static const MkwVkHost vk_host = {
     .version = MKWVK_API_VERSION,
@@ -697,6 +716,7 @@ static const MkwVkHost vk_host = {
     .output_picture = host_output_picture,   /* (version 96, longshot) */
     .page_written = host_page_written,   /* (version 97, longshot: one page's write mark, for a read of a page under repair) */
     .ui_hits = hos_display_ui_hits,   /* (version 100, longshot: a click over a UI window is the UI's, the same files) */
+    .start_menu = host_start_menu,   /* (version 102, Grapnel Shot Next: who plays, before the game's first instruction) */
 };
 
 static const MkwVkRenderer *vk;   /* the Vulkan back end, when it was chosen and started */

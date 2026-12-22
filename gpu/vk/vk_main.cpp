@@ -2229,6 +2229,35 @@ bool started_up() {
     }
     return true;
 }
+/// (Grapnel Shot Next) The start menu (MkwVkHost.start_menu), after the start-up screen and before the game's first instruction:
+/// a present after another while it is up, each drawing the UI, which has the menu (nothing of the game's is there yet). The
+/// display's pace holds it (FIFO); the short sleep is for presents that return at once: the window not shown, no swapchain.
+/// Where it is over its last picture stays up until the game's first present.
+static void start_menu_shown() {
+    if (!host || host->version < 102 || !host->start_menu || dev.offscreen || prepare_only()) return;
+    int state = host->start_menu();
+    if (!state) return;
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto ms = [&] { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); };
+    logf("vk: start menu: up (%ux%u)", dev.swap_extent.width, dev.swap_extent.height);
+    MAIN_CRUMB("start menu: up; the game waits for it");
+    size_t presents = 0;
+    while (state == 1 && !dev.closing.load(std::memory_order_acquire)) {
+#ifdef _WIN32
+        MSG m;
+        while (PeekMessageA(&m, nullptr, 0, 0, PM_REMOVE)) {
+            TranslateMessage(&m);
+            DispatchMessageA(&m);
+        }
+#endif
+        present_image(nullptr, dev.swap_extent.width, dev.swap_extent.height, nullptr);
+        if (++presents == 1) MAIN_CRUMB("start menu: its first present returned after %.0f ms", ms());
+        Sleep(2);
+        state = host->start_menu();
+    }
+    logf("vk: start menu: over after %.1f s, %zu presents", ms() / 1000, presents);
+    MAIN_CRUMB("start menu: over; the game goes on");
+}
 // (the window's surface made: the presents' own queue kept where its family can present to it, create_device)
 static void choose_present_queue() {
     dev.present_queue_supported = false;
@@ -2421,6 +2450,7 @@ int start(void* hwnd) {
             logf("vk: renderer startup failed after display and swapchain initialization");
             return 0;
         }
+        start_menu_shown();
         return 1;
     }
 #endif
@@ -2455,6 +2485,7 @@ int start(void* hwnd) {
         logf("vk: renderer startup failed after window and swapchain initialization");
         return 0;
     }
+    start_menu_shown();
     pipeline_cache_play();   // (play begins: what is made from now on goes into the play files)
     return 1;
 }

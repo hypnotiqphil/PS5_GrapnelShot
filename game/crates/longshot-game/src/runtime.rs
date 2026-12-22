@@ -113,19 +113,47 @@ pub fn choose_saves(loader: &Loader) -> profiles::Run {
 /// mod's `system.titleSkip` toggle is on for this start (the run's own value, else its options line, else its
 /// default). The launcher's slot alone arms nothing.
 pub fn arm_title_skip(loader: &Loader) {
+    let rows: Vec<TitleSkipRow> = loader
+        .rows()
+        .iter()
+        .filter(|r| r.system && loader.loads(&r.id))
+        .filter_map(|r| {
+            let m = loader.manifest(&r.id)?;
+            let key = m.system.as_ref().and_then(|s| s.title_skip.clone())?;
+            let on = m.settings.iter().any(|s| s.id == key && s.default == serde_json::Value::Bool(true));
+            Some(TitleSkipRow { mod_id: r.id.to_string(), key, on })
+        })
+        .collect();
+    api::title_skip::arm(title_skip_on(&rows));
+    *TITLE_SKIP_ROWS.lock().unwrap_or_else(PoisonError::into_inner) = rows;
+}
+
+/// [`arm_title_skip`] again once the start menu is played through ([`crate::start_menu`]): the row as it left it, the saves
+/// of the one who plays.
+pub fn arm_title_skip_again() {
+    api::title_skip::arm_again(title_skip_on(&TITLE_SKIP_ROWS.lock().unwrap_or_else(PoisonError::into_inner)));
+}
+
+/// A loading system mod's `system.titleSkip` toggle.
+struct TitleSkipRow {
+    mod_id: String,
+    key: String,
+    /// Its default.
+    on: bool,
+}
+
+/// This start's ([`arm_title_skip`]).
+static TITLE_SKIP_ROWS: Mutex<Vec<TitleSkipRow>> = Mutex::new(Vec::new());
+
+/// Whether one of `rows` is on now.
+fn title_skip_on(rows: &[TitleSkipRow]) -> bool {
     let options: Arc<dyn api::settings::OptionsFile> = crate::options::early_doc();
-    let on = loader.rows().iter().filter(|r| r.system && loader.loads(&r.id)).any(|r| {
-        let Some(m) = loader.manifest(&r.id) else { return false };
-        let Some(key) = m.system.as_ref().and_then(|s| s.title_skip.clone()) else { return false };
-        let text = crate::mod_tests::setting_switch(&r.id, &key)
-            .or_else(|| crate::run_set::get(&r.id, &key))
-            .or_else(|| options.line(&key));
-        match text.as_deref().map(str::trim) {
-            Some(t) => matches!(t, "1" | "true" | "on"),
-            None => m.settings.iter().any(|s| s.id == key && s.default == serde_json::Value::Bool(true)),
-        }
-    });
-    api::title_skip::arm(on);
+    rows.iter().any(|r| {
+        let text = crate::mod_tests::setting_switch(&r.mod_id, &r.key)
+            .or_else(|| crate::run_set::get(&r.mod_id, &r.key))
+            .or_else(|| options.line(&r.key));
+        text.map_or(r.on, |t| matches!(t.trim(), "1" | "true" | "on"))
+    })
 }
 
 fn saves_in(mods: &[profiles::ProfileMod], base: Option<PathBuf>, disk: &dyn api::disk::Disk) -> profiles::Run {

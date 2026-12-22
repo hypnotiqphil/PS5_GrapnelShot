@@ -1290,6 +1290,17 @@ int game_pad_route_mode(int route);
 // route that does not stand).
 int game_pad_route_rumble(int route);
 
+// Who plays, 1 to 4 (`api::people`: 1, the user there always was, while nobody was chosen). Any thread.
+int game_person(void);
+
+// The name of the one who plays into `out` (`cap` bytes, UTF-8, NUL-ended); 0 when they have none (and `""`). Any
+// thread.
+//
+// # Safety
+//
+// `out` writable for `cap` bytes.
+int game_person_name(char *out, size_t cap);
+
 // The performance summary's place: the map line into `map` (`cap` bytes, `""` while no save is loaded), every movie's
 // totals into `movie`, and Link's x, y, z and the camera's yaw and pitch into `pose` with `*has_pose` 1 when they are
 // fresh and for that map (0 otherwise). The build's version text (static).
@@ -1540,6 +1551,11 @@ const LsSettings *game_settings(void);
 // when nothing read it yet (a host read before `game_init`: the Aspect ratio at boot), so it is never NULL in a run.
 // Valid for the run. Any thread.
 const LsSettings *game_settings_at_start(void);
+
+// One step of the menu: `buttons` the controller's down now (`1 << HOS_PAD_*`, the left stick as the D-pad), `now_ns` the
+// host's clock. 1: it is up, present it and ask again. 0: the game goes on (also when there is no menu). 2: the
+// player quits. The thread that presents, before the game's first instruction.
+int game_start_menu(uint32_t buttons, int64_t now_ns);
 
 // One read of the controllers (`host/nn_hid.c`'s, on its thread): the buttons the game gets, with Sprint's dash held,
 // toggled or let go. `on` the Sprint row with its bindings laid out; `down` Sprint's key or gamepad input held; `l3`

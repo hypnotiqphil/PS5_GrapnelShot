@@ -43,6 +43,7 @@ pub mod loader {
 }
 pub mod manifest;
 pub mod mods;
+pub mod people;
 #[cfg(feature = "runtime")]
 pub mod perms;
 #[cfg(feature = "runtime")]
