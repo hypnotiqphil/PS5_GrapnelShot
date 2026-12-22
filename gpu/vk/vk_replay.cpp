@@ -82,6 +82,7 @@ extern "C" volatile uint64_t hos_ps5_replay_cpus;   // (ps5, lot 66: host/posix/
 #include "hold_gpu.h"   // (longshot: sync_watch's rule for queues stopped past hold_ms)
 #include "frame_overlap.h"   // (longshot: when the game's frame wait is answered, and where the presents are made)
 #include "part_adaptive_fast.h"
+#include "blink_watch.h"   // (Grapnel Shot Next: RX_VK_BLINK_WATCH, the draws gone for a frame)
 #include "submit_retry.h"    // (longshot, #1879: a submit refused for want of memory made again)
 #include "rt_pin.h"   // (longshot: where the render thread may run, RX_VK_RT_HOME: rt_place)
 #include "vk_gpu_clock.h"   // (longshot: RX_VK_GPU_CLOCK=adaptive's count of the game's waits: game_wait)
@@ -2012,6 +2013,162 @@ bool early_split_pending = false;   // (RX_VK_READBACK_EARLY: a writer of a wait
 extern int64_t part_work;
 extern uint64_t rec_cur_value;   // (the submission being recorded: the occlusion queries' value)
 
+// ---- (Grapnel Shot Next) RX_VK_BLINK_WATCH=1 (blink_watch.h): the draws gone for a frame, and the ways of running tried in turn
+// in one run: as now, the visibility answers early, in step, the reads waiting, each 10 s. With HOS_AB=<switch>=<value>,5,<warm-up>
+// each way's second half has that switch at its other value ----
+std::atomic<int> blink_mode{blink_watch::AsNow};   // (the way now: read by the game's threads too)
+bool blink_on() {
+    static const bool on = env_on("RX_VK_BLINK_WATCH");
+    return on;
+}
+struct BlinkIndirect {
+    blink_watch::Piece p;
+    uint64_t args, count_addr;
+    int32_t max, stride;
+    bool mesh;
+};
+struct BlinkFrame {
+    uint64_t value = 0;
+    bool counted = false;
+    int slot = 0;
+    std::vector<BlinkIndirect> draws;
+};
+struct BlinkAnswers {   // (the samples-passed reports, by way: what their slots held just before "visible" was written)
+    std::atomic<uint64_t> replayed{0}, replayed_zero{0}, early{0}, early_zero{0};
+};
+struct {   // (the replay thread's, but answers and the waits)
+    blink_watch::Watch direct, indirect;
+    BlinkFrame now;
+    std::deque<BlinkFrame> waiting;
+    std::unordered_map<uint64_t, int32_t> nth;
+    blink_watch::Tally sum[2][2 * blink_watch::kModes];   // (direct, indirect; by way and half)
+    BlinkAnswers answers[blink_watch::kModes];
+    std::atomic<uint64_t> steps{0}, steps_late{0}, step_ns{0};
+    uint64_t frame_draws = 0, held = 0, unread = 0, round = 0;
+    int64_t t0 = 0;
+    int slot = 0;
+} blink;
+void blink_draw(const NvnState& s, bool drawn, bool mesh, uint64_t ibuf, int count, int first, uint64_t amount,
+                uint64_t args = 0, uint64_t count_addr = 0, int max = 0, int stride = 0) {
+    blink_watch::Piece p;
+    uint64_t h = (uint64_t)s.rt.n;
+    const auto target = [&](const nvn_tex* t, const nvn_view& v, bool has_view) {
+        if (!t) return;
+        h = blink_watch::mix(h, (uint64_t)(uint32_t)t->d.format << 32 | (t->d.width << 16 ^ t->d.height));
+        if (has_view) h = blink_watch::mix(h, (uint64_t)v.base_level << 32 | v.min_layer);
+        if (!p.w) p.w = t->d.width, p.h = t->d.height;
+    };
+    if (s.rt.n > 0) target(s.rt.color[0], s.rt.cview[0], s.rt.has_cview[0]);
+    target(s.rt.depth, s.rt.dview, s.rt.has_dview);
+    for (const float f : s.viewport[0]) h = blink_watch::mix(h, (uint64_t)(int64_t)f);
+    p.pass = h, p.buffer = mesh ? 1 : ibuf ? ibuf : s.vbuf[0].address, p.count = count, p.first = first;
+    blink.frame_draws++;
+    if (!drawn) blink.held++;
+    if (!args) return blink.direct.draw(p, drawn ? amount : 0);
+    // (an indirect draw: the lists' addresses go round from frame to frame, so it is the n-th of its buffer in its pass; what the
+    // GPU left in its arguments is read once the frame is done)
+    p.count = blink.nth[blink_watch::mix(p.pass, p.buffer)]++, p.first = -1;
+    if (!drawn) args = count_addr = 0;
+    blink.now.draws.push_back({p, args, count_addr, max, stride, mesh});
+}
+uint64_t blink_indirect_amount(const BlinkIndirect& d) {
+    if (!d.args) return 0;
+    uint32_t n = (uint32_t)std::max(d.max, 1), got = 0;
+    if (d.count_addr && host->gpu_read(d.count_addr, &got, 4)) n = std::min(n, got);
+    uint64_t sum = 0;
+    for (uint32_t i = 0; i < std::min(n, 256u); i++) {
+        uint32_t a[2]{};
+        if (!host->gpu_read(d.args + (uint64_t)i * (uint32_t)std::max(d.stride, 0), a, sizeof a)) break;
+        sum += d.mesh ? a[0] : (uint64_t)a[0] * a[1];   // (a mesh draw: its tasks; else its indices or vertices, times its instances)
+    }
+    return sum;
+}
+void blink_report(int slot) {
+    using namespace blink_watch;
+    std::vector<Blink> top;
+    for (int k = 0; k < 2; k++) {
+        Watch& w = k ? blink.indirect : blink.direct;
+        const Tally t = w.take(top, 6);
+        blink.sum[k][slot].add(t);
+        if (!t.frames) continue;
+        char line[900];
+        int n = snprintf(line, sizeof line,
+                         "vk: blink: %s, half %d: %s draws: %llu blinks in %llu of %llu frames (%llu with the draw not in the commands), %zu "
+                         "pieces of %llu:", kModeName[slot / 2], slot % 2, k ? "indirect" : "direct", (unsigned long long)t.blinks,
+                         (unsigned long long)t.blinking_frames, (unsigned long long)t.frames, (unsigned long long)t.absent, w.different(),
+                         (unsigned long long)(t.pieces / t.frames));
+        for (const Blink& b : top)
+            if (n > 0 && n < (int)sizeof line)
+                n += snprintf(line + n, sizeof line - n, " [%ux%u buffer %#llx %d from %d: %llu, absent %llu]", b.piece.w, b.piece.h,
+                              (unsigned long long)b.piece.buffer, b.piece.count, b.piece.first, (unsigned long long)b.times,
+                              (unsigned long long)b.absent);
+        logf("%s", line);
+    }
+}
+void blink_table() {
+    using namespace blink_watch;
+    for (int m = 0; m < kModes; m++) {
+        const Tally *d = &blink.sum[0][2 * m], *i = &blink.sum[1][2 * m];
+        const auto a = [](const Tally& t) { return t.frames ? 100.0 * (double)t.blinks / (double)t.frames : 0.0; };
+        const BlinkAnswers& r = blink.answers[m];
+        logf("vk: blink so far: %s: blinks in 100 frames, first half / second (HOS_AB's other value): direct %.1f / %.1f, indirect %.1f / %.1f "
+             "(%llu / %llu frames); visibility answers: %llu written at the replay (%llu over a 0), %llu at the submit (%llu over a 0)",
+             kModeName[m], a(d[0]), a(d[1]), a(i[0]), a(i[1]), (unsigned long long)d[0].frames, (unsigned long long)d[1].frames,
+             (unsigned long long)r.replayed.load(), (unsigned long long)r.replayed_zero.load(), (unsigned long long)r.early.load(),
+             (unsigned long long)r.early_zero.load());
+    }
+    const uint64_t n = blink.steps.load();
+    logf("vk: blink so far: in step: %llu presents waited %.2f ms each, %llu let go after 50 ms; %llu draws held by a render condition or a "
+         "discard; %llu frames' indirect draws not read", (unsigned long long)n, n ? (double)blink.step_ns.load() / 1e6 / (double)n : 0.0,
+         (unsigned long long)blink.steps_late.load(), (unsigned long long)blink.held, (unsigned long long)blink.unread);
+}
+/// A frame of the game's is whole in the replay (do_present): its draws counted, and the way of running of the next
+void blink_present(uint64_t value) {
+    using namespace blink_watch;
+    constexpr int64_t kModeNs = 10000000000, kSettleNs = 1000000000, kWarmNs = 20000000000;
+    const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    const bool playing = blink.frame_draws >= 300;
+    blink.frame_draws = 0;
+    // (with an A/B of the host's the halves are its sides: the first change to its other value is the middle of the first way)
+    static const bool ab = getenv("HOS_AB") && *getenv("HOS_AB") && host->ab_value;
+    if (!blink.t0) {
+        if (ab && ab_running() && host->ab_value("HOS_NATIVE_OCC_RASTER", 1) == 0) blink.t0 = now - kModeNs / 2;
+        else if (!ab && playing) blink.t0 = now + kWarmNs;
+        if (blink.t0) logf("vk: blink: the ways of running go round from here, 10 s each: as now, answers early, in step, reads wait");
+    }
+    const Turn t = blink.t0 ? turn_at(now - blink.t0, kModeNs, kSettleNs) : Turn{};
+    const bool counted = t.settled && playing;
+    blink.direct.end_frame(counted);
+    blink.now.value = value, blink.now.counted = counted, blink.now.slot = 2 * t.mode + t.half;
+    blink.waiting.push_back(std::move(blink.now));
+    blink.now = {};
+    blink.nth.clear();
+    const uint64_t done = completed();
+    while (!blink.waiting.empty() && (done >= blink.waiting.front().value || blink.waiting.size() > 6)) {
+        const BlinkFrame& f = blink.waiting.front();
+        const bool read = done >= f.value;
+        blink.unread += !read;
+        for (const BlinkIndirect& d : f.draws) blink.indirect.draw(d.p, read ? blink_indirect_amount(d) : 0);
+        blink.indirect.end_frame(f.counted && read);
+        blink.waiting.pop_front();
+    }
+    if (t.round != blink.round) {
+        blink_report(blink.slot);
+        if (t.round && t.round % (2 * kModes) == 0) blink_table();
+        blink.round = t.round;
+    }
+    blink.slot = 2 * t.mode + t.half;
+    blink_mode.store(playing ? t.mode : (int)AsNow, std::memory_order_relaxed);   // (a load, a menu: as now)
+}
+/// The visibility answers written at the replay: what the slot held before
+void blink_answer(uint64_t addr, bool early) {
+    uint64_t was = 1;
+    host->gpu_read(addr, &was, 8);
+    BlinkAnswers& r = blink.answers[blink_mode.load(std::memory_order_relaxed)];
+    (early ? r.early : r.replayed).fetch_add(1, std::memory_order_relaxed);
+    if (!was) (early ? r.early_zero : r.replayed_zero).fetch_add(1, std::memory_order_relaxed);
+}
+
 /// The handles already stored, so a rebind of the same ones does not rebuild descriptors
 bool handles_unchanged(const uint64_t* have, const uint64_t* next, int n) {
     if (n < 0) return false;
@@ -2207,6 +2364,7 @@ void replay(VkCommandBuffer& cmd, NvnState& s, const uint8_t* p, const TurfActor
             // after the clear resets it). A GPU-timeline write left the 1 in place for the stream's later conditions on
             // the same words, depending on how far the GPU was: extra clears of the HDR target, black frames at random;
             // and its late write could undo the game's next request. No pass ends for it either.)
+            if (samples && !flag_written && blink_on()) blink_answer(c.addr, false);   // (RX_VK_BLINK_WATCH)
             if (flag_written) guest_cpu_write(c.addr + 8, rec + 1, 8);
             else guest_cpu_write(c.addr, rec, sizeof rec);
             memory_cpu_owned(host->gpu_guest(c.addr), sizeof rec);   // (vk_memory.cpp: kept out of the mirrors' write-backs)
@@ -2552,6 +2710,9 @@ void replay(VkCommandBuffer& cmd, NvnState& s, const uint8_t* p, const TurfActor
                 da.base_instance = d.base_instance, da.instances = d.instances;
                 draw(cmd, s, da);
             }
+            if (blink_on())
+                blink_draw(s, s.render_enabled && !s.raster_discard, false, 0, d.count, d.first,
+                           (uint64_t)std::max(d.count, 0) * (uint64_t)std::max(d.instances, 0));
             s.samples_passed += 16;
             break;
         }
@@ -2565,6 +2726,9 @@ void replay(VkCommandBuffer& cmd, NvnState& s, const uint8_t* p, const TurfActor
                 da.ibuf = d.ibuf;
                 draw(cmd, s, da);
             }
+            if (blink_on())
+                blink_draw(s, s.render_enabled && !s.raster_discard, false, d.ibuf, d.count, d.base_vertex,
+                           (uint64_t)std::max(d.count, 0) * (uint64_t)std::max(d.instances, 0));
             s.samples_passed += 16;
             break;
         }
@@ -2578,6 +2742,8 @@ void replay(VkCommandBuffer& cmd, NvnState& s, const uint8_t* p, const TurfActor
                 da.ibuf = d.ibuf;
                 draw(cmd, s, da);
             }
+            if (blink_on())
+                blink_draw(s, s.render_enabled && !s.raster_discard, false, d.ibuf, 0, 0, 0, d.indirect, d.count_addr, d.max, d.stride);
             s.samples_passed += 16;
             break;
         }
@@ -2609,6 +2775,9 @@ void replay(VkCommandBuffer& cmd, NvnState& s, const uint8_t* p, const TurfActor
                 da.op = p;   // (RX_VK_MESH_CONV=2: mesh_conv_at_barrier's scan named it by this)
                 draw(cmd, s, da);
             }
+            if (blink_on())
+                blink_draw(s, s.render_enabled && !s.raster_discard, true, 0, d.y, d.x, (uint64_t)std::max(d.y, 0), d.indirect,
+                           d.count_addr, d.max, d.stride);
             s.samples_passed += 16;
             break;
         }
@@ -4764,7 +4933,9 @@ void invalidate(uint64_t gpu, uint64_t size) {
             // there: nothing forced, and work stopped behind a signal the CPU has not made yet is not waited for); 2, only
             // the ranges over 16 KiB (tables the CPU acts on, not meters: Hyrule Field's 0x8b040 and 0x9b040 bytes)
             static const int exact_env = getenv("RX_VK_READBACK_EXACT") ? atoi(getenv("RX_VK_READBACK_EXACT")) : 0;
-            const bool exact = behind && (exact_env == 1 || (exact_env == 2 && size > 0x4000));
+            // (RX_VK_BLINK_WATCH's "reads wait": every one, for its turn)
+            const bool reads_wait = blink_mode.load(std::memory_order_relaxed) == blink_watch::ReadsWait;
+            const bool exact = behind && (reads_wait || exact_env == 1 || (exact_env == 2 && size > 0x4000));
             static std::atomic<int64_t> st_early_waits{0}, st_early_ns{0}, st_early_whole{0};   // (RX_VK_READBACK_EARLY)
             static std::atomic<int64_t> st_early_rec{0}, st_early_rec_ns{0}, st_early_rec_late{0};   // (and the waits for the writer's recording first)
             if (behind0 && !no_catchup) {   // (work handed over may write it back too)
@@ -4796,7 +4967,7 @@ void invalidate(uint64_t gpu, uint64_t size) {
                 vkGetSemaphoreCounterValue(dev.device, rec_timeline, &l_done);
             }
             const bool pending = v > completed(), newest = pending && v >= f0;
-            const bool late = pending && readback_late_wanted(size, newest);   // (RX_VK_READBACK_LATE: read without its wait)
+            const bool late = pending && !reads_wait && readback_late_wanted(size, newest);   // (RX_VK_READBACK_LATE: read without its wait)
             if (rb_writers_on() && pending && !late && !rb_probe_only())
                 rb_diag_wait(gpu, size, rbd, whole, part, unforced && whole > completed());
             // (longshot) RX_VK_READBACK_EARLY (on where no pool has a mirror): pages written in place (the Steam Deck's every page) wait for
@@ -6375,6 +6546,7 @@ void do_present(const nvn_tex* t, const int crop[4], uint64_t native_generation 
         full_barrier(r.cmd);
         presents++;
         presents_now = presents;
+        if (blink_on()) blink_present(rec_cur_value);
         rec::note_frame();   // (RX_VK_RECORDER_PARTS: the recorder's stats line, a frame)
         new_refuse_test(presents);
         if (ab_running()) st_mc_frames[std::clamp(mesh_conv_mode(), 0, 2)]++;   // (RX_VK_MESH_CONV's A/B: the frame's side)
@@ -9962,6 +10134,20 @@ TurfActorSnapshot capture_turf_actor() {
         snapshot.valid = host->turf_actor_position(snapshot.position) != 0;
     return snapshot;
 }
+/// (Grapnel Shot Next) RX_VK_OCC_EARLY=1: with the real occlusion queries off (the console's default) every samples-passed report
+/// reads "visible", but only once the replay has got to it. With the render thread the game is up to a frame ahead of that, and
+/// occ_visible_ahead, which covers it, runs with real queries only. Written here instead, at the submit, on the game's thread.
+/// Off unless set; RX_VK_BLINK_WATCH tries it in its turn
+void occ_answers_early(const uint64_t* handles, int n) {
+    static const bool usable = !getenv("RX_VK_OCC_FIXED"), always = usable && env_on("RX_VK_OCC_EARLY");
+    const bool turn = usable && blink_mode.load(std::memory_order_relaxed) == blink_watch::AnswersEarly;
+    if ((!always && !turn) || occ_can_list()) return;
+    const bool watch = blink_on();
+    occ_ahead_walk(handles, n, 0, nullptr, [&](uint64_t addr) {
+        if (watch) blink_answer(addr, true);
+        host->gpu_write(addr, &kOccVisible, 8);
+    });
+}
 void submit_q(const uint64_t* handles, int n, uint64_t queue) {
 #ifdef TRACY_ENABLE
     HT_SCOPE("rx submit_q (game thread)");
@@ -10007,6 +10193,7 @@ void submit_q(const uint64_t* handles, int n, uint64_t queue) {
         return do_submit(handles, n, turf_actor);
     }
     std::lock_guard lk(submit_order_mu);
+    occ_answers_early(handles, n);
     Job j{JOB_SUBMIT};
     j.turf_actor = capture_turf_actor();
     memory_capture_submit();   // (the pages as they are now, on the game's thread: vk_memory.cpp)
@@ -10032,6 +10219,21 @@ void submit_q(const uint64_t* handles, int n, uint64_t queue) {
 }
 void submit(const uint64_t* handles, int n) {
     submit_q(handles, n, 0);
+}
+/// (RX_VK_BLINK_WATCH's "in step") The present returns once the GPU has done all that was handed over, 50 ms at most
+void blink_in_step() {
+    if (blink_mode.load(std::memory_order_relaxed) != blink_watch::InStep) return;
+    const int64_t t0 = bh_now();
+    wait_queue_empty();
+    constexpr uint64_t limit_ns = 50000000;
+    const uint64_t v = fence(), spent = queue_flush_for(FR_VALUE, limit_ns);
+    rec::Settled settled;
+    VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
+    wi.semaphoreCount = 1;
+    wi.pSemaphores = &timeline;
+    wi.pValues = &v;
+    if (vkWaitSemaphores(dev.device, &wi, spent < limit_ns ? limit_ns - spent : 0) == VK_TIMEOUT) blink.steps_late++;
+    blink.steps++, blink.step_ns += (uint64_t)(bh_now() - t0);
 }
 void present_tagged(const nvn_tex* t, const int crop[4], uint64_t generation) {
     fps_presented();   // (the FPS counter: the game's frame ends here, on its presenting thread)
@@ -10110,6 +10312,7 @@ void present_tagged(const nvn_tex* t, const int crop[4], uint64_t generation) {
     if (crop) std::memcpy(j.crop, crop, sizeof j.crop), j.has_crop = true;
     j.game_at = game_at;
     enqueue(std::move(j));
+    blink_in_step();
 }
 void texture_released_of(const nvn_tex* t) {
     if (!t) return;
