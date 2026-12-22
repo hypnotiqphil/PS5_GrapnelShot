@@ -427,6 +427,7 @@ SW(RX_VK_FG_TIMELINE, kill, bool, "on: each frame of a fixed frame generation mu
 SW(RX_VK_FIXED_SHARE_EASU, kill, bool, "on: a fixed share's network left out (Render 67%, 58%, 50%) is stretched by AMD FSR 1 EASU", "=0 stretches it linearly, as before.")
 SW(RX_VK_FLASH, diag, bool, "off", "=1 runs the flash detector on shots: writes the three frames around a one-frame flash and dumps the next.")
 SW(RX_VK_FLASH_CELLS, diag, int, "40", "How many cells must flash for the detector to report one.")
+SW(RX_VK_FLASH_DARK, diag, int, "0: off", "<percent> also reports a twelfth of the picture that falls under that share of its brightness, for as many frames as it stays there.")
 SW(RX_VK_FLASH_DIFF, diag, int, "48", "Per-cell brightness difference the flash detector counts as a flash.")
 SW(RX_VK_FLASH_DUMPS, diag, int, "6", "How many frame dumps the flash detector may ask for.")
 SW(RX_VK_FLASH_RECORD, diag, string, "no draws recorded", "Records the draws of the listed program keys (hex, comma separated) per frame for flash hunting.")

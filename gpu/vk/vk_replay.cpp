@@ -47,6 +47,7 @@
 #include "vk_draw.h"
 #include "mesh_conv.h"   // (RX_VK_MESH_CONV=2: the indirect mesh draws after a barrier of the game's, scanned there)
 #include "vk_dump.h"
+#include "dark_watch.h"   // (Grapnel Shot Next: RX_VK_FLASH_DARK)
 #include "vk_paths.h"   // (log_path: the frame trace in the game folder's logs/)
 #include "vk_gprof.h"
 #include "vk_framegen.h"
@@ -6786,6 +6787,24 @@ void do_present(const nvn_tex* t, const int crop[4], uint64_t native_generation 
                             (*small)[(y * W + x) * 3 + ch] = (uint8_t)(sum / samples);
                         }
                     }
+                }
+                // (Grapnel Shot Next, RX_VK_FLASH_DARK=<percent>: and a part of the picture that falls under that share of its brightness and stays
+                // there, for as many frames as it lasts: dark_watch.h. Its first picture is written as dark_<present>.png)
+                static const int dark_below = getenv("RX_VK_FLASH_DARK") ? atoi(getenv("RX_VK_FLASH_DARK")) : 0;
+                if (dark_below > 0) {
+                    static DarkWatch watch;
+                    static int dark_left = 40;
+                    const DarkWatch::Said d = watch.next(small->data(), (int)W, (int)H, dark_below);
+                    if (d.began) {
+                        logf("vk: dark at present %lld: %d of %d blocks, %d where it was %d", (long long)at_present, d.blocks,
+                             DarkWatch::BLOCKS, d.now, d.before);
+                        if (dark_left > 0) {
+                            dark_left--;
+                            const std::string name = std::string(shots) + "/dark_" + std::to_string(at_present) + ".png";
+                            std::thread([px, name] { write_png(name.c_str(), px->data(), kShotW, kShotH); }).detach();
+                        }
+                    }
+                    if (d.over) logf("vk: dark over at present %lld, after %d frames", (long long)at_present, d.frames);
                 }
                 static std::shared_ptr<std::vector<uint8_t>> sa, sb, pa, pb;
                 static int64_t present_b = -1;
