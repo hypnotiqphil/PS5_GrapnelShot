@@ -4639,9 +4639,10 @@ size_t dead_send(uint64_t completed, uint64_t& sent) {
 // RX_VK_ROOM_MB=<MiB>: the direct memory to keep free (640; 0: off, as before). First what is on its way out is destroyed, then
 // sampled textures unused for 120 presents go, the oldest first; and with less than 128 MiB over the title's memory floor left,
 // the render targets waiting in the pool and the textures unused for 8. All of it as the eviction pass does at a present, and only
-// what the GPU was past at the last one. Only the console measures its free memory (hos_ps5_free_estimate): elsewhere this does
-// nothing, unless RX_VK_ROOM_TEST_MB=<MiB> says to do as if there were that much for all the renderer takes. Not with RX_VK_COMPACT,
-// whose open pass holds what is let go
+// what the GPU was past at the last one. And before an image is refused for want of memory, the textures unused for 2 presents
+// (tex_peaks.h's LastResort; RX_VK_ROOM_LAST=0: refused at once, as before). Only the console measures its free memory
+// (hos_ps5_free_estimate): elsewhere this does nothing, unless RX_VK_ROOM_TEST_MB=<MiB> says to do as if there were that much for all
+// the renderer takes. Not with RX_VK_COMPACT, whose open pass holds what is let go
 constexpr uint64_t kRoomSpare = 128ull << 20;   // (over the line, so that not every image needs a pass; and over the floor)
 constexpr uint64_t kRoomBlock = 16ull << 20;    // (a small image's place may take a new block: RX_VK_VMA_BLOCK_MB)
 int64_t room_free() { return direct_free(); }   // (bytes; -1: not known. vk_vma.cpp)
@@ -4736,13 +4737,42 @@ bool room_make(uint64_t bytes) {
     }
     return !bytes || tex_peaks::room_enough(room_free(), bytes, room_floor(), kRoomBlock);
 }
+/// An image of `bytes` would be refused: what else may go for it, the pooled targets and the textures unused for 2 presents, the oldest
+/// first, whatever the last pass found. True: there is room for it now
+bool room_last(uint64_t bytes) {
+    static const bool on = env_on_or("RX_VK_ROOM_LAST", 1);
+    static tex_peaks::LastResort rule;
+    if (!on || !room_line() || !rule.now(frame_no)) return false;
+    const auto t0 = std::chrono::steady_clock::now();
+    const int64_t before = room_free();
+    const int64_t need = (int64_t)(room_floor() + std::max(bytes, kRoomBlock) + kRoomSpare);
+    uint64_t went = 0, sent = 0;
+    size_t young = 0, targets = 0;
+    const auto bury = [&] { dead_send(completed_value, sent), reap_now(UINT64_MAX, true), reap_now(UINT64_MAX, false); };
+    const uint8_t pressure = pool_pressure;
+    pool_pressure = 2;
+    while (const size_t k = pool_trim()) targets += k;
+    pool_pressure = pressure;
+    bury();
+    if (room_free() < need) young = room_textures((uint64_t)(need - room_free()), 2, went), bury();
+    rule.passed(frame_no, room_free() >= need);
+    static uint64_t passes, all_n, all_b;
+    passes++, all_n += young, all_b += went;
+    if (passes <= 40 || passes % 50 == 0)
+        logf("vk: room, the last resort: %lld MiB of direct memory free and %llu KB asked for: %zu textures unused 2 presents went (%llu MB), and "
+             "%zu pooled targets; %lld MiB free now, in %.1f ms; so far %llu passes, %llu textures (%llu MB)", (long long)(before >> 20),
+             (unsigned long long)(bytes >> 10), young, (unsigned long long)(went >> 20), targets, (long long)(room_free() >> 20),
+             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), (unsigned long long)passes,
+             (unsigned long long)all_n, (unsigned long long)(all_b >> 20));
+    return tex_peaks::room_enough(room_free(), bytes, room_floor(), kRoomBlock);
+}
 /// (create) room for the image about to be made. False: it is not to be asked of the driver, for want of memory
 bool room_for(ImageNeed& need) {
     const int64_t free = room_free();
     if (free < 0 || free >= (int64_t)(room_line() + (1024ull << 20))) return true;   // (far from it, as nearly always: its size not asked)
     need.get();
     const uint64_t bytes = std::max<uint64_t>(need.mr.size, 1);
-    if (room_make(bytes)) return true;
+    if (room_make(bytes) || room_last(bytes)) return true;
     static uint64_t refused;
     if (refused++ < 40 || refused % 1000 == 0)
         logf("vk: room: an image of %llu KB NOT MADE with %lld MiB of direct memory free: the title would end itself over it at its "

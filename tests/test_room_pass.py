@@ -1,5 +1,6 @@
 """(ps5, Grapnel Shot Next) The pass that makes room before an image is made, vk_texture.cpp's own code, over stand-ins, with the address
-sanitizer: going into Hyrule Castle Town as it was on 22/12/2026, a console with nothing old to let go of, and a long session at random.
+sanitizer: going into Hyrule Castle Town as it was on 22/12/2026, a console with nothing old to let go of, the last resort before an image
+is refused (Castle Town at 1440p), and a long session at random.
 The rule alone (tex_peaks::Room) is in test_tex_keep.py; the order of the calls in the renderer too."""
 import argparse
 from pathlib import Path

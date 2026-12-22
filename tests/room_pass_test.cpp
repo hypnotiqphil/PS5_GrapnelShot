@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <random>
@@ -38,13 +39,13 @@ struct Gone { uint64_t bytes, value; };
 std::vector<Gone> dead, on_its_way;
 std::vector<uint64_t> pool;   // (the render targets waiting in it)
 size_t went_n, lines;
-uint64_t went_newest, need_unused = 8;
-bool lost_last;
+uint64_t went_newest;
+bool env_on_or(const char*, bool) { return true; }
 uint64_t evicted_key(uint64_t gpu, uint32_t w, uint32_t h, uint32_t fmt) { return gpu ^ (uint64_t)w << 40 ^ (uint64_t)h << 20 ^ fmt; }
 void watch_tex(const Texture*, const char*) {}
 void destroy_later(Texture& t, uint64_t completed) {
     NEED(completed == completed_value, "another completed value");
-    NEED(t.last_frame + 8 <= frame_no, "#%u went though used %llu presents ago", t.id, (unsigned long long)(frame_no - t.last_frame));
+    NEED(t.last_frame + 2 <= frame_no, "#%u went though used %llu presents ago", t.id, (unsigned long long)(frame_no - t.last_frame));
     NEED(t.last_value <= completed_value, "#%u went with the GPU not past it", t.id);
     NEED(!t.gpu_written && !t.sparse && !t.retiring, "#%u may not go", t.id);
     dead.push_back({t.bytes + t.pad, t.last_value});
@@ -82,10 +83,12 @@ size_t pool_trim() {   // (all of the pool under pressure 2, a few at a time)
     return k;
 }
 bool compact_on() { return false; }
+bool kinds[4096];   // (which lines were the last resort's)
 void logf(const char* f, ...) {
     char line[700];
     va_list a;
     va_start(a, f), std::vsnprintf(line, sizeof line, f, a), va_end(a);
+    if (lines < 4096) kinds[lines] = std::strstr(line, "the last resort") != nullptr;
     if (lines++ < 3) std::printf("   %s\n", line);
 }
 struct ImageNeed { struct { uint64_t size; } mr; void get() {} };
@@ -133,7 +136,7 @@ int main() {
     }
     {   // nothing old: the young ones and the pooled targets go; and when that is not enough the image is not asked for
         start(300 + 90 + 40, 200000);
-        for (int i = 0; i < 90; i++) add(MB, frame_no - (i < 60 ? 30 : 2), completed_value - 1);
+        for (int i = 0; i < 90; i++) add(MB, frame_no - (i < 60 ? 30 : 1), completed_value - 1);
         for (int i = 0; i < 10; i++) pool.push_back(4 * MB), hos_ps5_free_estimate -= 4 * (int64_t)MB;
         ImageNeed small{{100 * MB}}, big{{298 * MB}};
         NEED(room_for(small), "100 MiB may be made with %lld free", (long long)(hos_ps5_free_estimate / (int64_t)MB));
@@ -142,6 +145,30 @@ int main() {
         NEED(!room_for(big), "298 MiB may not be made with %lld free", (long long)(hos_ps5_free_estimate / (int64_t)MB));
         NEED(textures.size() == 30, "the ones in use are still there");
         sound("too little");
+    }
+    {   // the last resort, Castle Town at 1440p: 215 MiB free, a pass that found nothing a moment ago, the screen's own target asked for
+        start(215 + 200 + 90, 250000);
+        for (int i = 0; i < 200; i++) add(MB, frame_no, completed_value + 20);   // (this view)
+        for (int i = 0; i < 90; i++) add(MB, frame_no - 6, completed_value - 1);   // (what the camera has just left)
+        ImageNeed screen{{8 * MB}};
+        NEED(!room_make(screen.mr.size), "the usual pass takes nothing used six presents ago: %lld MiB free", (long long)(hos_ps5_free_estimate / (int64_t)MB));
+        NEED(room_for(screen), "the screen's target is refused with 90 MB of it to let go");
+        NEED(went_n > 0 && textures.size() >= 200 && hos_ps5_free_estimate >= (int64_t)(224 * MB), "%zu went, %zu left, %lld MiB free", went_n, textures.size(),
+             (long long)(hos_ps5_free_estimate / (int64_t)MB));
+        sound("the last resort");
+        // all of it in use: refused, and the table is looked through once a present for it, not at every image
+        for (auto& kv : textures) kv.second->last_frame = frame_no;
+        hos_ps5_free_estimate = 210 * (int64_t)MB;
+        frame_no++;
+        const size_t said = lines;
+        for (int i = 0; i < 50; i++) NEED(!room_for(screen), "an image takes the title below its floor");
+        size_t passes = 0;
+        for (size_t i = said; i < lines && i < 4096; i++) passes += kinds[i];
+        NEED(passes == 1, "%zu passes of the last resort in one present", passes);
+        frame_no += 2, completed_value += 40;   // (the GPU past it all)
+        const size_t before = went_n;
+        NEED(room_for(screen) && went_n > before, "two presents later what was in use may go");
+        sound("the last resort, again");
     }
     {   // a long session at random: never one in use, never below the floor for an image, the books always right
         std::mt19937 rng(20261222);
@@ -154,7 +181,7 @@ int main() {
             for (int i = 0; i < news; i++) {
                 ImageNeed need{{(1 + rng() % 8) * MB / (1 + rng() % 4)}};
                 std::vector<uint32_t> before;
-                if (i == 0) for (auto& kv : textures) if (kv.second->last_frame + 8 > frame_no) before.push_back(kv.first);
+                if (i == 0) for (auto& kv : textures) if (kv.second->last_frame + 2 > frame_no) before.push_back(kv.first);
                 if (!room_for(need)) { refused++; continue; }
                 NEED(hos_ps5_free_estimate - (int64_t)need.mr.size >= 192 * (int64_t)MB, "an image takes the title below its floor");
                 add(need.mr.size, frame_no, frame_no * 10, rng() % 40 == 0), made++;

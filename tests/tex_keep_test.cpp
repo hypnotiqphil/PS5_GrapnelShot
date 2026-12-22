@@ -81,7 +81,7 @@ int main() {
         using tex_peaks::room_may_go;
         CHECK("left behind", room_may_go(1000, 880, 120, false, 50, 60));
         CHECK("used 119 presents ago", !room_may_go(1000, 881, 120, false, 50, 60));
-        CHECK("never one used in the last 8, whatever is asked", !room_may_go(1000, 993, 0, false, 50, 60) && room_may_go(1000, 992, 0, false, 50, 60));
+        CHECK("never one used in this present or the last, whatever is asked", !room_may_go(1000, 999, 0, false, 50, 60) && room_may_go(1000, 998, 0, false, 50, 60));
         CHECK("nor one the GPU may still read", !room_may_go(1000, 100, 120, false, 61, 60));
         CHECK("nor one the GPU drew", !room_may_go(1000, 100, 120, true, 50, 60));
     }

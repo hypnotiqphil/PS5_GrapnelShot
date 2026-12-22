@@ -172,12 +172,23 @@ struct Room {
     void passed(int64_t free, uint64_t bytes, uint64_t frame) { left_then = free - (int64_t)bytes, frame_then = frame; }
 };
 
-// A texture such a pass may let go of in the middle of a frame: unused for that many presents (at least 8, as for the pass at a
-// present: what a draw being recorded has looked up was used in this one), the GPU past its last use, and never drawn by the
-// GPU (its texels are the game's memory: one made again is uploaded from there)
+// A texture such a pass may let go of in the middle of a frame: unused for that many presents (at least 2: what a draw being
+// recorded has looked up was used in this one), the GPU past its last use, and never drawn by the GPU (its texels are the game's
+// memory: one made again is uploaded from there)
 inline bool room_may_go(uint64_t frame, uint64_t last_frame, uint64_t unused, bool gpu_written, uint64_t last_value, uint64_t completed) {
-    return !gpu_written && last_value <= completed && frame >= last_frame + (unused < 8 ? 8 : unused);
+    return !gpu_written && last_value <= completed && frame >= last_frame + (unused < 2 ? 2 : unused);
 }
+
+// The last resort: an image is about to be refused, and what it was for would be left out of the picture (black for a moment: over
+// 1,000 of them in 26 s of Castle Town at 1440p, 22/12/2026, among them the screen's own render targets). Room's wait between two
+// passes does not hold then, and what the last two presents did not use goes too: once a present, or again when the pass before it
+// this present found all it wanted
+struct LastResort {
+    uint64_t frame_then = UINT64_MAX;
+    bool found_then = false;
+    bool now(uint64_t frame) const { return frame != frame_then || found_then; }
+    void passed(uint64_t frame, bool found) { frame_then = frame, found_then = found; }
+};
 
 // The image may be asked of the driver: its memory, or the block it goes into, leaves the title's memory floor and a little more.
 // Else the title would end itself over it (host/posix/ps5_platform.c): it is not made, and asked for again at its next use
