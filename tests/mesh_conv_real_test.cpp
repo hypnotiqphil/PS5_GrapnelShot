@@ -82,6 +82,7 @@ bool gprof_on() { return false; }
 bool bind_descriptors(VkCommandBuffer, int, Program&) { return true; }
 void push_constants(VkCommandBuffer, Program&, void*, uint32_t) {}
 void fallback_warp_counters(VkCommandBuffer, const FallbackBuffers&) {}
+void hidden_note_draw(VkCommandBuffer, const Program&, VkBuffer, VkDeviceSize, int32_t, bool) {}   // (a report's, off: hidden_check.h)
 namespace rt {   // (vk_rt.h: ray tracing off here)
 bool on() { return false; }
 void scene_fallback_recorded(VkCommandBuffer, const Program&) {}
