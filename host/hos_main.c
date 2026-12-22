@@ -116,6 +116,10 @@ static double trail_ms(void) {
 #include <sys/syscall.h>
 #include <sys/stat.h>
 #endif
+#ifndef HOS_TRAIL   /* (Windows, which has none of the block above: nothing there either) */
+#define HOS_TRAIL(...) ((void)0)
+#define HOS_TRAIL_MEM(...) ((void)0)
+#endif
 #include "steam_shader_env.h"
 #include "hos_atomic_file.h"   /* (the files the saves' move copies, saves-moved.txt and the stand-ins' clean-up: whole or not at all) */
 /* (linux) the separator of the paths the executable's folder is joined with */
