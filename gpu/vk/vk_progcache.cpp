@@ -1050,7 +1050,8 @@ struct PackedSpirv {
     PackedSpirv& operator=(const PackedSpirv&) = delete;
     ~PackedSpirv();
 };
-/// A region for the packings' store: the console's flexible memory, as long as 80 MiB of it stay free for the system and its threads
+/// A region for the packings' store: the console's flexible memory, as long as 80 MiB of it stay free for the system and its threads, out of
+/// the driver's addresses (pack_store.h)
 void* pack_region(size_t bytes) {
 #ifdef _WIN32
     (void)bytes;
@@ -1061,8 +1062,10 @@ void* pack_region(size_t bytes) {
     size_t free = 0;
     if (sceKernelAvailableFlexibleMemorySize(&free) != 0 || free < bytes + keep) return nullptr;
 #endif
-    void* const p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    return p == MAP_FAILED ? nullptr : p;
+    return pack_store::placed(bytes, [](void* near, size_t n) -> void* {
+        void* const p = mmap(near, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        return p == MAP_FAILED ? nullptr : p;
+    }, [](void* p, size_t n) { munmap(p, n); });
 #endif
 }
 /// (ps5, Grapnel Shot Next, 2026-12-22) Where the packings go: pack_store.h says why. Null: the heap, as before (RX_VK_PACK_FLEX=0; and
@@ -1298,8 +1301,9 @@ void lazy_modules_report() {
          freed, drop_packed_on() ? "" : " (RX_VK_DROP_PACKED=0)", (long long)lazy_free_mb());
     if (!packs()) return;
     const pack_store::Store::Stats m = packs()->stats();
-    logf("vk: the packings' own memory (flexible, not direct; RX_VK_PACK_FLEX=0: the heap's): %lld KB of them in %lld MB, %lld free pieces, "
-         "the largest %lld KB; %lld KB in the heap for want of room", (long long)(m.used >> 10), (long long)(m.held >> 20), (long long)m.pieces,
+    logf("vk: the packings' own memory (flexible, not direct; RX_VK_PACK_FLEX=0: the heap's): %lld KB of them in %lld MB from %#llx, %lld free "
+         "pieces, the largest %lld KB; %lld KB in the heap for want of room", (long long)(m.used >> 10), (long long)(m.held >> 20),
+         (unsigned long long)m.first, (long long)m.pieces,
          (long long)(m.largest >> 10), (long long)std::max<int64_t>(packed - freed - (int64_t)(m.used >> 10), 0));
 }
 // ---- (ps5, lot 87) end of the lazy shader modules ----

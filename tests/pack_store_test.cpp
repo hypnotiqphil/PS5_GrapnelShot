@@ -30,8 +30,30 @@ struct Piece {
     void write() const { for (size_t i = 0; i < n; i++) at[i] = (uint8_t)(mark + i); }
 };
 
+/// Where a region goes (placed), with a system of numbers alone: `gives` says where what is asked for near an address lands
+template <class Gives>
+static uintptr_t place(Gives&& gives, int* tries, int* kept) {
+    *tries = *kept = 0;
+    void* const p = pack_store::placed(pack_store::kRegion, [&](void* near, size_t) { ++*tries, ++*kept; const uintptr_t at = gives((uintptr_t)near); if (!at) --*kept; return (void*)at; },
+                                       [&](void*, size_t) { --*kept; });
+    return (uintptr_t)p;
+}
+
 int main() {
     using pack_store::kRegion;
+    {
+        int tries, kept;
+        const uintptr_t G = 1ull << 30;
+        NEED(place([](uintptr_t near) { return near; }, &tries, &kept) == 16 * G && tries == 1 && kept == 1, "at 16 GiB when that is free");
+        NEED(place([&](uintptr_t near) { return near + 3 * G; }, &tries, &kept) == 19 * G && tries == 1, "or the next place after it");
+        NEED(place([&](uintptr_t) { return 8 * G; }, &tries, &kept) == 0 && tries == pack_store::kPlaceTries && kept == 0,
+             "never in the driver's 4 GiB, whatever the system does: all given back");
+        NEED(place([&](uintptr_t) { return 12 * G - kRegion / 2; }, &tries, &kept) == 0 && kept == 0, "nor half in them");
+        NEED(place([&](uintptr_t near) { return near < 24 * G ? 9 * G : near; }, &tries, &kept) == 24 * G && tries == 3 && kept == 1, "asked again further up");
+        NEED(place([&](uintptr_t) { return 256 * G; }, &tries, &kept) == 0 && kept == 0, "nor in the driver's own memory");
+        NEED(place([&](uintptr_t) { return 256 * G - kRegion; }, &tries, &kept) == 256 * G - kRegion && kept == 1, "up to its first byte");
+        NEED(place([](uintptr_t) { return (uintptr_t)0; }, &tries, &kept) == 0 && tries == 1 && kept == 0, "none to have: not asked again");
+    }
     {
         pack_store::Store s(region);
         most = 1, asked = 0;
@@ -44,6 +66,7 @@ int main() {
         NEED(s.stats().pieces == 2 && s.stats().used == 256, "two beside each other are one");
         s.give(c, 200);
         NEED(s.stats().pieces == 1 && s.stats().largest == kRegion && s.stats().used == 0, "all of it back is a whole region");
+        NEED(s.stats().first == (uintptr_t)a, "it says where its first region is");
         uint8_t* const whole = s.take(kRegion);
         NEED(whole == a && !s.take(1) && asked == 2, "no second region: refused");
         s.give(whole, kRegion);
