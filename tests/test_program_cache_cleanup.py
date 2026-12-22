@@ -11,6 +11,10 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))   # (python -I leaves the check's own folder off the path)
+from srccut import PACKED_SPIRV, STAGE_MODULES   # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -48,7 +52,7 @@ class CacheModuleCleanupTests(unittest.TestCase):
         directory = Path(cls.temporary.name).resolve()
         source = _with_cache(SOURCE)
         header = (ROOT / 'gpu/vk/vk_shader.h').read_text(encoding='utf-8')
-        structs = '\n'.join(block(header, marker) + ';' for marker in ('struct Stage {', 'struct Program {'))
+        structs = PACKED_SPIRV + '\n'.join(block(header, marker) + ';' for marker in ('struct Stage {', 'struct Program {'))
         # (Program holds a mod's curve hook by pointer: vk_shader.h's program_hooks::Curve, declared only)
         structs = 'namespace program_hooks { struct Curve; }\n' + structs
         structs += '\n' + block(source, 'struct DiskRecord {') + ';'
@@ -59,7 +63,7 @@ class CacheModuleCleanupTests(unittest.TestCase):
             serialization = block(source, 'struct Reader {') + ';\n' + serialization
         functions += '\n' + serialization + block(source, 'void program_cache_save(')
         functions += '\n' + block(source, 'bool program_cache_payload(')
-        functions += '\n' + block(source, 'void program_cache_read(')
+        functions += STAGE_MODULES + block(source, 'void program_cache_read(')
         # (a compute program's variants read without their code, which program_cache_load does for a compute key:
         # tests/test_program_cache_one_variant.py. These records are graphics programs', read whole)
         if 'std::mutex light_mu;' in source:

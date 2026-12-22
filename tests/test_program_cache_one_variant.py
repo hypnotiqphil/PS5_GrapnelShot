@@ -21,6 +21,10 @@ import argparse
 import subprocess
 import tempfile
 from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))   # (python -I leaves the check's own folder off the path)
+from srccut import PACKED_SPIRV, STAGE_MODULES   # noqa: E402
 
 RUN_ALL_ARGS = ["--cxx", "{cxx}"]
 
@@ -46,7 +50,7 @@ def main():
     cache_h = (ROOT / "gpu/vk/vk_progcache.h").read_text(encoding="utf-8")
     header = (ROOT / "gpu/vk/vk_shader.h").read_text(encoding="utf-8")
     draw = (ROOT / "gpu/vk/vk_draw.cpp").read_text(encoding="utf-8")
-    structs = "\n".join(block(header, m) + ";" for m in ("struct Stage {", "struct Program {"))
+    structs = PACKED_SPIRV + "\n".join(block(header, m) + ";" for m in ("struct Stage {", "struct Program {"))
     # (Program holds a mod's curve hook by pointer: vk_shader.h's program_hooks::Curve, declared only)
     structs = "namespace program_hooks { struct Curve; }\n" + structs
     structs += "\n" + block(cache_h, "struct DiskRecord {") + ";"
@@ -55,7 +59,7 @@ def main():
     functions += "\n" + block(cache_h, "struct Reader {") + ";\n"
     functions += cache[cache.index("void put_bytes("):cache.index("void program_cache_save(")]
     functions += block(cache, "void program_cache_save(") + "\n" + block(cache, "bool program_cache_payload(") + "\n"
-    functions += block(cache, "void program_cache_read(") + "\n"
+    functions += STAGE_MODULES + block(cache, "void program_cache_read(") + "\n"
     functions += cache[cache.index("namespace {\nstd::mutex light_mu;"):cache.index("/// (shader_mu held) the kept variants of key go to its list")]
     functions += block(cache, "void program_cache_load(").replace("bool keep) {", "bool keep = false) {")
     # the dispatch: a program is made whole before its module is used, in both places

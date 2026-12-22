@@ -1065,6 +1065,12 @@ namespace {
 std::atomic<int64_t> lazy_stages_n{0}, lazy_plain_bytes{0}, lazy_packed_bytes{0}, lazy_made{0}, lazy_made_failed{0};
 bool lazy_tagged(VkShaderModule m) { return ((uintptr_t)m & 1) != 0; }
 const PackedSpirv* lazy_of(VkShaderModule m) { return reinterpret_cast<const PackedSpirv*>((uintptr_t)m & ~(uintptr_t)1); }
+PFN_vkCreateGraphicsPipelines real_graphics = nullptr;
+PFN_vkCreateComputePipelines real_compute = nullptr;
+PFN_vkDestroyShaderModule real_destroy_module = nullptr;
+/// Whether a stage may be given a stand-in: the pipeline functions know one only once lazy_modules_install has put its own in
+/// their place (set before any other thread asks), and the driver would take a stand-in for one of its modules
+std::atomic<bool> lazy_ready{false};
 /// The stand-in for a stage's SPIR-V, packed into st.packed; null when the program is one the driver faulted on (as make_module)
 VkShaderModule lazy_pack(Stage& st, const std::vector<uint32_t>& spirv, uint64_t key) {
     if (driver_faulted_program(key) || spirv.empty()) return VK_NULL_HANDLE;
@@ -1097,9 +1103,6 @@ VkShaderModule lazy_make(VkShaderModule tagged) {
     lazy_made++;
     return m;
 }
-PFN_vkCreateGraphicsPipelines real_graphics = nullptr;
-PFN_vkCreateComputePipelines real_compute = nullptr;
-PFN_vkDestroyShaderModule real_destroy_module = nullptr;
 /// The stages with stand-ins given real modules (copies of the caller's); false when one could not be made
 bool lazy_stages(const VkPipelineShaderStageCreateInfo* in, uint32_t n, std::vector<VkPipelineShaderStageCreateInfo>& out,
                  std::vector<VkShaderModule>& temps) {
@@ -1191,6 +1194,19 @@ void grave_sweep() {
     std::lock_guard lk(grave_mu);
     grave_sweep_locked(std::chrono::steady_clock::now());
 }
+/// What a stage read from the cache is given: a stand-in, its SPIR-V packed into st.packed, or the driver's module as before (off,
+/// or the packing was not made)
+VkShaderModule stage_module(Stage& st, const std::vector<uint32_t>& spirv, uint64_t key) {
+    if (lazy_ready.load(std::memory_order_acquire))
+        if (const VkShaderModule m = lazy_pack(st, spirv, key)) return m;
+    return make_module(spirv, key, nullptr);
+}
+/// A stage's module let go, its packing with it (kPackedGrace later). A stand-in's address is its packing's, so both go together
+void stage_module_drop(Stage& st) {
+    if (lazy_tagged(st.module)) lazy_retire(st);
+    vkDestroyShaderModule(dev.device, st.module, nullptr);   // (lazy_destroy_module: a stand-in is no module of the driver's)
+    st.module = VK_NULL_HANDLE;
+}
 std::atomic<int64_t> loaded_dropped{0};   // (modules let go by program_cache_drop_loaded)
 /// The free direct memory in MiB on the console, for the report (-1: not known, elsewhere)
 int64_t lazy_free_mb() {
@@ -1218,6 +1234,7 @@ void lazy_modules_install() {
     vkx::vkCreateGraphicsPipelines = lazy_create_graphics;
     vkx::vkCreateComputePipelines = lazy_create_compute;
     vkx::vkDestroyShaderModule = lazy_destroy_module;
+    lazy_ready.store(true, std::memory_order_release);
     logf("vk: lazy shader modules (Longshot Oberon's): the programs read from the program cache keep their SPIR-V packed and make "
          "a module only for a pipeline build (RX_VK_LAZY_MODULES=0: a module each, as before); a let-go stage's packing freed %lld s "
          "later %s; the modules of a program read when the game makes it let go once its noted pipelines are built %s",
@@ -1311,7 +1328,7 @@ void program_cache_read(FILE* in, std::mutex* mu, uint64_t key, const std::vecto
                 ok = false;
                 break;
             }
-            st.module = make_module(spirv, key, nullptr);
+            st.module = stage_module(st, spirv, key);   // (lot 87: packed on the console)
             st.phis = fallback_size::spirv_phis(spirv.data(), spirv.size());
             st.calls = fallback_size::spirv_calls(spirv.data(), spirv.size());
             st.lane_free = fallback_lanes::spirv_lane_free(spirv.data(), spirv.size());
@@ -1777,6 +1794,7 @@ bool program_cache_complete_graphics(const Program& prog) {
     int64_t checked_at = -1;
     bool ok = true;
     std::vector<VkShaderModule> made(prog.stages.size(), VK_NULL_HANDLE);
+    std::vector<std::shared_ptr<const PackedSpirv>> packs(prog.stages.size());   // (a stand-in's packing: stage_module)
     for (size_t i = 0; ok && i < prog.stages.size(); i++) {
         const Stage& st = prog.stages[i];
         if (skipped(st) || !st.code_words) continue;
@@ -1789,7 +1807,11 @@ bool program_cache_complete_graphics(const Program& prog) {
         std::vector<uint32_t> spirv((size_t)st.code_words);
         ok = ok && ((st.code_at & kInStore) ? read_code(nullptr, nullptr, st.code_at, st, spirv)   // (the shader store's)
                                             : read_at(st.code_at, spirv.data(), spirv.size() * 4));
-        if (ok) made[i] = make_module(spirv, prog.key, nullptr);
+        if (ok) {
+            Stage holder;   // (only its packing is taken from it)
+            made[i] = stage_module(holder, spirv, prog.key);
+            packs[i] = std::move(holder.packed);
+        }
         if (!made[i]) {
             ok = false;
             static std::atomic<int> logged{0};
@@ -1818,7 +1840,7 @@ bool program_cache_complete_graphics(const Program& prog) {
     Program& p = const_cast<Program&>(prog);
     for (size_t i = 0; i < p.stages.size(); i++) {
         if (!made[i]) continue;
-        if (!p.stages[i].module) p.stages[i].module = made[i];
+        if (!p.stages[i].module) p.stages[i].packed = std::move(packs[i]), p.stages[i].module = made[i];
         else vkDestroyShaderModule(dev.device, made[i], nullptr);
     }
     module_remake::dropped.erase(it);
@@ -1846,11 +1868,11 @@ size_t program_cache_drop_loaded(Program& p) {
     size_t n = 0;
     for (Stage& st : p.stages) {
         if (!st.module) continue;
-        vkDestroyShaderModule(dev.device, st.module, nullptr);
-        st.module = VK_NULL_HANDLE;
+        stage_module_drop(st);
         n++;
     }
     if (n) module_remake::dropped[kv] = module_remake::Dropped{&p, false};
+    loaded_dropped.fetch_add((int64_t)n, std::memory_order_relaxed);
     return n;
 }
 
@@ -1867,8 +1889,7 @@ size_t program_cache_drop_modules() {
             if (p->compute) {
                 if ((p->compute_pipeline != VK_NULL_HANDLE || p->compute_state.load(std::memory_order_acquire) == 2) &&
                     !p->stages.empty() && p->stages[0].module) {
-                    vkDestroyShaderModule(dev.device, p->stages[0].module, nullptr);
-                    p->stages[0].module = VK_NULL_HANDLE;
+                    stage_module_drop(p->stages[0]);
                     dropped++;
                 }
                 continue;
@@ -1876,8 +1897,7 @@ size_t program_cache_drop_modules() {
             if (p->fallback && p->compute_state.load(std::memory_order_acquire) == 2) {
                 for (Stage& st : p->stages) {
                     if (st.module && st.vk_stage == VK_SHADER_STAGE_COMPUTE_BIT) {
-                        vkDestroyShaderModule(dev.device, st.module, nullptr);
-                        st.module = VK_NULL_HANDLE;
+                        stage_module_drop(st);
                         dropped++;
                     }
                 }
@@ -1903,8 +1923,7 @@ size_t program_cache_drop_modules() {
                 if (p->fallback && (st.vk_stage & (VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT)))
                     continue;
                 if (st.module) {
-                    vkDestroyShaderModule(dev.device, st.module, nullptr);
-                    st.module = VK_NULL_HANDLE;
+                    stage_module_drop(st);
                     dropped++;
                     any_gfx = true;
                 }

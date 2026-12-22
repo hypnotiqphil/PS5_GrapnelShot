@@ -1156,6 +1156,7 @@ bool create_device() {
 
 
     load_device(dev.device);
+    lazy_modules_install();   // (ps5, lot 87: before any program is read or any pipeline made; vk_progcache.cpp)
     rt::scene_device_made();   // (its functions, and whether the device traces)
     // (longshot: when programs are loaded, vk_programs.h. Without mesh shaders, or with the task + mesh draws through the
     // fallback, a start keeps the fallback's programs ready, and loads at create have not been shown to be as good there)

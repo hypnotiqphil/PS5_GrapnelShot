@@ -22,7 +22,20 @@ from pathlib import Path
 import subprocess
 import sys
 
-__all__ = ["block", "between", "find", "CutError"]
+__all__ = ["block", "between", "find", "CutError", "PACKED_SPIRV", "STAGE_MODULES"]
+
+# vk_shader.h's Stage holds its SPIR-V packed on the console, and vk_progcache.cpp gives a stage read from the cache its module
+# through stage_module and lets it go through stage_module_drop (the lazy shader modules: tests/test_lazy_modules.py has those). For
+# the checks that cut the cache's other functions, these before Stage and before them: a module of the driver's each, as on a PC
+PACKED_SPIRV = "struct PackedSpirv {};\n"
+STAGE_MODULES = """
+VkShaderModule stage_module(Stage&, const std::vector<uint32_t>& spirv, uint64_t key) { return make_module(spirv, key, nullptr); }
+void stage_module_drop(Stage& st) {
+    vkDestroyShaderModule(dev.device, st.module, nullptr);
+    st.module = VK_NULL_HANDLE;
+}
+std::atomic<int64_t> loaded_dropped{0};
+"""
 
 
 class CutError(SystemExit):

@@ -24,11 +24,15 @@ python -I -B tests/test_state_list_give_back.py [--cxx clang++]
 """
 import argparse
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))   # (python -I leaves the check's own folder off the path)
+from srccut import PACKED_SPIRV, STAGE_MODULES   # noqa: E402
 
 RUN_ALL_ARGS = ["--cxx", "{cxx}"]
 
@@ -92,15 +96,16 @@ def main():
     decision = prep[prep.index('static const bool give_back = env_on_or("RX_VK_STATE_GIVE_BACK", 1);'):]
     decision = decision[:decision.index('    if (open_seed')]
     decision = decision.replace("const ProgramsGivenBack back =", "back =")
+    decision = re.sub(r"^ *PREP_CRUMB\(.*\n", "", decision, flags=re.M)   # (the preparation's crumbs: words for a crash's log)
 
-    structs = "\n".join(block(header, m) + ";" for m in ("struct Stage {", "struct Program {", "struct ProgramsGivenBack {"))
+    structs = PACKED_SPIRV + "\n".join(block(header, m) + ";" for m in ("struct Stage {", "struct Program {", "struct ProgramsGivenBack {"))
     structs += "\n" + block(cache_h, "struct DiskRecord {") + ";"
     functions = "\n".join(block(shader, m) for m in ("uint64_t answers_hash(", "bool answers_fit("))
     functions += "\n" + block(cache, "void idx_put(")
     functions += "\n" + block(cache_h, "struct Reader {") + ";\n"
     functions += cache[cache.index("void put_bytes("):cache.index("void program_cache_save(")]
     functions += block(cache, "void program_cache_save(") + "\n" + block(cache, "bool program_cache_payload(") + "\n"
-    functions += block(cache, "void program_cache_read(") + "\n"
+    functions += STAGE_MODULES + block(cache, "void program_cache_read(") + "\n"
     functions += block(cache, "bool program_cache_variant(") + "\n"
     functions += block(cache, "size_t program_cache_load_some(") + "\n"
     functions += block(cache, "namespace module_remake {") + "\n"
