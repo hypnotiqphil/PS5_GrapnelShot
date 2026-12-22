@@ -44,12 +44,16 @@ void hos_log(const char *fmt, ...) { va_list ap; va_start(ap, fmt); vprintf(fmt,
 /* ---- the rest of the host and the game's side */
 void Sleep(DWORD ms) { (void)ms; }
 int hos_xinput_pads(void) { return 0; }
-static int there, writes, cut, served_runs = -1, base_known = 1;   /* there: the files of the last start are the right ones */
-int hos_prompts_patched_there(const char *out, const char *keypath, uint64_t h) { (void)out, (void)keypath, (void)h; return there; }
+static int there, writes, cut, served_runs = -1, base_known = 1;   /* there: the files of the last start that are the right ones: 1 the
+    textures', 2 the layouts' */
+int hos_prompts_patched_there(const char *out, const char *keypath, uint64_t h) {
+    (void)keypath, (void)h;
+    return (there & (strstr(out, "blarc") ? 2 : 1)) != 0;
+}
 int hos_prompts_write_patched(const char *rel, const void *base, const char *out, const char *keypath, uint64_t h, Run *runs,
                               size_t n) {
-    (void)rel, (void)base, (void)out, (void)keypath, (void)h, (void)runs, (void)n;
-    if (!there) writes++;
+    (void)rel, (void)base, (void)runs, (void)n;
+    if (!hos_prompts_patched_there(out, keypath, h)) writes++;
     return 1;
 }
 DWORD GetFileAttributesA(LPCSTR p) { return cut && strstr(p, ".zs.tmp") ? 0 : INVALID_FILE_ATTRIBUTES; }
@@ -177,7 +181,7 @@ int main(int argc, char **argv) {
         CHECK(face_t == HOS_PROMPT_SWITCH && face_l == HOS_PROMPT_SWITCH && face_f == HOS_PROMPT_SWITCH);
     } else if (!strcmp(what, "same")) {
         /* the console, the last start's files are the right ones: served, nothing written then or later */
-        there = 1;
+        there = 3;
         CHECK(hos_prompts_romfs(LAYOUTS_PATH, NULL, out, sizeof out) && strstr(out, "Common.blarc.zs") && romfs_state[2] == 2);
         CHECK(hos_prompts_romfs(TEXTURES_PATH, NULL, out, sizeof out) && strstr(out, "Common.bntx.zs") && romfs_state[1] == 2);
         CHECK(hos_prompts_romfs(FONT_PATH, NULL, out, sizeof out));
@@ -188,6 +192,20 @@ int main(int argc, char **argv) {
         chosen = HOS_PROMPT_PS5, font = 1;
         hos_prompts_live();
         CHECK(!live_t && !live_l && !live_f);
+    } else if (!strcmp(what, "cut")) {
+        /* the console after the start that was ended at the black screen: the layouts' file was written, the textures' cut short.
+           The layouts are served, the textures are the game's own and written as soon as they are found, the cut write is gone */
+        there = 2, cut = 1;
+        CHECK(hos_prompts_romfs(LAYOUTS_PATH, NULL, out, sizeof out) && strstr(out, "Common.blarc.zs") && romfs_state[2] == 2);
+        CHECK(!hos_prompts_romfs(TEXTURES_PATH, NULL, out, sizeof out) && romfs_state[1] == 4 && cut == 0 && writes == 0);
+        CHECK(hos_prompts_romfs(FONT_PATH, NULL, out, sizeof out));
+        pool = 1;
+        hos_prompts_live();
+        CHECK(live_t == 1 && face_t == HOS_PROMPT_PS5 && !live_l && !live_f);
+        layouts = font = 1;
+        hos_prompts_live();
+        hos_prompts_live();
+        CHECK(live_t == 1 && !live_l && !live_f);
     } else if (!strcmp(what, "unknown")) {
         /* a texture file the game's side does not know: the game's own for good, and nothing waits for it */
         base_known = 0;
@@ -234,7 +252,8 @@ def main():
                         "-Wno-unused-function", "-Wno-unused-variable", "-Wno-format-truncation", "-I", str(ROOT),
                         "-I", str(ROOT / "host/posix"), str(src),
                         str(ROOT / "host/prompts_face.c"), "-o", str(exe)], check=True)
-        for what, files in (("changed", "0"), ("no-layouts", "0"), ("same", "0"), ("unknown", "0"), ("pc", None)):
+        for what, files in (("changed", "0"), ("no-layouts", "0"), ("same", "0"), ("cut", "0"),
+                            ("unknown", "0"), ("pc", None)):
             env = {k: v for k, v in os.environ.items() if k != "HOS_PROMPTS_FILES"}
             if files is not None:
                 env["HOS_PROMPTS_FILES"] = files
