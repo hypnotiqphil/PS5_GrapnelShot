@@ -54,6 +54,10 @@ def check_source(src):
     late = body[body.index("if (p.fallback && d.mesh && !actor_turf && p.compute_state.load(std::memory_order_acquire) != 2 && !fallback_waits()"):]
     need("targets_persistent(at) && !writes_memory(p)" in late[:400],
          "a mesh fallback draw whose picture is not redrawn next frame, or that writes memory, is left out without a wait")
+    # (the loader's two of vk_draw.cpp: defined inside its nameless namespace they compile and the renderer does not link)
+    outside = draw.find("\n}   // namespace\nbool fallback_pipelines_from_caches(Program& p) {")
+    need(outside > 0 and draw.index("\nbool fallback_pipelines_ahead(Program& p) {") < draw.index("\nnamespace {", outside),
+         "the loader's mesh fallback functions are in vk_draw.cpp's nameless namespace: the renderer does not link")
     work = block(src, "void load_work(LoadJob& job) {")
     need(work.index("load_room_short()") < work.index("program_cache_take("), "a load put off for want of memory has taken its records")
     index = block(src, "void programs_index(std::vector<NoteRef> notes")

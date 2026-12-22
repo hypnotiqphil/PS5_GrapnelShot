@@ -10953,7 +10953,8 @@ bool fallback_pipelines_ready(Program& p) {
     return !p.fallback_compute.empty();
 }
 
-bool fallback_pipelines_from_caches(Program& p) {
+}   // namespace
+bool fallback_pipelines_from_caches(Program& p) {   // (vk_pipelines.h: the loader's, vk_programs.cpp)
     int none = 0;
     if (!p.fallback || p.failed || !dev.vk13.pipelineCreationCacheControl || !p.compute_state.compare_exchange_strong(none, 1)) return false;
     const quick_pipe::Raise asking(ask_start_first), only(fallback_ask_only);
@@ -10970,6 +10971,7 @@ bool fallback_pipelines_ahead(Program& p) {
     } done{p};
     return fallback_compute_pipelines(p);
 }
+namespace {
 
 /// (vk_rt_lit.cpp) A lit variant's fallback compute pipelines: their build started on a worker behind the game's own builds
 /// (jobs_push_late) and never waited for; whether they are made. Until then the draw keeps the program's own, whose are made:
