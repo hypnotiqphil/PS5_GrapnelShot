@@ -205,6 +205,7 @@ struct Camera {
     uint32_t width = 0, height = 0;
     Texture* depth = nullptr;
     uint64_t depth_gen = 0;   // (texture_destroy_generation when taken: a depth texture destroyed since is not used)
+    uint32_t depth_id = 0;    // (its creation number: whether it is this one that went since, depth_stands)
     uint64_t frame = 0;       // (texture_frame_no when taken)
     VkFormat scene_format = VK_FORMAT_UNDEFINED;
     const Texture* color = nullptr;   // (longshot: the scene's colour target, for DLAA before the bloom: temporal_pre_bloom)
@@ -1094,6 +1095,7 @@ void temporal_note_scene_draw(const Texture* color0, uint32_t width, uint32_t he
     k.near_z = plain ? n : 0.0f, k.far_z = plain ? (std::isfinite(f) ? f : 1e9f) : 0.0f;
     k.fov_y = plain ? 2.0f * std::atan(1.0f / p11) : 0.0f;
     k.width = width, k.height = height, k.depth = depth, k.depth_gen = texture_destroy_generation(), k.frame = now;
+    k.depth_id = depth->id;
     k.scene_format = color0->format;
     k.color = color0;
     k.valid = true;
@@ -1743,6 +1745,22 @@ void dlss_drew_upscale(std::atomic<uint64_t>& frame, int mode, bool pre, uint64_
     if (!pre && ur::is_dlss(mode)) frame.store(now + 1, std::memory_order_relaxed);
 }
 
+/// (ps5, Grapnel Shot Next, 2026-12-22) Whether the camera's depth texture is still there: it is this texture's going that counts, not any
+/// texture's. In Castle Town at 1440p with FSR 3.1 the console lets textures go in the middle of a frame, and each time the frame was taken
+/// from the engine, at least 17 times in 11 s: a picture of the game's own upscaler, which had not run for seconds, between two of FSR's.
+/// RX_VK_EXACT_STALE=0: any texture's going, as before
+bool depth_stands(const Camera& cam, int mode) {
+    const uint64_t gone = texture_destroy_generation();
+    if (cam.depth_gen == gone) return true;
+    static const bool exact = [] { const char* e = getenv("RX_VK_EXACT_STALE"); return !(e && env_value_off(e)); }();
+    if (!exact || !texture_still_resolved(cam.depth_id, cam.depth_gen, gone)) return false;
+    static uint64_t kept;   // (under the chain's lock)
+    if (kept++ % 600 == 0)
+        logf("vk: %s: textures went while this frame's scene was drawn, its depth not among them: it draws the upscale all the same (%llu "
+             "such frames so far)", name_of(mode), (unsigned long long)kept);
+    return true;
+}
+
 bool draw_engine(VkCommandBuffer cmd, State& s, int mode, const Camera& cam, uint64_t key, bool pre, const Texture* in,
                  VkImageView in_view, const Texture* out, VkImageView out_view, uint32_t out_level) {
     const auto no = [pre](const char* why) { return pre ? pre_fail(why) : fail(why); };
@@ -1756,7 +1774,7 @@ bool draw_engine(VkCommandBuffer cmd, State& s, int mode, const Camera& cam, uin
     // (before the bloom the scene is linear light whatever its format: the RGBA16F scene's route is the network's)
     const bool rgba_scene = !pre && scene_rgba16f() && ur::takes_rgba16f_scene(mode) &&
                         temporal_scene_format(VK_FORMAT_R16G16B16A16_SFLOAT);
-    if (cam.depth_gen != texture_destroy_generation()) return no("the scene depth may be gone");
+    if (!depth_stands(cam, mode)) return no("the scene depth may be gone");
     const uint32_t rw = in->width, rh = in->height;
     const uint32_t ow = std::max(1u, out->width >> out_level), oh = std::max(1u, out->height >> out_level);
     if (rw != cam.width || rh != cam.height) return no("the input is not the scene's size");
