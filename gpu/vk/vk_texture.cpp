@@ -4640,19 +4640,11 @@ size_t dead_send(uint64_t completed, uint64_t& sent) {
 // sampled textures unused for 120 presents go, the oldest first; and with less than 128 MiB over the title's memory floor left,
 // the render targets waiting in the pool and the textures unused for 8. All of it as the eviction pass does at a present, and only
 // what the GPU was past at the last one. Only the console measures its free memory (hos_ps5_free_estimate): elsewhere this does
-// nothing, unless RX_VK_ROOM_TEST_MB=<MiB> says to do as if there were that much for the textures. Not with RX_VK_COMPACT,
+// nothing, unless RX_VK_ROOM_TEST_MB=<MiB> says to do as if there were that much for all the renderer takes. Not with RX_VK_COMPACT,
 // whose open pass holds what is let go
 constexpr uint64_t kRoomSpare = 128ull << 20;   // (over the line, so that not every image needs a pass; and over the floor)
 constexpr uint64_t kRoomBlock = 16ull << 20;    // (a small image's place may take a new block: RX_VK_VMA_BLOCK_MB)
-int64_t room_free() {   // (bytes; -1: not known)
-#ifdef __PROSPERO__
-    const int64_t v = __atomic_load_n(&hos_ps5_free_estimate, __ATOMIC_RELAXED);
-    return v == -1 ? -1 : std::max<int64_t>(v, 0);
-#else
-    static const int64_t all = getenv("RX_VK_ROOM_TEST_MB") ? (int64_t)std::max(0, atoi(getenv("RX_VK_ROOM_TEST_MB"))) << 20 : -1;
-    return all < 0 ? -1 : std::max<int64_t>(all - (int64_t)total_bytes, 0);
-#endif
-}
+int64_t room_free() { return direct_free(); }   // (bytes; -1: not known. vk_vma.cpp)
 uint64_t room_line() {
     static const uint64_t bytes = [] {
         const char* e = getenv("RX_VK_ROOM_MB");
@@ -8949,6 +8941,9 @@ void texture_frame(uint64_t completed) {
              (unsigned long long)(block_free >> 20), (unsigned long long)(total_bytes >> 20),
              (unsigned long long)(budget >> 20), textures.size(),
              known && used > count_line && room_in_blocks ? " (at the driver's limit, room in the blocks: not squeezed)" : "");
+        if (const uint64_t said = driver_allowance())   // (ps5: allowance.h. By the driver's own answer the console counts as full at 97%)
+            logf("vk: allowance: %lld MiB of direct memory free; the driver alone would allow %llu MB (%llu%% used)",
+                 (long long)(direct_free() >> 20), (unsigned long long)(said >> 20), (unsigned long long)(used * 100 / said));
         {   // (mem_account.h: what every pool holds, summed, beside that count and the process's private memory. Nothing reads it back)
             account_sample(block_free);
             PROCESS_MEMORY_COUNTERS_EX pm{};

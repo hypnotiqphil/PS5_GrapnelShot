@@ -724,6 +724,10 @@ void destroy_sparse_buffer(VkBuffer buffer);
 /// Device-local memory this process uses and what the driver allows it now (VK_EXT_memory_budget), summed over the
 /// device-local heaps; false when unknown
 bool vram_usage(uint64_t* used, uint64_t* budget, uint64_t* block_free = nullptr);
+/// (ps5, vk_vma.cpp) The console's direct memory nobody has taken, in bytes; -1 where it is not counted, anywhere else (a test:
+/// RX_VK_ROOM_TEST_MB). And what the driver itself said it allows when VMA last asked (0: its answer is the one in use): allowance.h
+int64_t direct_free();
+uint64_t driver_allowance();
 /// (vk_vma.cpp) vram_usage's block_free less the sparse mirrors' pool's free space, which only their pages take
 uint64_t reusable_block_free(uint64_t block_free);
 /// (vk_memory.cpp) the largest device-local heap's size: the card's video memory (0: none)

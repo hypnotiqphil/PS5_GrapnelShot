@@ -71,6 +71,7 @@ private:
 #include "vram_size_class.h"
 #include "memory_priority.h"
 #include "target_pool.h"
+#include "allowance.h"
 #include "settings/settings.h"   // (settings_start: image_block_mb, image_prealloc_blocks)
 #ifdef __PROSPERO__
 // (ps5, 2026-11-10: runs 8 to 10 ended in an abort at the first 3D scene: std::mutex::lock threw inside VMA's
@@ -85,6 +86,7 @@ extern "C" void hos_ps5_trail(const char* fmt, ...);
 // free in pieces of 15 MiB at most: the floor guard's "STOPPING THE TITLE" line, with the heap's last refusal and the memory now,
 // comes first (HOOKSHOT_PS5_HEAP_STOP=0: not written). Weak: a link without the console's host layer writes the crash line only
 extern "C" void hos_ps5_heap_stop_line(const char* what) __attribute__((weak));
+extern "C" int64_t hos_ps5_free_estimate;   // (host/posix/ps5_early.c: the direct memory not given out, in bytes; -1 not known)
 namespace {
 [[noreturn]] void ps5_terminate() {
     static std::atomic<int> once{0};
@@ -123,6 +125,61 @@ namespace mkwvk {
 
 VmaAllocator vma;
 
+// ---- (ps5, Grapnel Shot Next, 2026-12-22) what the title may still take, by what is really free: allowance.h says why ----
+// RX_VK_ROOM_TEST_MB=<MiB>, anywhere but the console: as if there were that much for all the memory this library asks the driver for,
+// and with it the console's rules below (a test's)
+static std::atomic<int64_t> driver_memory_bytes{0};   // (that test's: VMA's own calls for it)
+static int64_t direct_test_bytes() {
+    static const int64_t all = getenv("RX_VK_ROOM_TEST_MB") ? (int64_t)std::max(0, atoi(getenv("RX_VK_ROOM_TEST_MB"))) << 20 : -1;
+    return all;
+}
+int64_t direct_free() {
+#ifdef __PROSPERO__
+    const int64_t v = __atomic_load_n(&hos_ps5_free_estimate, __ATOMIC_RELAXED);
+    return v == -1 ? -1 : std::max<int64_t>(v, 0);
+#else
+    const int64_t all = direct_test_bytes();
+    return all < 0 ? -1 : std::max<int64_t>(all - driver_memory_bytes.load(std::memory_order_relaxed), 0);
+#endif
+}
+/// The console's rules for its one memory: there, and in a test that says what is free
+static bool console_memory() {
+#ifdef __PROSPERO__
+    return true;
+#else
+    return direct_test_bytes() >= 0;
+#endif
+}
+static bool allowed_by_free() {   // (RX_VK_ALLOWED_FREE=0: by what the driver says, as before)
+    static const bool on = console_memory() && env_on_or("RX_VK_ALLOWED_FREE", 1);
+    return on;
+}
+static uint64_t allowed_keep() {
+    static const uint64_t bytes = [] {
+        const char* e = getenv("HOOKSHOT_PS5_MEMORY_FLOOR_MB");
+        return allowance::keep((e ? (uint64_t)strtoull(e, nullptr, 0) : 768) << 20);
+    }();
+    return bytes;
+}
+static std::atomic<uint64_t> driver_allowed{0};   // (what the driver itself last answered, its device-local heaps: for the status line)
+uint64_t driver_allowance() { return driver_allowed.load(std::memory_order_relaxed); }
+static PFN_vkGetPhysicalDeviceMemoryProperties2 driver_memory_properties = nullptr;
+/// VMA's question for the budgets, answered by the driver but for the budgets: VMA holds an image to them itself (WITHIN_BUDGET)
+static VKAPI_ATTR void VKAPI_CALL memory_properties_by_free(VkPhysicalDevice physical, VkPhysicalDeviceMemoryProperties2* out) {
+    driver_memory_properties(physical, out);
+    for (auto* s = (VkBaseOutStructure*)out->pNext; s; s = s->pNext) {
+        if (s->sType != VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT) continue;
+        auto* b = (VkPhysicalDeviceMemoryBudgetPropertiesEXT*)s;
+        const int64_t free = direct_free();
+        uint64_t said = 0;
+        for (uint32_t h = 0; h < out->memoryProperties.memoryHeapCount; h++) {
+            if (out->memoryProperties.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) said += b->heapBudget[h];
+            b->heapBudget[h] = allowance::of(b->heapUsage[h], b->heapBudget[h], free, allowed_keep());
+        }
+        driver_allowed.store(said, std::memory_order_relaxed);
+    }
+}
+
 /// Largest DEVICE_LOCAL heap size in bytes reported by Vulkan physical device memory properties.
 static uint64_t device_local_heap_bytes() {
     uint64_t heap = 0;
@@ -159,6 +216,18 @@ bool vma_init(PFN_vkGetInstanceProcAddr gipa) {
     ci.device = dev.device;
     ci.instance = dev.instance;
     ci.vulkanApiVersion = VK_API_VERSION_1_3;
+    if (dev.memory_budget && allowed_by_free()) {
+        driver_memory_properties = (PFN_vkGetPhysicalDeviceMemoryProperties2)gipa(dev.instance, "vkGetPhysicalDeviceMemoryProperties2");
+        if (driver_memory_properties) f.vkGetPhysicalDeviceMemoryProperties2KHR = memory_properties_by_free;
+        logf("vk: allowance: what is used and what is free of the direct memory, less %llu MB (RX_VK_ALLOWED_FREE=0: what the driver says, "
+             "which counts the largest free piece alone)%s", (unsigned long long)(allowed_keep() >> 20), driver_memory_properties ? "" : ": NOT asked");
+    }
+#ifndef __PROSPERO__
+    static const VmaDeviceMemoryCallbacks counted{
+        [](VmaAllocator, uint32_t, VkDeviceMemory, VkDeviceSize n, void*) { driver_memory_bytes += (int64_t)n; },
+        [](VmaAllocator, uint32_t, VkDeviceMemory, VkDeviceSize n, void*) { driver_memory_bytes -= (int64_t)n; }, nullptr};
+    if (direct_test_bytes() >= 0) ci.pDeviceMemoryCallbacks = &counted;
+#endif
     ci.pVulkanFunctions = &f;
     // (64 MB blocks on > 8 GB cards; 32 MB on <= 8 GB cards to halve fragmentation in default heap 0 blocks)
     ci.preferredLargeHeapBlockSize = device_local_heap_bytes() <= vram_compact::GLOBAL_MIN_GRAPHICS_REQ ? (32ull << 20) : (64ull << 20);
@@ -186,7 +255,18 @@ bool image_pool_tried = false;
 // the next image, 128 MB of VRAM that a 64 MB block would halve, at twice the memory objects: the driver allows ~4096, the
 // imported pools take ~2400. Read at the first pool, not at the start of the library: the settings are not there yet)
 uint64_t image_block() {
-    static const uint64_t v = (uint64_t)(settings_start().image_block_mb > 0 ? std::max(16, settings_start().image_block_mb) : 32) << 20;
+    // (ps5, Grapnel Shot Next, 2026-12-22: 4 and up on the console, whose settings file has asked for 4 all along: what is empty in a
+    // block there is memory nobody else has, and a free piece of 16 MB is not always there)
+    static const int least = console_memory() ? 4 : 16;
+    static const uint64_t v = (uint64_t)(settings_start().image_block_mb > 0 ? std::max(least, settings_start().image_block_mb) : 32) << 20;
+    return v;
+}
+/// The render targets' blocks: the same, 16 MB at most on a card of 8 GB or less. (ps5: and 8 MB at least: two of a 960 x 540 picture's
+/// 2 MB fill 4 MB to a hair less than it takes, so blocks of 4 MB would be half empty)
+uint64_t target_block_bytes() {
+    static const uint64_t v = std::max<uint64_t>(
+        device_local_heap_bytes() <= vram_compact::GLOBAL_MIN_GRAPHICS_REQ ? std::min<uint64_t>(image_block(), 16ull << 20) : image_block(),
+        console_memory() ? 8ull << 20 : 0);
     return v;
 }
 
@@ -215,8 +295,7 @@ VmaPool target_images_pool() {
     uint32_t type = 0;
     if (vmaFindMemoryTypeIndexForImageInfo(vma, &rep, &ai, &type) != VK_SUCCESS) return VK_NULL_HANDLE;
     target_image_pool_type = type;
-    const uint64_t block_size =
-        device_local_heap_bytes() <= vram_compact::GLOBAL_MIN_GRAPHICS_REQ ? std::min<uint64_t>(image_block(), 16ull << 20) : image_block();
+    const uint64_t block_size = target_block_bytes();
     VmaPoolCreateInfo pi{};
     pi.memoryTypeIndex = type;
     pi.blockSize = block_size;
@@ -493,6 +572,21 @@ bool create_image(const VkImageCreateInfo& ci, VkImage& image, VmaAllocation& al
         VmaAllocationCreateInfo dai = ai;
         dai.flags |= VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
         if (vmaCreateImage(vma, &ci, &dai, &image, &allocation, nullptr) == VK_SUCCESS) return made();
+        // (ps5, Grapnel Shot Next, 2026-12-22: refused for the allowance, it is made all the same, below, and VMA makes a pool a new
+        // block whatever the allowance: one of 16 MB for 300 KB, kept while anything is in it. 432 MB of them held 32 MB where the
+        // title ran short. So first a place in the blocks there are, then memory of its own past the allowance)
+        if (console_memory() && (dai.flags & VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT)) {
+            VmaAllocationCreateInfo pai = ai;
+            pai.pool = target && target_images_pool() ? target_images_pool() : images_pool();
+            pai.usage = VMA_MEMORY_USAGE_UNKNOWN;
+            pai.flags = VMA_ALLOCATION_CREATE_NEVER_ALLOCATE_BIT;
+            if (pai.pool && pai.pool == target_image_pool) pai.pUserData = &target_blocks_tag;
+            if (pai.pool && (pai.pool != target_image_pool || target_pool_takes(ci, need)) &&
+                vmaCreateImage(vma, &ci, &pai, &image, &allocation, nullptr) == VK_SUCCESS)
+                return made();
+            dai.flags &= ~VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
+            if (vmaCreateImage(vma, &ci, &dai, &image, &allocation, nullptr) == VK_SUCCESS) return made();
+        }
     }
     ImageNeed own_need{&ci};   // (the size class's, where the caller asked nothing)
     if (VmaPool pool = textures && textures_pool() ? textures_pool_for(ci, need ? need : &own_need)
@@ -752,11 +846,6 @@ bool image_requirements(const VkImageCreateInfo& ci, VkMemoryRequirements* mr) {
     vkGetDeviceImageMemoryRequirements(dev.device, &in, &out);
     *mr = out.memoryRequirements;
     return mr->size != 0 && !own.requiresDedicatedAllocation;   // (an image that must have memory of its own: never on another's)
-}
-uint64_t target_block_bytes() {
-    static const uint64_t v =
-        device_local_heap_bytes() <= vram_compact::GLOBAL_MIN_GRAPHICS_REQ ? std::min<uint64_t>(image_block(), 16ull << 20) : image_block();
-    return v;
 }
 uint32_t device_local_types() {
     uint32_t mask = 0;
@@ -1269,6 +1358,7 @@ bool vram_usage(uint64_t* used, uint64_t* budget, uint64_t* block_free) {
             logf("vk: the driver's allowance is the count itself (%llu MB used of %llu): past it, taken as %llu MB",
                  (unsigned long long)(u >> 20), (unsigned long long)(was >> 20), (unsigned long long)(t >> 20));
     }
+    if (allowed_by_free()) t = allowance::of(u, t, direct_free(), allowed_keep());   // (now: VMA asked up to 30 allocations ago)
     *used = u, *budget = t;
     if (block_free) *block_free = f;
     return t != 0;

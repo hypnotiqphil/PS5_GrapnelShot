@@ -20,6 +20,7 @@ static int failures;
 #define NEED(ok, ...) do { if (!(ok)) { if (failures++ < 12) { std::printf("FAIL line %d: ", __LINE__); std::printf(__VA_ARGS__); std::printf("\n"); } } } while (0)
 constexpr uint64_t MB = 1ull << 20;
 int64_t hos_ps5_free_estimate;   // (the console's free direct memory: given back only when an image is destroyed)
+int64_t direct_free() { return hos_ps5_free_estimate == -1 ? -1 : std::max<int64_t>(hos_ps5_free_estimate, 0); }   // (vk_vma.cpp's)
 struct Texture {
     uint32_t id;
     uint64_t gpu, guest_size, bytes, pad, last_frame, last_value;

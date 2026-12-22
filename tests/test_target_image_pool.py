@@ -53,7 +53,8 @@ class TargetImagePoolTests(unittest.TestCase):
         self.assertIn("target && target_images_pool() ? target_images_pool() : images_pool()", image)
         pool = block(vma, "VmaPool target_images_pool()")
         self.assertIn("pi.blockSize = block_size;", pool)
-        self.assertIn("std::min<uint64_t>(image_block(), 16ull << 20)", pool)
+        self.assertIn("block_size = target_block_bytes();", pool)   # (one rule for the blocks and for the size classes in them)
+        self.assertIn("std::min<uint64_t>(image_block(), 16ull << 20)", block(vma, "uint64_t target_block_bytes()"))
         self.assertIn("void vma_log_image_blocks()", vma)
 
     def test_the_dead_targets_are_swept_every_present_after_one_unused(self):
