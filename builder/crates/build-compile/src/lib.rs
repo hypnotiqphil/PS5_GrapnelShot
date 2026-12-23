@@ -1302,7 +1302,6 @@ fn link_ps5(
     let ar = Some(toolchain::find("llvm-ar", s))
         .filter(|p| p.is_file())
         .unwrap_or_else(|| o.root.join("toolchain/llvm-ar/bin").join(format!("llvm-ar{}", std::env::consts::EXE_SUFFIX)));
-    let nm = tc.nm.clone().unwrap_or_else(|| toolchain::find("llvm-nm", s));
     let inputs = ps5::TitleInputs {
         out: &l.out,
         root: &l.root,
@@ -1312,7 +1311,6 @@ fn link_ps5(
         cc: &tc.cc,
         lld,
         ar,
-        nm,
         jobs,
     };
     let log = |t: &str| r.log(t);

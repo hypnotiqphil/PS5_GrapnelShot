@@ -1,0 +1,19 @@
+[package]
+name = "ps5-builder"
+description = "Grapnel Shot Next: the PS5 title GRPN00002 from a player's own game file, on their PC (scripts/grapnel-next/package)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+# (no window and nothing that plays: longshot-builder's own dependencies, less its `ui` and what comes with it)
+[dependencies]
+build-core.workspace = true
+build-driver.workspace = true
+
+[[bin]]
+name = "grapnel-next-builder"
+path = "src/main.rs"
+
+[lints]
+workspace = true

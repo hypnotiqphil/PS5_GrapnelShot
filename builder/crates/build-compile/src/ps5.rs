@@ -328,14 +328,12 @@ pub struct TitleInputs<'a> {
     pub archived: Vec<PathBuf>,
     /// The game's Rust library and what it needs.
     pub rust: Vec<String>,
-    /// clang (the builder's LLVM, as lld, llvm-ar and llvm-nm below).
+    /// clang (the builder's LLVM, as lld and llvm-ar below).
     pub cc: &'a Path,
     /// ld.lld.
     pub lld: PathBuf,
     /// llvm-ar.
     pub ar: PathBuf,
-    /// llvm-nm.
-    pub nm: PathBuf,
     /// lld's threads.
     pub jobs: usize,
 }
@@ -354,42 +352,80 @@ fn run(cmd: &[String], log: &mut String) -> std::result::Result<(), String> {
     }
 }
 
-/// (name, kind) of the symbols `llvm-nm -P` lists in `path` (`-D`: a shared object's dynamic ones).
-fn nm(tool: &Path, path: &Path, dynamic: bool) -> Vec<(String, String)> {
-    let mut c = Command::new(tool);
-    c.arg("-P");
-    if dynamic {
-        c.arg("-D");
+/// `n` bytes of `d` at `at`, little-endian (0 past its end: a damaged file has no symbols, and the link then says so).
+fn le(d: &[u8], at: usize, n: usize) -> u64 {
+    d.get(at..at + n).map_or(0, |b| b.iter().rev().fold(0, |v, x| v << 8 | u64::from(*x)))
+}
+
+/// (name, kind) of the symbols of one 64-bit ELF file: `w` a weak reference, `U` another reference, `T` a definition, local ones among
+/// them; the sections' and files' own entries left out. `dynamic`: a shared object's dynamic symbols.
+fn elf_symbols(d: &[u8], dynamic: bool, out: &mut Vec<(String, char)>) {
+    if !d.starts_with(b"\x7fELF\x02\x01") {
+        return;
     }
-    let Ok(out) = c.arg(path).output() else { return Vec::new() };
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter_map(|l| {
-            let mut w = l.split_whitespace();
-            let name = w.next()?;
-            let kind = w.next()?;
-            (!name.ends_with(':')).then(|| (name.split('@').next().unwrap_or(name).to_string(), kind.to_string()))
-        })
-        .collect()
+    let (headers, size) = (le(d, 0x28, 8) as usize, le(d, 0x3a, 2) as usize);
+    let section = |i: usize, at: usize, n: usize| le(d, headers + i * size + at, n) as usize;
+    // (more than 65,279 sections, a file of the game's code cut one function a section: their number is in the first one's size)
+    let count = match le(d, 0x3c, 2) as usize {
+        0 if headers != 0 => section(0, 32, 8),
+        n => n,
+    };
+    let kind = if dynamic { 11 } else { 2 };
+    for i in (0..count).filter(|i| section(*i, 4, 4) == kind) {
+        let (at, bytes) = (section(i, 24, 8), section(i, 32, 8));
+        let names = section(section(i, 40, 4), 24, 8);
+        for s in (at + 24..at + bytes).step_by(24) {
+            let (name, info, index) = (names + le(d, s, 4) as usize, le(d, s + 4, 1), le(d, s + 6, 2));
+            let end = d.get(name..).and_then(|n| n.iter().position(|b| *b == 0)).unwrap_or(0);
+            if end == 0 || matches!(info & 15, 3 | 4) {
+                continue;
+            }
+            let k = match (index, info >> 4) {
+                (0, 2) => 'w',
+                (0, _) => 'U',
+                _ => 'T',
+            };
+            out.push((String::from_utf8_lossy(&d[name..name + end]).into_owned(), k));
+        }
+    }
+}
+
+/// The symbols of a file of the link, an ELF object, an archive's members or (`dynamic`) a shared object: what `llvm-nm -P` lists of it,
+/// read here, as the compiler a player's package carries has no nm.
+fn symbols(path: &Path, dynamic: bool) -> std::result::Result<Vec<(String, char)>, String> {
+    let d = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut out = Vec::new();
+    if d.starts_with(b"!<arch>\n") {
+        let mut at = 8;
+        while at + 60 <= d.len() {
+            let size = std::str::from_utf8(&d[at + 48..at + 58]).ok().and_then(|s| s.trim().parse::<usize>().ok());
+            let Some(member) = size.and_then(|n| d.get(at + 60..at + 60 + n)) else {
+                return Err(format!("{}: a member that ends past the archive", path.display()));
+            };
+            elf_symbols(member, false, &mut out);
+            at += 60 + member.len() + member.len() % 2;
+        }
+    } else if d.starts_with(b"\x7fELF") {
+        elf_symbols(&d, dynamic, &mut out);
+    } else {
+        return Err(format!("{} is neither an ELF file nor an archive", path.display()));
+    }
+    Ok(out)
 }
 
 /// The weak references of `ours` that nothing linked defines: a PIE's link makes each an import, and the native tool
 /// refuses an import no module exports; 0 here as on a PC (`--defsym`): the thread_local init functions of
 /// constant-initialised thread_locals, the host's optional entry points.
-fn weak_undefined(tool: &Path, ours: &[PathBuf], others: &[PathBuf]) -> Vec<String> {
+fn weak_undefined(ours: &[PathBuf], others: &[PathBuf]) -> std::result::Result<Vec<String>, String> {
     use std::collections::BTreeSet;
     let (mut weak, mut defined) = (BTreeSet::new(), BTreeSet::new());
     for p in ours {
-        for (n, k) in nm(tool, p, false) {
-            match k.as_str() {
-                "w" | "v" => {
-                    weak.insert(n);
-                }
-                "U" => {}
-                _ => {
-                    defined.insert(n);
-                }
-            }
+        for (n, k) in symbols(p, false)? {
+            match k {
+                'w' => weak.insert(n),
+                'U' => false,
+                _ => defined.insert(n),
+            };
         }
     }
     let mut want: BTreeSet<String> =
@@ -398,14 +434,13 @@ fn weak_undefined(tool: &Path, ours: &[PathBuf], others: &[PathBuf]) -> Vec<Stri
         if want.is_empty() {
             break;
         }
-        let so = p.extension().is_some_and(|e| e == "so");
-        for (n, k) in nm(tool, p, so) {
-            if !matches!(k.as_str(), "U" | "w" | "v") {
+        for (n, k) in symbols(p, p.extension().is_some_and(|e| e == "so"))? {
+            if k == 'T' {
                 want.remove(&n);
             }
         }
     }
-    want.into_iter().collect()
+    Ok(want.into_iter().collect())
 }
 
 /// sce_sys/param.json (Grapnel's, this title's id and name; LF line ends).
@@ -536,12 +571,7 @@ fn link_steps(
     others.extend(sos.iter().cloned());
     let mut ours = t.whole.clone();
     ours.push(host_a.clone());
-    // (an nm that does not run lists nothing: no weak reference would be set to 0, and the native tool would refuse the
-    // first as an import no module exports, _ZTH… of a thread_local)
-    if !t.nm.is_file() {
-        return Err(format!("no llvm-nm or nm for the link's weak references ({} is not there)", t.nm.display()));
-    }
-    let defsyms = weak_undefined(&t.nm, &ours, &others);
+    let defsyms = weak_undefined(&ours, &others)?;
     log.push_str(&format!("weak references set to 0: {}\n", defsyms.join(" ")));
     let elf = work.join("llvm-pie.elf");
     let whole_rsp = work.join("whole.rsp");
@@ -663,4 +693,109 @@ fn link_steps(
     let size = std::fs::metadata(&eboot).map_or(0, |m| m.len());
     say(&format!("ps5: ==> {TITLE_ID} ({TITLE_NAME}): {}, eboot.bin {size} bytes", app.display()));
     Ok(app)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A small ELF file: a weak reference `maybe`, a reference `other`, a local `inner`, a definition `here`, a file's own entry and the
+    /// empty first one; `counted`: the number of its sections in the header, else (more than the header can say) in the first section.
+    fn elf(kind: u32, counted: bool) -> Vec<u8> {
+        let names = b"\0maybe\0other\0inner\0here\0a.c\0";
+        let at = |n: &str| names.windows(n.len()).position(|w| w == n.as_bytes()).unwrap() as u32;
+        let mut symbols = vec![0u8; 24];
+        for (name, info, index) in
+            [("maybe", 0x20, 0u16), ("other", 0x10, 0), ("inner", 0x02, 1), ("here", 0x12, 1), ("a.c", 0x04, 0xfff1)]
+        {
+            symbols.extend(at(name).to_le_bytes());
+            symbols.extend([info, 0]);
+            symbols.extend(index.to_le_bytes());
+            symbols.extend([0u8; 16]);
+        }
+        let headers = 64 + names.len() + symbols.len();
+        let mut d = b"\x7fELF\x02\x01\x01".to_vec();
+        d.resize(64, 0);
+        d[0x28..0x30].copy_from_slice(&(headers as u64).to_le_bytes());
+        d[0x3a..0x3c].copy_from_slice(&64u16.to_le_bytes());
+        d[0x3c..0x3e].copy_from_slice(&(if counted { 3u16 } else { 0 }).to_le_bytes());
+        d.extend(names);
+        d.extend(&symbols);
+        for (kind, offset, size, link) in [
+            (0, 0, if counted { 0 } else { 3 }, 0),
+            (3, 64, names.len(), 0),
+            (kind, 64 + names.len(), symbols.len(), 1u32),
+        ] {
+            let mut s = [0u8; 64];
+            s[4..8].copy_from_slice(&u32::to_le_bytes(kind));
+            s[24..32].copy_from_slice(&(offset as u64).to_le_bytes());
+            s[32..40].copy_from_slice(&(size as u64).to_le_bytes());
+            s[40..44].copy_from_slice(&link.to_le_bytes());
+            d.extend(s);
+        }
+        d
+    }
+
+    fn list(d: &[u8], dynamic: bool) -> String {
+        let mut out = vec![];
+        elf_symbols(d, dynamic, &mut out);
+        out.iter().map(|(n, k)| format!("{n}:{k}")).collect::<Vec<_>>().join(" ")
+    }
+
+    #[test]
+    fn an_objects_symbols_are_read_without_nm() {
+        const ALL: &str = "maybe:w other:U inner:T here:T";
+        assert_eq!(list(&elf(2, true), false), ALL);
+        assert_eq!(list(&elf(2, false), false), ALL);
+        assert_eq!(list(&elf(11, true), true), ALL);
+        assert_eq!(list(&elf(11, true), false), "");
+        assert_eq!(list(b"BC\xc0\xde", false), "");
+        let mut cut = elf(2, true);
+        cut.truncate(cut.len() - 40);
+        assert_eq!(list(&cut, false), "");
+    }
+
+    #[test]
+    fn a_weak_reference_nothing_defines_is_found() {
+        let dir = std::env::temp_dir().join(format!("ps5-symbols-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (object, archive, shared) = (dir.join("a.o"), dir.join("b.a"), dir.join("c.so"));
+        std::fs::write(&object, elf(2, true)).unwrap();
+        assert_eq!(weak_undefined(std::slice::from_ref(&object), &[]).unwrap(), ["maybe"]);
+        // (the archive's second member, after one of an odd size, defines it)
+        let mut d = b"!<arch>\n".to_vec();
+        let mut defines = elf(2, true);
+        defines[64 + 28 + 24 + 6] = 1; // (`maybe`'s section)
+        for (name, body) in [("odd/", b"x\n;".to_vec()), ("b.o/", defines.clone())] {
+            d.extend(format!("{name:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n", 0, 0, 0, 644, body.len()).into_bytes());
+            d.extend(&body);
+            if body.len() % 2 == 1 {
+                d.push(b'\n');
+            }
+        }
+        std::fs::write(&archive, &d).unwrap();
+        assert_eq!(weak_undefined(std::slice::from_ref(&object), std::slice::from_ref(&archive)).unwrap(), Vec::<String>::new());
+        std::fs::write(&shared, elf(11, true)).unwrap();
+        assert_eq!(weak_undefined(std::slice::from_ref(&object), std::slice::from_ref(&shared)).unwrap(), ["maybe"]);
+        std::fs::write(&shared, b"text").unwrap();
+        assert!(weak_undefined(std::slice::from_ref(&object), std::slice::from_ref(&shared)).is_err());
+        d.truncate(d.len() - 9);
+        std::fs::write(&archive, &d).unwrap();
+        assert!(weak_undefined(std::slice::from_ref(&archive), &[]).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The real link's files (`LONGSHOT_PS5_LINK_FILES`, one a line, `=` before the ones linked against): as its log says it.
+    #[test]
+    fn a_real_links_weak_references() {
+        let Some(list) = std::env::var_os("LONGSHOT_PS5_LINK_FILES") else { return };
+        let (mut ours, mut others) = (vec![], vec![]);
+        for l in std::fs::read_to_string(list).unwrap().lines() {
+            match l.strip_prefix('=') {
+                Some(p) => others.push(PathBuf::from(p)),
+                None => ours.push(PathBuf::from(l)),
+            }
+        }
+        println!("weak references set to 0: {}", weak_undefined(&ours, &others).unwrap().join(" "));
+    }
 }
