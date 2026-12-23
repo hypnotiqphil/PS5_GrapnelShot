@@ -6371,6 +6371,21 @@ void present_image_with_trial(VkImage src, uint32_t sw, uint32_t sh, const int c
                               bool source_srgb, bool allow_scale, OutputTrialSource trial,
                               VkFormat framegen_format = VK_FORMAT_UNDEFINED);
 
+// (Grapnel Shot Next, 23/12/2026) where a present's time goes on the render thread. The counter's Breakdown counts it all with the
+// recording; on the PS5 it took 4 ms a frame in town with the graphics chip at 12 ms and 9 with it at 17. Said every 600 presents
+// with the render thread's line (bh_log)
+struct PresentTime {
+    std::atomic<int64_t> drain{0}, whole{0}, presenter{0}, slot{0}, acquire{0}, image{0}, submit{0}, hand{0};
+} present_time;
+struct PresentTimed {
+    std::atomic<int64_t>& into;
+    const std::chrono::steady_clock::time_point from = std::chrono::steady_clock::now();
+    ~PresentTimed() {
+        into.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - from).count(),
+                       std::memory_order_relaxed);
+    }
+};
+
 /// (Grapnel Shot Next, hold_broken.h) The frame about to be presented is not to be shown: a render target of it could not be made
 static bool present_broken(int64_t present) {
     static const uint32_t most = [] {
@@ -7899,12 +7914,15 @@ void present_image_with_trial(VkImage src, uint32_t sw, uint32_t sh, const int c
     // thread's at a time: vkAcquireNextImageKHR below ran beside the presenter's vkQueuePresentKHR and vkWaitForPresentKHR of
     // the frame before, which waited for it only at this frame's hand-over, after the acquire. One present out at most, as
     // before; with the presenter off or idle, nothing)
-    present_thread_drain();
+    {
+        PresentTimed timed{present_time.presenter};
+        present_thread_drain();
+    }
     const int64_t fence_t0 = fps_breakdown_on() ? fps_clock() : 0;   // (the FPS counter's Breakdown: this frame slot's last copy)
     // (rt_fence, for RX_VK_RT_HOME=1's guard: the wait is its own, not time lost; kind -1 sums it in the waits alone, not in
     // the counter's render lane, which has it as the GPU wait from fps_wait below. A hold that starts in it is not seen, as
     // in a recording slot's wait. In a lambda, so that its scope is the wait alone)
-    const VkResult copy_ready = [&] { FpsRtWait rt_fence(-1); return vkWaitForFences(dev.device, 1, &f.done, VK_TRUE, UINT64_MAX); }();
+    const VkResult copy_ready = [&] { PresentTimed timed{present_time.slot}; FpsRtWait rt_fence(-1); return vkWaitForFences(dev.device, 1, &f.done, VK_TRUE, UINT64_MAX); }();
     if (copy_ready == VK_ERROR_DEVICE_LOST) device_lost();
     if (copy_ready != VK_SUCCESS) return;
     if (f.retired_acquire) {
@@ -7936,7 +7954,7 @@ void present_image_with_trial(VkImage src, uint32_t sw, uint32_t sh, const int c
     const int64_t image_t0 = image_count ? fps_clock() : 0;
     // (rt_acquire: on the render thread, for RX_VK_RT_HOME=1's guard, an acquire that waits for an image is its own wait, as
     // the present's fence)
-    if (!was_held) { FpsRtWait rt_acquire(-1); res = vkAcquireNextImageKHR(dev.device, dev.swapchain, acquire_timeout, acquire_semaphore, acquire_fence, &index); }
+    if (!was_held) { PresentTimed timed{present_time.acquire}; FpsRtWait rt_acquire(-1); res = vkAcquireNextImageKHR(dev.device, dev.swapchain, acquire_timeout, acquire_semaphore, acquire_fence, &index); }
     if (res == VK_ERROR_DEVICE_LOST) device_lost();
     res = exclusive_lost_as_out_of_date(res, "acquire");   // (Alt+Tab: made again)
     if (acquire_t0) fps_wait(fps_stats::kPace, fps_clock() - acquire_t0);
@@ -7969,12 +7987,15 @@ void present_image_with_trial(VkImage src, uint32_t sw, uint32_t sh, const int c
         // asked for a present ahead is waited for as one acquired now, once it is not free at once)
         const int64_t free_t0 = fence_t0 ? fps_clock() : 0;
         bool ready;
-        if (was_ahead) {
-            ready = image_free(0);
-            if (ready) image_waits.ahead_free++;
-            else image_waits.ahead_waited++, ready = image_free(kImageFreeNs);
-        } else {
-            ready = image_free(was_held ? 0 : kImageFreeNs);
+        {
+            PresentTimed timed{present_time.image};
+            if (was_ahead) {
+                ready = image_free(0);
+                if (ready) image_waits.ahead_free++;
+                else image_waits.ahead_waited++, ready = image_free(kImageFreeNs);
+            } else {
+                ready = image_free(was_held ? 0 : kImageFreeNs);
+            }
         }
         if (free_t0) fps_wait(fps_stats::kPace, fps_clock() - free_t0);
         if (image_count) image_waits_note(fps_clock() - image_t0);
@@ -8164,6 +8185,7 @@ void present_image_with_trial(VkImage src, uint32_t sw, uint32_t sh, const int c
     si.pWaitSemaphoreInfos = acquire_waits;
     si.signalSemaphoreInfoCount = 1;
     si.pSignalSemaphoreInfos = &signal;
+    const auto submit_from = std::chrono::steady_clock::now();
     std::unique_lock qk(dev.present_mu);
     if (!pend.cbs.empty()) flush_reason = FR_PRESENT;
     queue_flush_locked();
@@ -8183,6 +8205,8 @@ void present_image_with_trial(VkImage src, uint32_t sw, uint32_t sh, const int c
     // (NVIDIA Reflex: the frame this present shows; with frame generation the set's game frame, none for a made frame)
     si.pNext = reflex_submit_id(nullptr, reflex_present_frame);
     res = submit_or_retry(si, f.done);
+    present_time.submit.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - submit_from).count(),
+                                  std::memory_order_relaxed);
     if (res == VK_ERROR_DEVICE_LOST) device_lost();
     if (present_defer_into) {   // (present ahead: the copy is queued; present_commit shows it at its time)
         present_defer_into->used = true;
@@ -8335,7 +8359,7 @@ static bool present_out(uint32_t index, std::unique_lock<decltype(dev.present_mu
             : antilag_present_frame == kAntiLagThisFrame ? antilag_frame() : antilag_present_frame;
         const uint64_t gate = present_gate_arm();   // (before the lock is let go: no submit comes between the copy and the gate)
         qk.unlock();
-        present_hand_off(index, present_copy_done, reflex_id, antilag_id, frame, gate);
+        { PresentTimed timed{present_time.hand}; present_hand_off(index, present_copy_done, reflex_id, antilag_id, frame, gate); }
         return true;   // (taken as shown: only present_commit's presents, never handed over, read it)
     }
     if (present_thread_on()) {   // (one handed over before, made first: the presents in order; the queue's lock let go meanwhile)
@@ -9112,6 +9136,15 @@ void bh_log() {
          (long long)bh_st.tex_exact.exchange(0), (long long)bh_st.rb_exact.exchange(0), bh_st.lag_ns.exchange(0) / 1e6 / frames,
          bh_st.lag_max.exchange(0) / 1e6);
     bh_st.held = 0;
+    {
+        const auto ms = [&](std::atomic<int64_t>& a) { return a.exchange(0, std::memory_order_relaxed) / 1e6 / frames; };
+        const double drained = ms(present_time.drain), whole = ms(present_time.whole), presenter = ms(present_time.presenter),
+                     slot = ms(present_time.slot), acquire = ms(present_time.acquire), image = ms(present_time.image),
+                     submit = ms(present_time.submit), hand = ms(present_time.hand);
+        logf("vk: a present on the render thread (ms a frame): stopped work drained first %.2f; the present %.2f: the presenter "
+             "%.2f, the slot's last copy %.2f, the next image %.2f, until it is free %.2f, submit %.2f, hand-over %.2f, the rest %.2f",
+             drained, whole, presenter, slot, acquire, image, submit, hand, whole - presenter - slot - acquire - image - submit - hand);
+    }
     memory_capture_buffers_log();   // (RX_VK_CAP_READY: the capture buffers made, taken and let go)
     fo_log(frames);
 }
@@ -9847,13 +9880,16 @@ void replay_thread_main() {
         bh_st.held_ns += bh_now() - present_held_at, bh_st.held_forced += forced;
         present_held = false;
         const int64_t t0 = bh_now();
-        drain(0);
+        { PresentTimed timed{present_time.drain}; drain(0); }
         present_value = held_present.value;
         present_game_at = held_present.game_at;
         present_game_wait = held_present.game_wait;
         fo_present.store(held_present.value, std::memory_order_release);   // (frame overlap: its recording ends the frame)
-        do_present(held_present.has_tex ? &held_present.tex : nullptr, held_present.has_crop ? held_present.crop : nullptr,
-                   held_present.output_generation);
+        {
+            PresentTimed timed{present_time.whole};
+            do_present(held_present.has_tex ? &held_present.tex : nullptr, held_present.has_crop ? held_present.crop : nullptr,
+                       held_present.output_generation);
+        }
         bh_shown(held_present.queued);
         update_blocked();
         bh_st.job_ns[1] += bh_now() - t0;
@@ -9921,12 +9957,12 @@ void replay_thread_main() {
                 bh_st.held++;
                 break;
             }
-            drain(0);
+            { PresentTimed timed{present_time.drain}; drain(0); }
             present_value = j.value;
             present_game_at = j.game_at;
             present_game_wait = j.game_wait;
             fo_present.store(j.value, std::memory_order_release);   // (frame overlap: its recording ends the frame)
-            do_present(j.has_tex ? &j.tex : nullptr, j.has_crop ? j.crop : nullptr, j.output_generation);
+            { PresentTimed timed{present_time.whole}; do_present(j.has_tex ? &j.tex : nullptr, j.has_crop ? j.crop : nullptr, j.output_generation); }
             bh_shown(j.queued);
             break;
         case JOB_TEXTURE_RELEASED:   // (after the stopped work that may use it)
