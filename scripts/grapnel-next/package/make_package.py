@@ -245,7 +245,7 @@ def refuse(files, names):
             bad.append("%s and %s: one name on Windows" % (rel, lower[rel.lower()]))
         with open(p, "rb") as f:
             data = f.read()
-        if data[:4] in (b"NSO0", b"PFS0", b"HFS0") or data[:4] == b"CNUP":
+        if data[:4] in (b"NUP\x01", b"NSO0", b"PFS0", b"HFS0"):
             bad.append("%s: a game file by its first bytes" % rel)
         low = data.lower()
         for n in names:

@@ -11,10 +11,11 @@ starts it with --events json. Its parts, each going on where it was stopped:
   a flat copy   only of a game file its dumper stored compressed, which the console cannot read in place (flat.py): <out>/game.nup, which
                 is then the game file for everything after it
   the title     builder/grapnel-next-builder.exe (builder/crates/ps5-builder: longshot-builder's own build with RX_TARGET=ps5), with the
-                package's compiler, headers and PS5 kit: <out>/GRPN00002 and <out>/data
+                package's compiler, headers and PS5 kit: <out>/title/GRPN00002 and <out>/title/data. (A folder of its own: the builder
+                refuses one that holds its work folder, or the game file, since its clean-up of the one would take the other)
   its shaders   prepare/longshot-game.exe --prepare-shaders (make_prepare_tool.py: Next's renderer over the console's own driver, both
                 built for Windows; it draws nothing and needs no graphics card): every shader the title knows of, translated and compiled
-                for the console, under the settings the title gets (ps5/hookshot_env.next.txt). Into <out>/data: hookshot_programs.bin
+                for the console, under the settings the title gets (ps5/hookshot_env.next.txt). Into title/data: hookshot_programs.bin
                 and .idx, hookshot_pipelines.bin, radv-shader-cache/
 
 <out>/work is what a stopped or a later build goes on from; it may be deleted once the game is on the console. <out>/build-log.txt is
@@ -55,6 +56,11 @@ GAME_S, SHADERS_S, FLAT_S = 780.0, 700.0, 500.0   # (each part on the PC this wa
 # (the settings that are about a run on the console, or about the preparation itself, which chooses them: build-next.sh's list)
 NOT_FOR_PREPARE = {"RX_VK_SHOTS", "RX_VK_SHOT_EVERY", "RX_VK_SKIP_FILE", "RX_VK_PRECOMPILE", "RX_VK_PCACHE_FILE", "RX_VK_LOAD"}
 PREPARE_DATA = ("longshot_shaders.bin", "longshot_pipeline_states_shipped.bin", "longshot_romfs.idx", ".longshot_romfs.json", "image.bin")
+
+
+def made(out):
+    """The folder in the build folder with what goes to the console: GRPN00002 and data (send_next.py's --build)"""
+    return os.path.join(out, "title")
 
 
 class Stop(Exception):
@@ -308,18 +314,29 @@ def clean_env(work):
 
 
 class Bar:
-    """The one bar over all the parts, and the time left by how fast this PC has been"""
+    """The one bar over all the parts, and the time left by how fast this PC has been in the last minutes. What a stopped build had done goes
+    by in a moment: that is no measure of the PC, and the counting begins after it"""
+    WINDOW, FIRST, SKIP = 240.0, 30.0, 8.0   # (seconds looked back; seconds before the first word; no PC is this much faster than the usual one)
 
-    def __init__(self, say, flat=False):
-        self.say, self.t0, self.last, self.before = say, time.time(), 0.0, FLAT_S if flat else 0.0
+    def __init__(self, say, flat=False, clock=time.time):
+        self.say, self.clock, self.last, self.before = say, clock, 0.0, FLAT_S if flat else 0.0
+        self.recent, self.marks, self.hold = [], [], 0.0
 
     def at(self, seconds):
         """seconds: how far the title and its shaders are, in the parts' usual seconds (below 0: the flat copy before them)"""
-        now, total, done = time.time(), self.before + GAME_S + SHADERS_S, self.before + seconds
+        now, total, done = self.clock(), self.before + GAME_S + SHADERS_S, self.before + seconds
         if now - self.last < 0.5 and done < total:
             return
-        self.last, spent = now, now - self.t0
-        left = int(spent * (total - done) / done) if done > 20 and spent > 20 else None
+        self.last = now
+        self.recent = [m for m in self.recent if now - m[0] <= 10.0] + [(now, done)]
+        if done - self.recent[0][1] > self.SKIP * 10.0:
+            self.marks, self.hold = [], now + 10.0
+        left = None
+        if now >= self.hold:
+            self.marks = [m for m in self.marks if now - m[0] <= self.WINDOW] + [(now, done)]
+            t, d = self.marks[0]
+            if now - t >= self.FIRST and done - d >= 5:
+                left = int((now - t) * (total - done) / (done - d))
         self.say("progress", overall=min(1.0, done / total), left=left)
 
 
@@ -329,6 +346,7 @@ def lines_of(cmd, env, cwd, say):
                          creationflags=0x08000000 if WINDOWS else 0)
     for raw in p.stdout:
         yield raw.decode("utf-8", "replace").rstrip("\r\n")
+    p.stdout.close()
     yield p.wait()
 
 
@@ -346,11 +364,11 @@ def flat_copy(nup, out, say, bar):
     import flat
     say("stage", text="Making a copy of your game that the PS5 can read")
     try:
-        made = flat.convert(nup, out, progress=lambda fraction, text: bar.at(-bar.before * (1 - fraction)),
+        copy = flat.convert(nup, out, progress=lambda fraction, text: bar.at(-bar.before * (1 - fraction)),
                             info=lambda text: say("log", text=text))
     except flat.FlatError as e:
         raise Stop(e.code, e.message[:1].upper() + e.message[1:] + ".")
-    return made["path"]
+    return copy["path"]
 
 
 def build_title(p, nup, out, jobs, say, bar):
@@ -361,7 +379,7 @@ def build_title(p, nup, out, jobs, say, bar):
     env.update(RX_TARGET="ps5", LONGSHOT_OWN_TOOLS="1", LONGSHOT_ROOT=ROOT, LONGSHOT_LLVM=p["llvm"], LONGSHOT_HEADERS=p["headers"],
                LONGSHOT_PS5_KIT=p["kit"], LONGSHOT_PS5_RUST=p["rust"], LONGSHOT_VERSION="next-" + (version() or "dev"),
                LONGSHOT_CACHE=os.path.join(work, "cache"), LONGSHOT_STORE=os.path.join(work, "store"))
-    cmd = [p["builder"], "build", "--game", nup, "--out", out, "--work", os.path.join(work, "build"), "--output", "json"]
+    cmd = [p["builder"], "build", "--game", nup, "--out", made(out), "--work", os.path.join(work, "build"), "--output", "json"]
     if jobs:
         cmd += ["--jobs", str(jobs)]
     error, code = None, None
@@ -395,7 +413,7 @@ def build_title(p, nup, out, jobs, say, bar):
             raise Stop(error.get("code", "build"), error.get("text", ""))
         raise Stop("build", "The build ended unexpectedly (code %s). An antivirus or too little memory can do that: start it again, it goes on "
                    "where it stopped." % (hex(code & 0xFFFFFFFF) if code else code))
-    eboot = os.path.join(out, TITLE_ID, "eboot.bin")
+    eboot = os.path.join(made(out), TITLE_ID, "eboot.bin")
     if not os.path.isfile(eboot):
         raise Stop("no_title", "The build ended, but its PS5 title is not there. An antivirus may have taken it away.")
     crc = crc32_file(eboot)
@@ -465,7 +483,7 @@ def prepared_there(data, was):
 def prepare_shaders(p, out, say, bar):
     """The console's shaders. The tool's folder is <out>/work/shaders: the tool itself beside data/ (the title's lists), what it makes in
     cache/ and radv-shader-cache/. Relative names only: the driver opens files by names in this PC's own letters"""
-    facts, data, run = tool_facts(p), os.path.join(out, "data"), os.path.join(out, "work", "shaders")
+    facts, data, run = tool_facts(p), os.path.join(made(out), "data"), os.path.join(out, "work", "shaders")
     os.makedirs(os.path.join(run, "data"), exist_ok=True)
     os.makedirs(os.path.join(run, "radv-shader-cache"), exist_ok=True)
     for n in ("longshot-game.exe", "longshot_vk.dll"):
@@ -512,8 +530,7 @@ def prepare_shaders(p, out, say, bar):
         say("log", text="the preparation ended with %s (%s)" % (code, error))
         raise Stop("shaders", "Preparing the graphics stopped early%s. Start the build again: it goes on where it stopped." %
                    (" (%s)" % error if error else ""))
-    made = os.path.join(run, "cache")
-    programs, index, notes = (os.path.join(made, n) for n in ("longshot_programs.bin", "longshot_programs.idx", "longshot_pipelines.bin"))
+    programs, index, notes = (os.path.join(run, "cache", n) for n in ("longshot_programs.bin", "longshot_programs.idx", "longshot_pipelines.bin"))
     try:
         with open(programs, "rb") as f:
             head = f.read(16)
@@ -554,7 +571,7 @@ def prepare_shaders(p, out, say, bar):
 
 def finish(out):
     """The settings the title starts with, beside its data: for a player who copies the folders by hand (the sender keeps the console's)"""
-    shutil.copyfile(SETTINGS, os.path.join(out, "data", ENV_FILE))
+    shutil.copyfile(SETTINGS, os.path.join(made(out), "data", ENV_FILE))
 
 
 def main():

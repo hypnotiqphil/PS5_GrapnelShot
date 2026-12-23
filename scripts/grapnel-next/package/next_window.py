@@ -324,7 +324,7 @@ class Window:
         out = self.inputs()[1]
         r = next_build.read_record(out)
         same = r.get("title") and (r.get("shaders") or {}).get("title") == r["title"].get("crc32")
-        return r if same and os.path.isfile(os.path.join(out, next_build.TITLE_ID, "eboot.bin")) else None
+        return r if same and os.path.isfile(os.path.join(next_build.made(out), next_build.TITLE_ID, "eboot.bin")) else None
 
     def page_game(self):
         self.text(self.body, "Which game file is yours?", "head")
@@ -588,7 +588,7 @@ class Window:
         def work():
             send_next.Progress.hook = moved
             log = lambda line: put(("line", str(line)))  # noqa: E731
-            state = os.path.join(out, "ps5")
+            made, state = next_build.made(out), os.path.join(out, "ps5")
             try:
                 if not os.path.isfile(nup):
                     raise send_next.SendError("your game file is no longer at %s" % nup)
@@ -596,16 +596,16 @@ class Window:
                 try:
                     with open(next_build.SETTINGS, encoding="utf-8") as f:
                         settings = f.read()
-                    p = send_next.plan(c, out, place, nup, None, settings=settings, sent=last_settings(state))
+                    p = send_next.plan(c, made, place, nup, None, settings=settings, sent=last_settings(state))
                     if p["title_there"]:
                         put(("ask", "The game is already on your PS5", "Replace it with this build?\n\nYour saves stay on the PS5, and a copy of them is "
                              "kept on this PC first. Close the game on the PS5 before you go on."))
                         if not self.answer.get():
                             raise send_next.SendError("stopped")
                     send_next.backup_saves(c, state, p["saves"], log)
-                    sent = send_next.send(c, out, state, ip, p, log)
+                    sent = send_next.send(c, made, state, ip, p, log)
                     put(("stage", "Checking what arrived…"))
-                    bad, _ = send_next.verify(c, out, p, sent)
+                    bad, _ = send_next.verify(c, made, p, sent)
                     put(("sent", None if not bad else "Some files did not arrive whole:\n" + "\n".join(bad[:6])))
                 finally:
                     c.close()
@@ -661,7 +661,7 @@ class Window:
         ttk.Button(row, text="Open the build folder", command=lambda: self.open(self.inputs()[1])).pack(side="left", padx=int(8 * self.k))
         self.result = self.text(self.body, "", pady=(int(10 * self.k), 0))
         self.text(self.body, "Everything this made comes from your own game: do not share it. Once you play, the folder \"work\" in the build folder may be "
-                  "deleted to free space; the next build then takes as long as this one.", "small", GREY, pady=(int(18 * self.k), 0))
+                  "deleted to free space; the next build then takes longer.", "small", GREY, pady=(int(18 * self.k), 0))
 
     def open(self, path):
         if WINDOWS and os.path.isdir(path):

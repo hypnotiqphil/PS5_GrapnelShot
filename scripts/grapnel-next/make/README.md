@@ -18,3 +18,31 @@ Everything here runs on Linux (or WSL), and nothing of it is needed to use the p
 
 `win-tools/` holds tools.lock's parts for `windows-x64`: `llvm-mingw`, `ffmpeg`, `sdl`, `shaderc`, and Rust's `rust-std` for
 `x86_64-pc-windows-gnullvm`.
+
+## The order
+
+```bash
+bash scripts/grapnel-next/make/win-game.sh          # the source as committed into ~/grapnel-next/wintree, and the Windows game from it (JOBS=8)
+bash scripts/grapnel-next/make/win-prepare.sh       # the shader preparation from its objects; after a change of the renderer alone: --only renderer
+bash scripts/grapnel-next/make/win-builder.sh       # the build program. Cargo.lock's crates must be there: cargo fetch --locked, once
+python3 -I scripts/grapnel-next/package/make_package.py --version 0.1 --generated ~/grapnel-next/wintree --out ~/grapnel-next/package \
+    --builder ~/grapnel-next/win-builder/grapnel-next-builder.exe --prepare ~/grapnel-next/win-prepare --kit <kit> --rust <liblongshot_rs.a> \
+    --ffmpeg <ffmpeg> --llvm ~/grapnel-next/win-tools/llvm-mingw --headers ~/grapnel-next/tools-store/tools/headers --python <python> \
+    --mingw ~/grapnel-next/win-tools/mingw --name <this PC's user>
+```
+
+The package is HEAD: `make_package.py` refuses a checkout with changes, a file that looks like a game's, one that names this PC, its user or a
+private address, generated shaders of another source, and a path too long for Windows. It publishes nothing.
+
+A change of the shader translator (`builder/crates/build-compile/src/generated/shader_stamp.rs` says which files) needs the new program stamp in
+`make_prepare_tool.py`'s `PROGRAM_STAMPS`: the head of the `hookshot_programs.bin` a PS5 writes with that build, bytes 8 to 15.
+
+## Trying one
+
+A package is good when a player's first hour with it is. In this order, on Windows:
+
+1. `python -I tests/test_next_build.py`, `test_next_send.py` and `test_next_flat.py` (any Python with zstandard; no game needed).
+2. Unzip it as a player does (Explorer's *Extract All*, a folder with a space in its name) and start `GrapnelNext.exe`.
+3. Build from the window, press *Stop* once and *Go on*. The title must be the same as the PS5 build's from the same source, but for the
+   compiler's name and the paths in it; its shader files the same as another PC's: `next-shaders.json` names their programs.
+4. Send to `tests/ftp_fake.py`, a console's stand-in, with `GRAPNEL_NEXT_TEST_ROOT` set to its folder; then to a PS5.
