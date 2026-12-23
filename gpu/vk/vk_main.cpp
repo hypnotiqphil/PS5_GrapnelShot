@@ -89,6 +89,26 @@ bool load_global() {
     // (PS5, Grapnel) no loader to open: a title cannot load a module (dlopen is refused), so the driver is the title's own
     get_instance_proc = vk_icdGetInstanceProcAddr;
 #else
+#if defined(_WIN32) && defined(HOOKSHOT_CACHE_BUILD)
+    // (Grapnel Shot Next, as Grapnel's) the preparation of the console's shaders on a player's PC, the one build with
+    // HOOKSHOT_CACHE_BUILD (scripts/grapnel-next/package/make_prepare_tool.py): GRAPNEL_VK_ICD names the console's driver built for
+    // Windows, opened as the title has it, without a loader: neither the PC's own GPU driver nor a layer installed on it comes in
+    if (const char* icd = getenv("GRAPNEL_VK_ICD"); icd && *icd) {
+        HMODULE d = LoadLibraryA(icd);
+        if (!d) return false;
+        typedef VkResult (VKAPI_PTR* Negotiate)(uint32_t*);
+        if (Negotiate negotiate = (Negotiate)(void*)GetProcAddress(d, "vk_icdNegotiateLoaderICDInterfaceVersion")) {
+            uint32_t version = 5;
+            negotiate(&version);
+        }
+        get_instance_proc = (PFN_vkGetInstanceProcAddr)(void*)GetProcAddress(d, "vk_icdGetInstanceProcAddr");
+        if (!get_instance_proc) return false;
+#define VKX_LOAD(f) f = (PFN_##f)get_instance_proc(nullptr, #f);
+        VKX_GLOBAL(VKX_LOAD)
+#undef VKX_LOAD
+        return vkCreateInstance != nullptr;
+    }
+#endif
     // (longshot: NVIDIA DLSS Frame Generation through Streamline, vk_dlssg.cpp) NVIDIA Streamline's loader in place of
     // vulkan-1.dll's when the rows as saved ask DLSS FG for frames and it started: it hooks the instance, the device, the
     // swapchain and the present, and gives vulkan-1.dll's own for the rest. Null in a build without it
