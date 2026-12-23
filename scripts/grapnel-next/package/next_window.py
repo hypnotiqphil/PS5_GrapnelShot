@@ -66,6 +66,8 @@ def keep_awake(on):
 
 
 def in_minutes(seconds):
+    if seconds < 45:
+        return "less than a minute"
     if seconds < 90:
         return "about a minute"
     if seconds < 5400:
@@ -255,10 +257,12 @@ class Window:
         return entry, b
 
     def progress(self):
-        self.stage = self.text(self.body, "", "bold", pady=(int(14 * self.k), int(4 * self.k)))
-        self.bar = ttk.Progressbar(self.body, maximum=1000, style="Big.Horizontal.TProgressbar")
+        self.work = ttk.Frame(self.body)   # (a row of its own: the send's page shows it only while something is sent)
+        self.work.pack(fill="x")
+        self.stage = self.text(self.work, "", "bold", pady=(int(14 * self.k), int(4 * self.k)))
+        self.bar = ttk.Progressbar(self.work, maximum=1000, style="Big.Horizontal.TProgressbar")
         self.bar.pack(fill="x")
-        self.left = self.text(self.body, "", "text", GREY, pady=(int(4 * self.k), 0))
+        self.left = self.text(self.work, "", "text", GREY, pady=(int(4 * self.k), 0))
 
     def toggle_log(self):
         if self.log_frame.winfo_ismapped():
@@ -499,6 +503,7 @@ class Window:
         self.places.pack(fill="x")
         self.progress()
         self.result = self.text(self.body, "", pady=(int(12 * self.k), 0))
+        self.work.pack_forget()
         if self.console:
             self.on_console(*self.console)
         elif self.ip.get().strip() and not self.busy:
@@ -551,12 +556,12 @@ class Window:
         else:
             self.place.set(send_next.INTERNAL)
             if found["disks"]:
-                self.text(self.places, "Where should the game go? It needs about 37 GB.", "bold", pady=(int(8 * self.k), 0))
+                self.text(self.places, "Where should the game go? It needs about 36 GB.", "bold", pady=(int(8 * self.k), 0))
                 for q in [send_next.INTERNAL] + found["disks"]:
                     ttk.Radiobutton(self.places, variable=self.place, value=q, text="The PS5's own storage" if q == send_next.INTERNAL else
                                     "The extension disk (%s)" % q).pack(anchor="w")
             else:
-                text += " It needs about 37 GB free on its storage."
+                text += " It needs about 36 GB free on its storage."
         self.said.config(text=text, fg=GREEN)
         self.buttons()
 
@@ -568,6 +573,8 @@ class Window:
         self.busy = "send"
         keep_awake(True)
         self.result.config(text="")
+        self.bar.config(value=0)
+        self.work.pack(fill="x", before=self.result)
         self.stage.config(text="Comparing with what is on the PS5…")
         self.connect_button.config(state="disabled")
         self.buttons()
@@ -620,8 +627,7 @@ class Window:
         self.busy = None
         keep_awake(False)
         self.connect_button.config(state="normal")
-        self.stage.config(text="")
-        self.left.config(text="")
+        self.work.pack_forget()
         if error:
             stopped = "stopped" in error and self.stopping.is_set() or error == "stopped"
             locked = "eboot.bin" in error or "553" in error or "550" in error

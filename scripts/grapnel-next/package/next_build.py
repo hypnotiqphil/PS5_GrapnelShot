@@ -214,8 +214,10 @@ def checks(p, nup, out):
     code, text = runs(p, "cpu")
     if code is None:
         add("cpu", False, "Windows did not start one of this program's files (%s). An antivirus may have blocked it: see README.txt." % text)
-    elif code != 0:
+    elif code == 1:
         add("cpu", False, "This PC's processor is too old for this (it lacks AVX2). A PC from about 2015 or later has it.")
+    elif code != 0:
+        add("cpu", None, "This PC's processor could not be checked. If the build stops at \"Preparing the graphics\", it is too old.")
     else:
         add("cpu", True, "The processor is fine.")
     gb = memory_gb()
