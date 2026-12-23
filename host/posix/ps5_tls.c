@@ -15,13 +15,17 @@
    Until hos_ps5_tls_start (hos_main.c, stage 4, the settings read) every ask goes by the thread library. hos_ps5_tls_probe, first
    thing in main, has looked under a guard whether the thread pointer is what the ABI says; when it is not, nothing changes.
    HOOKSHOT_PS5_TLS_FAST=0: nothing changes either.
-   A thread that ended without its destructors could leave its table to the next one at the same address: pthread_create is
-   wrapped (the link's --wrap), and a thread takes such a table out of the slots before anything else runs in it.
+
+   No table may be left in a slot for the next thread at the same address. A thread's own goes with its destructors; the new
+   ones that later destructors ask for are never put in a slot (is_ending: the thread library stops after 4 rounds, whatever is
+   left). Should one be left all the same, by a thread that ended without its destructors, the host's threads look for it first of
+   all (hos_ps5_tls_thread_starts, win32_posix.c), and any other finds out at the first variable that is not in it (mine).
+   Not by a wrap of pthread_create: the kit has its own (libps5platform.a's threads.o: the threads' stacks and their end), and
+   there can be only one.
 
    tests/test_ps5_tls.py builds this file on a PC (PS5_TLS_TEST) under -femulated-tls: values, threads coming and going, the
    destructors' rounds, full slots, more variables than a table holds, the switch while threads run, and what a call costs. */
 #if defined(__PROSPERO__) || defined(PS5_TLS_TEST)
-#include <errno.h>
 #include <pthread.h>
 #include <setjmp.h>
 #include <signal.h>
@@ -30,6 +34,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __PROSPERO__
+#include <pthread_np.h>
+#else
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 
 #ifndef TLS_VARS
 #define TLS_VARS 1024    /* (the title has some 550; the rest, should there be more, by the slow way) */
@@ -96,6 +106,27 @@ static void slot_take(Table *t, uintptr_t tp) {
     COUNT(no_slot, 1);
 }
 
+/* The threads whose variables have gone (ends), by their number, for as long as a thread's end can take: the system gives a number
+   again, a thousand threads later. What such a thread asks for now is found by the thread library alone */
+static struct { long number; uint64_t when; } ended[256];
+static long number(void) {
+#ifdef __PROSPERO__
+    return pthread_getthreadid_np();
+#else
+    return syscall(SYS_gettid);
+#endif
+}
+static void has_ended(void) {
+    const long n = number();
+    __atomic_store_n(&ended[n & 255].when, __builtin_ia32_rdtsc(), __ATOMIC_RELAXED);
+    __atomic_store_n(&ended[n & 255].number, n, __ATOMIC_RELAXED);
+}
+static int is_ending(void) {
+    const long n = number();
+    return __atomic_load_n(&ended[n & 255].number, __ATOMIC_RELAXED) == n &&
+           __builtin_ia32_rdtsc() - __atomic_load_n(&ended[n & 255].when, __ATOMIC_RELAXED) < 1ull << 32;   /* (a second or two) */
+}
+
 /* t is nobody's, and out of the slot that names it: left there, it would hold the place while other threads have the table */
 static void let_go(Table *t) {
     const uintptr_t tp = __atomic_load_n(&t->tp, __ATOMIC_RELAXED);
@@ -109,6 +140,7 @@ static void let_go(Table *t) {
 /* the key's destructor. The table is nobody's first: what the heap or a later destructor asks for from here is a new table's */
 static void ends(void *p) {
     Table *t = (Table *)p;
+    has_ended();
     let_go(t);
     uintptr_t n = __atomic_load_n(&variables, __ATOMIC_ACQUIRE);
     if (n > TLS_VARS) n = TLS_VARS;
@@ -130,8 +162,9 @@ static Table *mine(void) {
     const int fast = __atomic_load_n(&on, __ATOMIC_ACQUIRE);
     const uintptr_t tp = fast ? thread_pointer() : 0;
     if (fast) {
-        Table **at = slot_with(tp);
-        if (at) return __atomic_load_n(at, __ATOMIC_ACQUIRE);
+        Table **at = slot_with(tp), *const t = at ? __atomic_load_n(at, __ATOMIC_ACQUIRE) : NULL;
+        if (t && pthread_getspecific(key) == t) return t;
+        if (t) let_go(t), COUNT(left_behind, 1);   /* (a dead thread's, at the same address) */
         COUNT(asked, 1);
     }
     pthread_once(&once, init);
@@ -144,7 +177,7 @@ static Table *mine(void) {
         if (!t && !(t = (Table *)calloc(1, sizeof *t))) abort();
         if (pthread_setspecific(key, t)) abort();
     }
-    if (fast) {
+    if (fast && !is_ending()) {
         __atomic_store_n(&t->tp, tp, __ATOMIC_RELEASE);
         slot_take(t, tp);
     }
@@ -210,29 +243,13 @@ __attribute__((hot, aligned(64))) void *__emutls_get_address(Control *c) {
     return slow(c);
 }
 
-/* ---- the start of a thread: a table left at its address by one that ended without its destructors is not its own ---- */
+/* The start of a thread: a table left at its address by one that ended without its destructors is not its own */
 void hos_ps5_tls_thread_starts(void) {
     if (!__atomic_load_n(&on, __ATOMIC_ACQUIRE)) return;
     for (Table **at; (at = slot_with(thread_pointer()));) {
         let_go(__atomic_load_n(at, __ATOMIC_ACQUIRE));
         COUNT(left_behind, 1);
     }
-}
-typedef struct { void *(*run)(void *); void *arg; } Start;
-static void *starts(void *p) {
-    hos_ps5_tls_thread_starts();
-    const Start s = *(Start *)p;
-    free(p);
-    return s.run(s.arg);
-}
-int __real_pthread_create(pthread_t *thread, const pthread_attr_t *attr, void *(*run)(void *), void *arg);
-int __wrap_pthread_create(pthread_t *thread, const pthread_attr_t *attr, void *(*run)(void *), void *arg) {
-    Start *s = (Start *)malloc(sizeof *s);
-    if (!s) return EAGAIN;
-    s->run = run, s->arg = arg;
-    const int r = __real_pthread_create(thread, attr, starts, s);
-    if (r) free(s);
-    return r;
 }
 
 /* ---- the title's start ---- */

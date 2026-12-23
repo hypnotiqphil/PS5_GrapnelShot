@@ -1,7 +1,7 @@
 """A thread's own variables on the console (host/posix/ps5_tls.c; no game, no console): this PC's thread_locals emulated as the console's
 build has them, found by the thread pointer. What they hold is what compiler-rt's way gives: initial values, one's own, new ones after the
 destructors, none of a dead thread's; with every slot taken, with more variables than a table holds, and while the switch is turned. And
-that the console's build has the file and the wrap it needs. `cost` says what a lookup takes both ways."""
+that the console's build has the file and the calls it needs. `cost` says what a lookup takes both ways."""
 import argparse
 import re
 import subprocess
@@ -17,7 +17,12 @@ def build_has_it():
     names = re.search(r"pub const POSIX_SOURCES: \[&str; (\d+)\] = \[(.*?)\];", link, re.S)
     listed = re.findall(r'"([\w.]+)"', names[2])
     assert int(names[1]) == len(listed) and "ps5_tls.c" in listed, "the console's build does not compile ps5_tls.c"
-    assert '"--wrap=pthread_create"' in link, "the link does not wrap pthread_create: a dead thread's table could pass to the next one"
+    # (the kit's recipe wraps pthread_create for its own threads.o: a second one here did not link, 22/12/2026)
+    assert "--wrap=pthread_create" not in link
+    assert "__wrap_pthread" not in (ROOT / "host/posix/ps5_tls.c").read_text(encoding="utf-8").replace("tests/", "")
+    entry = (ROOT / "host/posix/win32_posix.c").read_text(encoding="utf-8")
+    entry = entry[entry.index("static void *thread_entry(void *p) {"):]
+    assert 0 < entry.find("hos_ps5_tls_thread_starts();") < entry.index("self_thread = t;"), "a host thread's first act"
     main = (ROOT / "host/hos_main.c").read_text(encoding="utf-8")
     probe, window, start = main.find("hos_ps5_tls_probe();"), main.find("= hos_ps5_guest_reserve("), main.find("hos_ps5_tls_start(")
     assert 0 < probe < window < start, "the probe first in main, the start after the settings"
@@ -28,11 +33,12 @@ def main():
     p.add_argument("--cc", default=str(CLANG) if CLANG.exists() else "clang")
     a = p.parse_args()
     build_has_it()
-    wraps = "-Wl," + ",".join(f"--wrap={n}" for n in ("pthread_create", "malloc", "calloc", "realloc", "free"))
+    wraps = "-Wl," + ",".join(f"--wrap={n}" for n in ("malloc", "calloc", "realloc", "free"))
     small = ["-DTLS_SLOTS=8"]
     clang, gcc = [a.cc, "-femulated-tls", "-fuse-ld=lld"], ["gcc", "-DBY_HAND"]
-    kinds = [("plain", clang, [], [("values", {}), ("churn", {}), ("rounds", {}), ("left", {}), ("switch", {}), ("values", {"BEFORE": "1"}), ("churn", {"BEFORE": "1"})]),
-             ("small", clang, [*small, "-DTLS_VARS=8"], [("values", {"WANT_NO_SLOT": "1"}), ("churn", {}), ("rounds", {}), ("switch", {})]),
+    kinds = [("plain", clang, [], [("values", {}), ("churn", {}), ("rounds", {}), ("rounds", {"LATE": "4"}), ("rounds", {"LATE": "6"}), ("left", {}), ("switch", {}),
+                                 ("values", {"BEFORE": "1"}), ("churn", {"BEFORE": "1"})]),
+             ("small", clang, [*small, "-DTLS_VARS=8"], [("values", {"WANT_NO_SLOT": "1"}), ("churn", {}), ("rounds", {}), ("rounds", {"LATE": "6"}), ("switch", {})]),
              ("tsan", gcc, ["-g", "-fsanitize=thread"], [("values", {}), ("churn", {}), ("rounds", {"LATE": "2"}), ("switch", {})]),
              ("tsan small", gcc, [*small, "-DTLS_VARS=8", "-g", "-fsanitize=thread"], [("churn", {}), ("switch", {})]),
              ("asan", gcc, ["-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"], [("values", {}), ("churn", {}), ("rounds", {}), ("left", {}), ("switch", {})])]

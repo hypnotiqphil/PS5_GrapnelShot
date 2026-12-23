@@ -550,6 +550,9 @@ static void reap_hand_over(Reap *r) {
 #endif
 static void *thread_entry(void *p) {
     HThread *t = (HThread *)p;
+#ifdef __PROSPERO__
+    hos_ps5_tls_thread_starts();   /* (before the first of its own variables: host/posix/ps5_tls.c) */
+#endif
     self_thread = t;
 #ifdef __PROSPERO__
     Reap *const reap = (Reap *)t->reap;

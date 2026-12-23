@@ -558,8 +558,6 @@ fn link_steps(
     for n in ["mutex_init", "mutex_destroy", "cond_init", "cond_destroy", "rwlock_init", "rwlock_destroy"] {
         args.push(format!("--wrap=pthread_{n}"));
     }
-    // (host/posix/ps5_tls.c: a thread's start, before anything of its own runs)
-    args.push("--wrap=pthread_create".into());
     args.extend(defsyms.iter().map(|n| format!("--defsym={n}=0")));
     args.extend(["-u", "mkwvk_init", "-u", "vk_icdGetInstanceProcAddr", "--version-script"].map(String::from));
     args.push(arg(&kit.vk.join("tooling/native/app-symbols.map")));

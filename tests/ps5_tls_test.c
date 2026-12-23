@@ -85,7 +85,8 @@ static void many(int n) {
 }
 static void *brief(void *p) { fresh(), own((int)(intptr_t)p), still((int)(intptr_t)p); return NULL; }
 
-/* a destructor that asks for thread_locals in three rounds: each time new ones, as compiler-rt has it */
+/* a destructor that asks for thread_locals in three rounds: each time new ones, as compiler-rt has it. LATE=6: in every one the thread library
+   gives, so that the last ones stay: they must not be the next thread's */
 static pthread_key_t late;
 static int late_rounds, late_each = 3;   /* (LATE=2 under gcc's thread sanitizer: it ends a thread in the 4th round itself, and crashes over any
                                              instrumented destructor that still runs then) */
@@ -98,8 +99,24 @@ static void at_end(void *p) {
 static void *ends_late(void *p) { (void)p; fresh(); own(5); pthread_setspecific(late, (void *)(intptr_t)late_each); return NULL; }
 
 static uintptr_t tp_seen;
-static int value_seen;
-static void *tells(void *p) { (void)p; tp_seen = thread_pointer(), value_seen = forty; forty = 1; return NULL; }
+static int value_seen, byte_seen;
+static void *tells(void *p) {
+    if (p) hos_ps5_tls_thread_starts();   /* (as the host's threads do) */
+    tp_seen = thread_pointer(), value_seen = forty, byte_seen = one_byte;
+    forty = 1, one_byte = 1;
+    return NULL;
+}
+static void dead_at(uintptr_t tp, const void *but) {   /* a table with everything in it (all but this one of main's) that a thread left at tp */
+    static struct { void *base; int v; } theirs = {NULL, 666};
+    static Table two[2];
+    static int n;
+    Table *const left = &two[n++], *const own_one = mine();
+    for (int i = 0; i < TLS_VARS; i++)
+        if (!but || own_one->data[i] != but) left->data[i] = &theirs.v;
+    left->tp = tp;
+    slot_take(left, tp);
+    CHECK(slot_with(tp));
+}
 
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e9 + t.tv_nsec; }
 static __attribute__((noinline)) int four(int k) { zero += k; __asm__ volatile("" ::: "memory"); return zero + forty + VAL(3) + VAL(7); }
@@ -154,23 +171,23 @@ int main(int argc, char **argv) {
             CHECK(!pthread_create(&t, NULL, ends_late, NULL) && !pthread_join(t, NULL));
             CHECK(!pthread_create(&t, NULL, brief, (void *)7) && !pthread_join(t, NULL));
         }
-        CHECK(late_rounds == 50 * late_each);
+        CHECK(late_rounds == 50 * (late_each < 4 ? late_each : 4));
+        for (int i = 0; i < TLS_SLOTS; i++) CHECK(!slots[i] || slots[i]->tp == thread_pointer());   /* (nobody's but main's) */
     } else if (!strcmp(what, "left")) {
-        /* a table a dead thread left in the slots under its address; the next thread there must not take it for its own */
+        /* a table a dead thread left in the slots under its address; the next thread there must not take it for its own: one of the
+           host's looks first of all, another finds out at the first variable that is not in it */
         pthread_t t;
         CHECK(!pthread_create(&t, NULL, tells, NULL) && !pthread_join(t, NULL));
-        CHECK(value_seen == 42);
-        const uintptr_t dead = tp_seen;
-        static Table left;
-        static struct { void *base; int v; } theirs = {NULL, 666};
-        for (int i = 0; i < TLS_VARS; i++) left.data[i] = &theirs.v;
-        left.tp = dead;
-        slot_take(&left, dead);
-        CHECK(slot_with(dead));
-        CHECK(!pthread_create(&t, NULL, tells, NULL) && !pthread_join(t, NULL));
-        printf("the next thread %s\n", tp_seen == dead ? "is at the same address" : "is elsewhere: nothing shown");
-        CHECK(value_seen == 42);
-        CHECK(tp_seen != dead || left_behind == 1);
+        CHECK(value_seen == 42 && byte_seen == 9);
+        for (int k = 0, found = 0; k < 2; k++) {
+            const uintptr_t dead = tp_seen;
+            dead_at(dead, k ? NULL : (const void *)&forty);
+            CHECK(!pthread_create(&t, NULL, tells, k ? &t : NULL) && !pthread_join(t, NULL));
+            printf("the next thread %s\n", tp_seen == dead ? "is at the same address" : "is elsewhere: nothing shown");
+            CHECK(value_seen == 42 && byte_seen == 9);
+            found += tp_seen == dead;
+            CHECK(left_behind == found);
+        }
     } else if (!strcmp(what, "switch")) {
         pthread_t s;
         CHECK(!pthread_create(&s, NULL, switches, NULL));
