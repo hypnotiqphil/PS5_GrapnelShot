@@ -36,7 +36,10 @@ LIFT_OUT = ("lift_image.o", "lift_imports.o", "lift_table.o", "lift_a64_module.o
 HOST_LIBS = ["-lwinhttp", "-luser32", "-lwinmm", "-ladvapi32", "-lole32", "-lshell32", "-lgdi32", "-ldbghelp", "-lsetupapi", "-lwinusb",
              "-lhid"]                                                                     # (build-compile lib.rs host_libs)
 FFMPEG = ["avcodec", "swscale", "swresample", "avutil", "dav1d"]
-FFMPEG_LIBS = ["-lbcrypt", "-lmfplat", "-lmfuuid", "-lstrmiids", "-lole32"]
+FFMPEG_LIBS = ["-lbcrypt", "-lmfuuid", "-lstrmiids", "-lole32"]
+# (Windows' "N" editions have no mfplat.dll, and a program that imports it does not start there: its functions, which only the game's
+# movies ask, answer "not here" instead)
+NO_MF = ("MFStartup", "MFCreateMediaType", "MFCreateMemoryBuffer", "MFCreateSample", "MFTEnumEx")
 
 
 def die(msg):
@@ -149,13 +152,14 @@ def renderer(a, stamp):
         f.write("\n".join(shlex.quote(j[0]) for j in jobs) + "\n")
     cxx = os.path.join(os.path.dirname(jobs[0][2][0]), "clang++")
     link = [cxx, "--target=x86_64-w64-mingw32", "-fuse-ld=lld", "-static", "-shared", "-o", dll, "-Wl,--gc-sections",
-            "-Wl,--no-insert-timestamp", "@" + rsp, "-luser32", "-lc++", "-lunwind", "-s"]
+            "-Wl,--no-insert-timestamp", "-Wl,--no-demangle", "@" + rsp, "-luser32", "-lc++", "-lunwind", "-s"]
     r = subprocess.run(link, capture_output=True, text=True)
     if r.returncode:
-        # (clang names the default of an inline thread_local's weak init function after a function of its object, so two objects can
-        # define the same .weak._ZTH*.default.*; both are that variable's initialisation. Nothing else may be defined twice)
+        # (two kinds of double are the same thing twice, and the first of each serves: the default of an inline thread_local's weak init
+        # function, which clang names after a function of its object, and std::bad_function_call, which libc++ 18's headers define in place
+        # and llvm-mingw's libc++.a as well. Nothing else may be defined twice)
         dup = re.findall(r"duplicate symbol: (\S+)", r.stderr)
-        if not dup or any(not d.startswith(".weak._ZTH") for d in dup):
+        if not dup or any(not d.startswith(".weak._ZTH") and "17bad_function_call" not in d for d in dup):
             die("the renderer did not link:\n" + r.stderr[-3500:])
         r = subprocess.run(link + ["-Wl,--allow-multiple-definition"], capture_output=True, text=True)
         if r.returncode:
@@ -173,6 +177,11 @@ def host(a):
     exe, rsp = os.path.join(a.out, "longshot-game.exe"), os.path.join(a.work, "host.rsp")
     target = ["--target=x86_64-w64-mingw32"]
     stand_c, stand_o = os.path.join(a.work, "stand_ins.c"), os.path.join(a.work, "stand_ins.o")
+    mf_c, mf_o = os.path.join(a.work, "no_mf.c"), os.path.join(a.work, "no_mf.o")
+    with open(mf_c, "w") as f:
+        f.writelines("long %s(void) { return (long)0x80004001; }\nvoid *__imp_%s = (void *)%s;\n" % (n, n, n) for n in NO_MF)
+    subprocess.run([cc] + target + ["-O2", "-c", mf_c, "-o", mf_o], check=True)
+    objs.append(mf_o)
 
     def link(more):
         with open(rsp, "w") as f:

@@ -315,7 +315,19 @@ bool create_instance() {
         logf("vk: the Vulkan loader is %u.%u: 1.3 is needed", VK_VERSION_MAJOR(version), VK_VERSION_MINOR(version));
         return false;
     }
-#ifdef _WIN32
+#if defined(_WIN32) && defined(HOOKSHOT_CACHE_BUILD)
+    // (Grapnel Shot Next, as Grapnel's: the preparation of the console's shaders draws into no window, and the console's driver, built
+    // for Windows, has no Windows surface)
+    const char* exts[2] = {VK_KHR_SURFACE_EXTENSION_NAME};
+    uint32_t n_exts = 1;
+    {
+        uint32_t n = 0;
+        vkEnumerateInstanceExtensionProperties(nullptr, &n, nullptr);
+        std::vector<VkExtensionProperties> all(n);
+        vkEnumerateInstanceExtensionProperties(nullptr, &n, all.data());
+        if (has_extension(all, VK_KHR_WIN32_SURFACE_EXTENSION_NAME)) exts[n_exts++] = VK_KHR_WIN32_SURFACE_EXTENSION_NAME;
+    }
+#elif defined(_WIN32)
     const char* exts[] = {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_WIN32_SURFACE_EXTENSION_NAME};
     const uint32_t n_exts = 2;
 #elif defined(__PROSPERO__)
