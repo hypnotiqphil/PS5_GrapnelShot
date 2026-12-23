@@ -843,7 +843,7 @@ mod tests {
     fn view(page: Page) -> View {
         let people = (1..=4)
             .map(|i| Person {
-                name: if i == 1 { "Phillip \"P\"".into() } else { format!("Player {i}") },
+                name: if i == 1 { "Rosalie \"R\"".into() } else { format!("Player {i}") },
                 named: i == 1,
                 saves: if i == 1 { 3 } else { 0 },
                 ago: if i == 1 { "an hour ago".into() } else { String::new() },
@@ -928,7 +928,7 @@ mod tests {
             assert_eq!(dark(&v), [want]);
         }
         for (page, want) in [
-            (Page::Main, vec!["Play as Phillip \"P\""]),
+            (Page::Main, vec!["Play as Rosalie \"R\""]),
             (Page::Quit, vec!["Stay"]),
             (Page::Reset, vec!["Keep my settings"]),
             (Page::Settings, vec!["Button layout", "PlayStation"]),

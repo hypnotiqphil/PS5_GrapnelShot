@@ -49,8 +49,8 @@ fn start_menu(dir: &std::path::Path) {
     let art = Art { width: p.width, height: p.height, rgba: std::sync::Arc::from(p.rgba) };
     let person = |name: &str, named: bool, saves: usize, ago: &str| Person { name: name.into(), named, saves, ago: ago.into() };
     let people = vec![
-        person("Phillip", true, 3, "2 hours ago"),
-        person("Ashley", true, 1, "yesterday"),
+        person("Rosalie", true, 3, "2 hours ago"),
+        person("Morgan", true, 1, "yesterday"),
         person("Player 3", false, 0, ""),
         person("Player 4", false, 0, ""),
     ];

@@ -218,11 +218,11 @@ mod tests {
     #[test]
     fn the_file_is_read_back_as_it_was_written() {
         let mut p = People { last: 2, ..People::default() };
-        p.names[0] = "Phillip".into();
-        p.names[1] = "Ashley".into();
+        p.names[0] = "Rosalie".into();
+        p.names[1] = "Morgan".into();
         p.names[3] = "Jo-Ann O'B.".into();
         assert_eq!(People::parse(&p.text()), p);
-        assert_eq!(p.called(1), "Phillip");
+        assert_eq!(p.called(1), "Rosalie");
         assert_eq!(p.called(3), "Player 3");
         assert_eq!(p.called(9), "Player 9", "no such person: no panic");
         assert_eq!(p.called(0), "Player 0");
@@ -233,8 +233,8 @@ mod tests {
         for text in ["", "not toml at all [", "last = 9", "last = -1", "last = \"x\"\nnames = 3"] {
             assert_eq!(People::parse(text), People::default(), "{text:?}");
         }
-        let some = People::parse("last = 3\nnames = [\"Ashley\", 7, \"<b>x</b>\"]\nother = 1\n");
-        assert_eq!((some.last, some.called(1).as_str(), some.called(2).as_str()), (3, "Ashley", "Player 2"));
+        let some = People::parse("last = 3\nnames = [\"Morgan\", 7, \"<b>x</b>\"]\nother = 1\n");
+        assert_eq!((some.last, some.called(1).as_str(), some.called(2).as_str()), (3, "Morgan", "Player 2"));
         assert_eq!(some.names[2], "bxb");
     }
 
@@ -245,7 +245,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("longshot-people-{}", std::process::id()));
         let path = dir.join("settings").join("people.toml");
         open(Some(path.clone()));
-        for name in ["Phillip", "Ashley", "Jo-Ann", "Ashley"] {
+        for name in ["Rosalie", "Morgan", "Jo-Ann", "Morgan"] {
             set_name(2, name);
             std::thread::scope(|s| {
                 s.spawn(flush);
@@ -260,7 +260,7 @@ mod tests {
 
     #[test]
     fn a_name_is_cleaned() {
-        assert_eq!(clean("  Phillip  "), "Phillip");
+        assert_eq!(clean("  Rosalie  "), "Rosalie");
         assert_eq!(clean("a  b"), "a b");
         assert_eq!(clean("Zoë"), "Zoë");
         assert_eq!(clean("a\"b=c\n"), "abc");

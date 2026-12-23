@@ -718,9 +718,9 @@ mod tests {
         let mut m = Menu::new(1);
         presses(&mut m, &mut w, &[Press::Right, Press::Confirm]);
         assert_eq!((m.page, m.person, m.end), (Page::Name, 2, None));
-        type_text(&mut m, &mut w, "Ashley");
+        type_text(&mut m, &mut w, "Morgan");
         m.press(Press::Options, &mut w);
-        assert_eq!((m.end, w.name(2).as_str()), (Some(End::Play), "Ashley"));
+        assert_eq!((m.end, w.name(2).as_str()), (Some(End::Play), "Morgan"));
         // (gone back from: back on the page, and the next Play plays)
         let mut m = Menu::new(3);
         presses(&mut m, &mut w, &[Press::Options, Press::Back]);
@@ -741,7 +741,7 @@ mod tests {
         presses(&mut m, &mut w, &[Press::Down, Press::Confirm]);
         assert_eq!(m.page, Page::Name);
         assert!(m.typing.capitals, "the first letter a capital");
-        type_text(&mut m, &mut w, "Phillip");
+        type_text(&mut m, &mut w, "Rosalie");
         assert!(!m.typing.capitals, "the others not");
         // (Done by its key)
         while m.typing.at.0 != KEYS_ROW {
@@ -751,14 +751,14 @@ mod tests {
             m.press(Press::Right, &mut w);
         }
         m.press(Press::Confirm, &mut w);
-        assert_eq!((m.page, m.row, m.end, w.name(1).as_str()), (Page::Main, PLAY, None, "Phillip"));
+        assert_eq!((m.page, m.row, m.end, w.name(1).as_str()), (Page::Main, PLAY, None, "Rosalie"));
         // (Square opens it again, with the name there; it deletes; back leaves it as it was)
         m.press(Press::Square, &mut w);
-        assert_eq!(m.typing.text, "Phillip");
+        assert_eq!(m.typing.text, "Rosalie");
         presses(&mut m, &mut w, &[Press::Square, Press::Square]);
-        assert_eq!(m.typing.text, "Phill");
+        assert_eq!(m.typing.text, "Rosal");
         m.press(Press::Back, &mut w);
-        assert_eq!(w.name(1), "Phillip");
+        assert_eq!(w.name(1), "Rosalie");
     }
 
     #[test]
