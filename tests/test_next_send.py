@@ -128,6 +128,14 @@ class Send(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(self.jail, "data", "homebrew", "GRPN00002", "old.bin")))
         copies = [os.path.join(d, f) for d, _, fs in os.walk(os.path.join(self.state, "console-saves")) for f in fs]
         self.assertEqual([read(p) for p in copies], [b"my save"])
+        # the same shaders made again on the PC, a little larger: the console keeps its own. Its file started over: it gets the PC's
+        mine = self.here("data/hookshot_programs.bin")
+        write(mine + bytes(len(mine) // 20), self.out, "data", "hookshot_programs.bin")
+        write(mine, self.jail, "data", "grapnel-next", "hookshot_programs.bin")
+        self.assertEqual(self.go(), [])
+        write(mine[:1000], self.jail, "data", "grapnel-next", "hookshot_programs.bin")
+        self.assertIn("/data/grapnel-next/hookshot_programs.bin", self.go())
+        self.assertEqual(self.there("data/grapnel-next/hookshot_programs.bin"), self.here("data/hookshot_programs.bin"))
         # other shaders: the console's are replaced, and the list of what they are comes after all of them
         write(b"{\"stamp\": 2}\n", self.out, "data", sn.PREPARED)
         write(os.urandom(200000), self.out, "data", "hookshot_programs.bin")

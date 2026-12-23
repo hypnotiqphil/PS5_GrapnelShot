@@ -440,7 +440,9 @@ def grown(console, build, there):
     if there.get(PREPARED) != len(mine) or console.read(REMOTE_DATA + "/" + PREPARED) != mine:
         return set()
     files = {rel: size for rel, size in local_tree(top).items() if rel.startswith(GROWS)}
-    return set(files) if all(there.get(rel, -1) >= size for rel, size in files.items()) else set()
+    # (made again on the PC the same preparation is a little larger: some programs are in it twice. A file that is far smaller there is one the console
+    # started over, as it does for a title of another stamp)
+    return set(files) if all(there.get(rel, -1) >= size * 0.9 for rel, size in files.items()) else set()
 
 
 def env_text(old, nup_at, log_udp=None, sets=()):

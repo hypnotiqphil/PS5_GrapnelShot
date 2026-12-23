@@ -57,6 +57,7 @@ TOOL = '''#!python
 import os, struct, sys
 parts = os.path.dirname(os.path.dirname(os.environ["GRAPNEL_VK_ICD"]))
 assert sys.argv[1:] == ["--prepare-shaders"] and os.environ["RX_VK_CONSOLE_PREPARE_RUN"] == "1" and os.path.isfile("data/longshot_shaders.bin")
+assert os.environ["RX_VK_PRECOMPILE_COMPUTES"] == "all"
 print(os.environ["TEMP"], file=open(os.path.join(parts, "temp"), "a")); print("run", file=open(os.path.join(parts, "runs"), "a"))
 print("@@counts programs 1 2"); print("@@counts noted 1 2")
 os.makedirs("cache", exist_ok=True); os.makedirs("radv-shader-cache/mesa_shader_cache_db/part0", exist_ok=True)

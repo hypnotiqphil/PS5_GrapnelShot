@@ -52,6 +52,8 @@ NEED_GB, TITLE_GB, SHADERS_GB, FLAT_GB = 20, 5.5, 8.5, 26
 MEMORY_GB = 7.5
 LONGEST_OUT = 90          # (characters: the deepest file a build makes is about 130 below it, and Windows' limit is 260)
 LONGEST_TOP = 100         # (the same for this program's own folder: its deepest file is 140 below it, make_package.py)
+COMPILED = 2   # (what of the programs is compiled for the PS5's driver: raised when the preparation compiles more, so that a PS5 that has the same
+               # programs gets the driver's files again. 2: the pipelines the list names, the mesh programs' own, every compute program's)
 GAME_S, SHADERS_S, FLAT_S = 780.0, 700.0, 500.0   # (each part on the PC this was written on, 12 threads: their shares of the one bar)
 # (the settings that are about a run on the console, or about the preparation itself, which chooses them: build-next.sh's list)
 NOT_FOR_PREPARE = {"RX_VK_SHOTS", "RX_VK_SHOT_EVERY", "RX_VK_SKIP_FILE", "RX_VK_PRECOMPILE", "RX_VK_PCACHE_FILE", "RX_VK_LOAD"}
@@ -497,7 +499,8 @@ def prepare_shaders(p, out, say, bar):
     env.update(GRAPNEL_VK_ICD=os.path.join(p["prepare"], "vulkan_radeon.dll"), VK_DRIVER_FILES=os.path.join(p["prepare"], "icd.json"),
                VK_LOADER_LAYERS_DISABLE="~implicit~", XDG_CACHE_HOME=os.path.join(run, "xdg"), MESA_SHADER_CACHE_DIR="radv-shader-cache",
                MESA_SHADER_CACHE_MAX_SIZE="10G", MESA_DISK_CACHE_DATABASE="1", MESA_DISK_CACHE_DATABASE_EXCLUSIVE="1",
-               RX_VK_CONSOLE_PREPARE_RUN="1", HOS_HEADLESS="1", HOS_SANDBOX="0", LONGSHOT_SHADER_STORE="0")
+               RX_VK_CONSOLE_PREPARE_RUN="1", HOS_HEADLESS="1", HOS_SANDBOX="0", LONGSHOT_SHADER_STORE="0",
+               RX_VK_PRECOMPILE_COMPUTES="all")   # (also the compute programs no list names: 12 of them in one evening on a PS5, each left out until compiled)
     say("stage", text="Preparing the graphics for the PS5")
     title_crc = read_record(out).get("title", {}).get("crc32")
     source, was = prepared_from(facts, env, data), read_record(out).get("shaders") or {}
@@ -561,7 +564,7 @@ def prepare_shaders(p, out, say, bar):
         records = f.read()[16:]
     keys = sorted({records[i:i + 8] for i in range(0, len(records) - 19, 20)})
     with open(os.path.join(data, send_next.PREPARED), "w", encoding="utf-8", newline="\n") as f:
-        json.dump({"stamp": facts["program_stamp"], "driver": facts["driver_build_id"], "programs": len(keys),
+        json.dump({"stamp": facts["program_stamp"], "driver": facts["driver_build_id"], "compiled": COMPILED, "programs": len(keys),
                    "keys": hashlib.sha256(b"".join(keys)).hexdigest()}, f)
         f.write("\n")
     write_record(out, shaders={"programs_bytes": size, "index_bytes": index_size, "notes_bytes": notes_size, "driver_bytes": count,
