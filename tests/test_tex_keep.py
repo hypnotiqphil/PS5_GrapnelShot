@@ -17,12 +17,15 @@ def code(text):
 def check_room(body):
     """room made before an image is made (tex_peaks::Room): the title ended itself at its memory floor going into Castle Town"""
     made = body[body.index("take_output_trial_image(t, ci, x.image, x.allocation);"):]
-    ours = made.index("room_for(need)")
+    ours = made.index("room_for(need, as_target && !is_bc(x.format) && !is_astc(x.format))")
     assert made.index("pool_take(pool_key") < ours, "a waiting target's own image is not looked for first"
     assert ours < made.index("create_image_in_class(need") and ours < made.index("!create_image(ci,"), "asked for before room was made"
     present = body[body.index("void texture_frame(uint64_t completed) {"):]
     assert present.index("completed_value = completed;") < present.index("room_make(0);") < present.index("struct Evict { Texture* tex;")
-    pick = body[body.index("size_t room_textures("):body.index("bool room_for(ImageNeed& need) {")]
+    assert present.index("room_make(0);") < present.index("pool_young = room_free() >= 0 && room_reserve() ? kRoomYoung : 0;")
+    last = body[body.index("bool room_last("):body.index("bool room_for(ImageNeed& need")]
+    assert "dead_send(done, sent)" in last and "completed_value =" not in last, "the present's own progress is moved in the middle of a frame"
+    pick = body[body.index("size_t room_textures("):body.index("bool room_last(")]
     assert "tex_peaks::room_may_go(frame_no, t->last_frame, unused, t->gpu_written, t->last_value, completed_value)" in pick
     assert "destroy_later(*t, completed_value);" in pick and "vk_timeline_completed" not in pick, "past the GPU as of the last present, no later"
 

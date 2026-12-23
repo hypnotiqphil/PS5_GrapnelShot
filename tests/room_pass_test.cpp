@@ -33,11 +33,14 @@ std::unordered_multimap<uint64_t, Texture*> by_gpu;
 std::unordered_set<const Texture*> rendered;
 uint64_t frame_no, completed_value, total_bytes;
 uint8_t pool_pressure;
+uint64_t pool_young, gpu_now;   // (vk_texture.cpp's; what the GPU has done by now, for the last resort)
+uint64_t vk_timeline_completed() { return gpu_now; }
 std::mutex from_memory_mu;
 std::unordered_map<uint64_t, uint64_t> evicted_from_memory;
 struct Gone { uint64_t bytes, value; };
 std::vector<Gone> dead, on_its_way;
-std::vector<uint64_t> pool;   // (the render targets waiting in it)
+struct Waiting { uint64_t bytes, since; };
+std::vector<Waiting> pool;   // (the render targets waiting in it, the oldest first)
 size_t went_n, lines;
 uint64_t went_newest;
 bool env_on_or(const char*, bool) { return true; }
@@ -77,9 +80,10 @@ void reap_now(uint64_t, bool) {
     for (const Gone& d : on_its_way) hos_ps5_free_estimate += (int64_t)d.bytes;
     on_its_way.clear();
 }
-size_t pool_trim() {   // (all of the pool under pressure 2, a few at a time)
+size_t pool_trim() {   // (all of the pool under pressure 2, a few at a time, but for its youngest)
     size_t k = 0;
-    for (; pool_pressure == 2 && !pool.empty() && k < 4; k++) dead.push_back({pool.back(), 0}), pool.pop_back();
+    for (; pool_pressure == 2 && !pool.empty() && k < 4 && frame_no - pool.front().since >= pool_young; k++)
+        dead.push_back({pool.front().bytes, 0}), pool.erase(pool.begin());
     return k;
 }
 bool compact_on() { return false; }
@@ -113,7 +117,9 @@ void start(int64_t free_mb, uint64_t frame) {
     textures.clear(), by_gpu.clear(), rendered.clear(), dead.clear(), on_its_way.clear(), pool.clear(), evicted_from_memory.clear();
     total_bytes = 0, went_n = 0, went_newest = 0, pool_pressure = 0, frame_no = frame, completed_value = frame * 10 - 25, lines = 0;
     hos_ps5_free_estimate = free_mb * (int64_t)MB;
+    pool_young = room_reserve() ? kRoomYoung : 0, gpu_now = completed_value;
 }
+void wait_in_pool(uint64_t bytes, uint64_t presents) { pool.push_back({bytes, frame_no - presents}), hos_ps5_free_estimate -= (int64_t)bytes; }
 
 int main() {
     setenv("HOOKSHOT_PS5_MEMORY_FLOOR_MB", "192", 1);   // (the console's)
@@ -137,7 +143,7 @@ int main() {
     {   // nothing old: the young ones and the pooled targets go; and when that is not enough the image is not asked for
         start(300 + 90 + 40, 200000);
         for (int i = 0; i < 90; i++) add(MB, frame_no - (i < 60 ? 30 : 1), completed_value - 1);
-        for (int i = 0; i < 10; i++) pool.push_back(4 * MB), hos_ps5_free_estimate -= 4 * (int64_t)MB;
+        for (int i = 0; i < 10; i++) wait_in_pool(4 * MB, 20);
         ImageNeed small{{100 * MB}}, big{{298 * MB}};
         NEED(room_for(small), "100 MiB may be made with %lld free", (long long)(hos_ps5_free_estimate / (int64_t)MB));
         NEED(pool.empty() && pool_pressure == 0 && went_n == 60, "the pool went (%zu left), and %zu young ones", pool.size(), went_n);
@@ -170,6 +176,31 @@ int main() {
         NEED(room_for(screen) && went_n > before, "two presents later what was in use may go");
         sound("the last resort, again");
     }
+    {   // the last of the memory is the render targets' (RX_VK_ROOM_TARGETS_MB, 64): all of the scene in use, 250 MiB free
+        start(250 + 300 + 5 * 15 + 2 * 8, 260000);
+        for (int i = 0; i < 300; i++) add(MB, frame_no, completed_value + 20);
+        for (int i = 0; i < 2; i++) wait_in_pool(8 * MB, 9);    // (a shape that does not come back)
+        for (int i = 0; i < 5; i++) wait_in_pool(15 * MB, 1);   // (the screen's own, about to be taken again)
+        ImageNeed one{{MB}}, screen{{15 * MB}};
+        NEED(!room_for(one, false), "a texture takes the render targets' last memory: %lld MiB free", (long long)(hos_ps5_free_estimate / (int64_t)MB));
+        NEED(pool.size() == 5 && pool_young == kRoomYoung && !pool_pressure, "%zu of the pool's 7 are left: its youngest go for a texture", pool.size());
+        NEED(room_for(screen) && pool.size() == 5, "a render target is refused with %lld MiB free, %zu in the pool", (long long)(hos_ps5_free_estimate / (int64_t)MB),
+             pool.size());
+        // and when that is gone too, the pool's youngest go for the one asked for now; the texture's fruitless pass has not spent this present's
+        hos_ps5_free_estimate = 200 * (int64_t)MB;
+        NEED(!room_for(one, false), "a texture below the floor");
+        NEED(room_for(screen) && pool.empty() && went_n == 0, "the target of this picture is refused though the pool holds five: %lld MiB free, %zu left",
+             (long long)(hos_ps5_free_estimate / (int64_t)MB), pool.size());
+        NEED(pool_young == kRoomYoung && !pool_pressure, "the pool's rule is as it was");
+        sound("the targets' own");
+        // what is on its way out goes as soon as the GPU is past it, not a present later
+        frame_no++, hos_ps5_free_estimate = 200 * (int64_t)MB;
+        dead.push_back({40 * MB, completed_value + 5}), dead.push_back({40 * MB, completed_value + 15});
+        gpu_now = completed_value + 10;
+        const uint64_t then = completed_value;
+        NEED(room_for(screen) && dead.size() == 1 && completed_value == then, "%zu wait still, %lld MiB free", dead.size(),
+             (long long)(hos_ps5_free_estimate / (int64_t)MB));
+    }
     {   // a long session at random: never one in use, never below the floor for an image, the books always right
         std::mt19937 rng(20261222);
         start(1500, 300000);
@@ -182,7 +213,7 @@ int main() {
                 ImageNeed need{{(1 + rng() % 8) * MB / (1 + rng() % 4)}};
                 std::vector<uint32_t> before;
                 if (i == 0) for (auto& kv : textures) if (kv.second->last_frame + 2 > frame_no) before.push_back(kv.first);
-                if (!room_for(need)) { refused++; continue; }
+                if (!room_for(need, rng() % 4 == 0)) { refused++; continue; }
                 NEED(hos_ps5_free_estimate - (int64_t)need.mr.size >= 192 * (int64_t)MB, "an image takes the title below its floor");
                 add(need.mr.size, frame_no, frame_no * 10, rng() % 40 == 0), made++;
                 for (uint32_t id : before) NEED(textures.count(id), "one in use went");

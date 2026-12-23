@@ -370,6 +370,11 @@ uint64_t st_miss[(int)target_pool::Miss::count], st_small_gap_pct, st_pool_trim_
 std::atomic<uint64_t> dead_pooled_n{0};   // (render targets' images in the dead queue on their way to the pool)
 uint64_t st_pool_put, st_pool_idle_out;   // (TEST, local, the trace's pool columns: put back; of the destroyed, those gone for idleness)
 uint8_t pool_pressure = 0;   // 0: normal, 1: pressed (>90%, halve pool), 2: critical (>97%, flush pool)
+// (ps5, Grapnel Shot Next, 2026-12-22) How many presents an image stays in the pool though the pressure takes its place from it (0: none, as
+// before; room_reserve sets it). A frame's targets come back to the pool two presents later and the next frame takes them again: emptied at
+// every present, the pool gave nothing, since they were made anew at once, ~140 a second in Castle Town at 1440p, each with a chance to be
+// refused for want of memory: the whole scene black for one picture
+uint64_t pool_young = 0;
 bool compact_on() {   // (longshot: the textures in a pool of their own, compacted: compact_step. On unless RX_VK_COMPACT=0)
     static const bool v = vram_compact::enabled(getenv("RX_VK_COMPACT"));
     return v;
@@ -684,6 +689,7 @@ size_t pool_trim() {
     while (at != pool_by_age.end() && n < most) {
         Pooled& oldest = *at;
         if (pool_bytes <= cap && !target_pool::idle_out(frame_no, oldest.since, idle)) break;
+        if (pool_pressure && frame_no - oldest.since < pool_young) break;   // (ps5: about to be taken again, and all after it are younger)
         if (pool_bytes <= cap && pool_held(oldest.key)) {
             ++at;
             continue;
@@ -4645,6 +4651,7 @@ size_t dead_send(uint64_t completed, uint64_t& sent) {
 // the renderer takes. Not with RX_VK_COMPACT, whose open pass holds what is let go
 constexpr uint64_t kRoomSpare = 128ull << 20;   // (over the line, so that not every image needs a pass; and over the floor)
 constexpr uint64_t kRoomBlock = 16ull << 20;    // (a small image's place may take a new block: RX_VK_VMA_BLOCK_MB)
+constexpr uint64_t kRoomYoung = 4;              // (pool_young while there is a reserve: RX_VK_CUBEMAP_EVERY=3 takes its targets every third present)
 int64_t room_free() { return direct_free(); }   // (bytes; -1: not known. vk_vma.cpp)
 uint64_t room_line() {
     static const uint64_t bytes = [] {
@@ -4660,6 +4667,19 @@ uint64_t room_floor() {   // (the title's memory floor: host/posix/ps5_platform.
     static const uint64_t bytes = [] {
         const char* e = getenv("HOOKSHOT_PS5_MEMORY_FLOOR_MB");
         return (e ? (uint64_t)strtoull(e, nullptr, 0) : 768) << 20;
+    }();
+    return bytes;
+}
+/// (2026-12-22, evening) RX_VK_ROOM_TARGETS_MB=<MiB> (64; 0: as before): the last of the memory over the title's floor is for render
+/// targets alone. A texture left out is an object missing, a render target left out is the scene black for a picture; and the textures
+/// took all there was, down to the last MiB, so that it was a target that met the end of it (the gaming PC's run with the console's
+/// memory: 11 black pictures, 9 of them right after a refused image of 2560x1440). With it the pool keeps its youngest (pool_young)
+uint64_t room_reserve() {
+    static const uint64_t bytes = [] {
+        const char* e = getenv("RX_VK_ROOM_TARGETS_MB");
+        const uint64_t mb = room_line() ? e && *e ? (uint64_t)std::max(0, atoi(e)) : 64 : 0;
+        logf("vk: room: %llu MiB over the floor are for render targets alone (RX_VK_ROOM_TARGETS_MB)", (unsigned long long)mb);
+        return mb << 20;
     }();
     return bytes;
 }
@@ -4697,9 +4717,9 @@ size_t room_textures(uint64_t want, uint64_t unused, uint64_t& went) {
     }
     return n;
 }
-/// Room for `bytes` more of direct memory (0: at a present), by the rule above. False: there is too little for an image of that
-/// size whatever went
-bool room_make(uint64_t bytes) {
+/// Room for `bytes` more of direct memory (0: at a present), by the rule above, `keep` left untouched over the floor (room_reserve, for
+/// what is no render target). False: there is too little for an image of that size whatever went
+bool room_make(uint64_t bytes, uint64_t keep = 0) {
     const int64_t before = room_free();
     if (before < 0) return true;
     const uint64_t line = room_line();
@@ -4714,10 +4734,10 @@ bool room_make(uint64_t bytes) {
         const auto bury = [&] { dead_send(completed_value, sent), reap_now(UINT64_MAX, true), reap_now(UINT64_MAX, false); };
         bury();
         if (left() < (int64_t)line) old = room_textures(want(), 120, went), bury();
-        const int64_t low = (int64_t)(room_floor() + kRoomSpare);
+        const int64_t low = (int64_t)(room_floor() + room_reserve() + kRoomSpare);
         if (left() < low) {
             const uint8_t pressure = pool_pressure;
-            pool_pressure = 2;   // (all of the pool, not what is over its bound)
+            pool_pressure = 2;   // (all of the pool but its youngest, not what is over its bound)
             while (const size_t k = pool_trim()) targets += k;
             pool_pressure = pressure;
             bury();
@@ -4735,26 +4755,37 @@ bool room_make(uint64_t bytes) {
                  (unsigned long long)(total_bytes >> 20), (unsigned long long)passes, (unsigned long long)all_n,
                  (unsigned long long)(all_b >> 20));
     }
-    return !bytes || tex_peaks::room_enough(room_free(), bytes, room_floor(), kRoomBlock);
+    return !bytes || tex_peaks::room_enough(room_free(), bytes, room_floor() + keep, kRoomBlock);
 }
 /// An image of `bytes` would be refused: what else may go for it, the pooled targets and the textures unused for 2 presents, the oldest
-/// first, whatever the last pass found. True: there is room for it now
-bool room_last(uint64_t bytes) {
+/// first, whatever the last pass found. For a render target (keep: 0) then the pool's youngest too. True: there is room for it now
+bool room_last(uint64_t bytes, uint64_t keep = 0) {
     static const bool on = env_on_or("RX_VK_ROOM_LAST", 1);
-    static tex_peaks::LastResort rule;
+    static tex_peaks::LastResort rules[2];   // (a target's pass is not spent by a texture that found nothing)
+    tex_peaks::LastResort& rule = rules[keep != 0];
     if (!on || !room_line() || !rule.now(frame_no)) return false;
     const auto t0 = std::chrono::steady_clock::now();
     const int64_t before = room_free();
-    const int64_t need = (int64_t)(room_floor() + std::max(bytes, kRoomBlock) + kRoomSpare);
+    const int64_t need = (int64_t)(room_floor() + keep + std::max(bytes, kRoomBlock) + kRoomSpare);
+    // (what is on its way out already goes by the GPU's progress now; the textures by the last present's, as everywhere)
+    const uint64_t done = room_reserve() ? std::max(completed_value, vk_timeline_completed()) : completed_value;
     uint64_t went = 0, sent = 0;
     size_t young = 0, targets = 0;
-    const auto bury = [&] { dead_send(completed_value, sent), reap_now(UINT64_MAX, true), reap_now(UINT64_MAX, false); };
+    const auto bury = [&] { dead_send(done, sent), reap_now(UINT64_MAX, true), reap_now(UINT64_MAX, false); };
     const uint8_t pressure = pool_pressure;
     pool_pressure = 2;
     while (const size_t k = pool_trim()) targets += k;
     pool_pressure = pressure;
     bury();
     if (room_free() < need) young = room_textures((uint64_t)(need - room_free()), 2, went), bury();
+    const auto enough = [&] { return tex_peaks::room_enough(room_free(), bytes, room_floor() + keep, kRoomBlock); };
+    if (!keep && pool_young && !enough()) {   // (this one is for the picture being drawn, those for the next)
+        const uint64_t was = pool_young;
+        pool_young = 0, pool_pressure = 2;
+        while (const size_t k = pool_trim()) targets += k;
+        pool_young = was, pool_pressure = pressure;
+        bury();
+    }
     rule.passed(frame_no, room_free() >= need);
     static uint64_t passes, all_n, all_b;
     passes++, all_n += young, all_b += went;
@@ -4764,22 +4795,24 @@ bool room_last(uint64_t bytes) {
              (unsigned long long)(bytes >> 10), young, (unsigned long long)(went >> 20), targets, (long long)(room_free() >> 20),
              std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), (unsigned long long)passes,
              (unsigned long long)all_n, (unsigned long long)(all_b >> 20));
-    return tex_peaks::room_enough(room_free(), bytes, room_floor(), kRoomBlock);
+    return enough();
 }
-/// (create) room for the image about to be made. False: it is not to be asked of the driver, for want of memory
-bool room_for(ImageNeed& need) {
+/// (create) room for the image about to be made (target: a render target's). False: it is not to be asked of the driver, for want of memory
+bool room_for(ImageNeed& need, bool target = true) {
     const int64_t free = room_free();
     if (free < 0 || free >= (int64_t)(room_line() + (1024ull << 20))) return true;   // (far from it, as nearly always: its size not asked)
     need.get();
     const uint64_t bytes = std::max<uint64_t>(need.mr.size, 1);
-    if (room_make(bytes) || room_last(bytes)) return true;
-    static uint64_t refused;
+    const uint64_t keep = target ? 0 : room_reserve();
+    if (room_make(bytes, keep) || room_last(bytes, keep)) return true;
+    static uint64_t refused, targets;
     static std::chrono::steady_clock::time_point told;
+    targets += target;
     // (the first 40, then one a second: the last line's number is how many there were, but for that second's)
     if (const auto now = std::chrono::steady_clock::now(); refused++ < 40 || now - told >= std::chrono::seconds(1))
         told = now, logf("vk: room: an image of %llu KB NOT MADE with %lld MiB of direct memory free: the title would end itself over it at its "
-             "memory floor (%llu MiB); asked for again at its next use (%llu so far)", (unsigned long long)(bytes >> 10),
-             (long long)(room_free() >> 20), (unsigned long long)(room_floor() >> 20), (unsigned long long)refused);
+             "memory floor (%llu MiB); asked for again at its next use (%llu so far), %llu of them render targets", (unsigned long long)(bytes >> 10),
+             (long long)(room_free() >> 20), (unsigned long long)(room_floor() >> 20), (unsigned long long)refused, (unsigned long long)targets);
     return false;
 }
 
@@ -5226,7 +5259,7 @@ Texture* create(const Key& key, const nvn_tex* t, VkFormat vf, bool astc, int bw
     } else if (in_textures && create_image(ci, x.image, x.allocation, false, false, true)) {
         // (made in the textures' pool; one refused there is made as any other, below)
     } else if (!(pool_key && (pool_take(pool_key, x.image, x.allocation, x.views) || pool_take_memory(need, x.image, x.allocation))) &&
-               (!room_for(need) || (   // (ps5: what a scene left behind goes first; too little all the same: it is not asked for)
+               (!room_for(need, as_target && !is_bc(x.format) && !is_astc(x.format)) || (   // (ps5: what a scene left behind goes first; too little all the same: it is not asked for)
                // (longshot, RX_VK_TARGET_REUSE_MEMORY) one of the pooled kind on an allocation of its size class, so the next of
                // a slightly different size takes it: not while the pool is pressed (halved or given back), where its room costs most)
                !(pool_key && reuse_memory_level() >= 2 && pool_pressure == 0 &&
@@ -8373,6 +8406,7 @@ void texture_frame(uint64_t completed) {
     reuse_retire_frame();
     pack_frame();   // (longshot: texture packs' decoded images, and the unused ones past the budget)
     room_make(0);   // (ps5: the free memory looked at here too, for what the game's own memory takes between two images)
+    pool_young = room_free() >= 0 && room_reserve() ? kRoomYoung : 0;
     if (memory_refused.exchange(false, std::memory_order_relaxed)) {   // (#1879: a submit refused for want of memory since the last)
         linux_entered_pressure = true;   // (every idle arena below)
         const uint64_t freed = reap_now(UINT64_MAX, true) + reap_now(UINT64_MAX, false);

@@ -234,6 +234,7 @@ void vkDestroyImage(VkDevice, VkImage i, const void*) { destroyed_images.push_ba
 @POOLED@;
 @DEAD@;
 uint8_t pool_pressure;
+uint64_t pool_young;   // (ps5: how many presents an image stays in the pool under pressure)
 uint64_t cap_bytes = 1ull << 30, st_pool_destroyed, st_pool_trim_cap, st_pool_trim_idle;
 uint64_t pool_cap() { return cap_bytes; }
 // (the reaper's thread destroys them later, vk_vma.cpp: counted here as destroyed when handed to it)
@@ -490,7 +491,18 @@ int run() {
         cap_bytes = 1ull << 30, pool_pressure = 2;
         pool_trim();
         CHECK("VRAM critical: held images go too", pool_n == 0);
+        // (ps5, Grapnel Shot Next: under pressure too what came in within the last presents stays, the next frame takes it; what waited longer goes)
+        pool_young = 4;
+        two_of_95(frame_no - 4), two_of_95(frame_no - 3), two_of_95(frame_no);
+        pool_trim();
+        CHECK("VRAM critical: only those that waited 4 presents go", pool_n == 4);
+        pool_pressure = 1, cap_bytes = 1;
+        pool_trim();
+        CHECK("VRAM short: the same", pool_n == 4);
         pool_pressure = 0;
+        pool_trim();
+        CHECK("no pressure: the bound as before", pool_n == 0);
+        cap_bytes = 1ull << 30, pool_young = 0;
         // (a shape not asked for in the window is forgotten at the next multiple of the window)
         frame_no = 7202 + target_pool::Demand::kWindow + 1;
         frame_no += target_pool::Demand::kWindow - frame_no % target_pool::Demand::kWindow;
