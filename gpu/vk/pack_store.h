@@ -26,12 +26,12 @@ constexpr size_t kGrain = 64;           // (a piece's size is a multiple of it, 
 // up, and below the driver's own memory (0x40_0000_0000 on, ps5_window.c) and the guest window after it.
 constexpr uintptr_t kPlaceFrom = 0x400000000, kPlaceStep = 0x100000000, kPlaceLow = 0x300000000, kPlaceEnd = 0x4000000000;
 constexpr int kPlaceTries = 8;
-/// n bytes of the system's at such a place: ask(near, n) gives where they are, null for none; back(p, n) takes back what is anywhere else
+/// n bytes of the system's at such a place: ask(place, n) gives where they are, null for none; back(p, n) takes back what is anywhere else
 template <class Ask, class Back>
 void* placed(size_t n, Ask&& ask, Back&& back) {
-    uintptr_t near = kPlaceFrom;
-    for (int i = 0; i < kPlaceTries; i++, near += kPlaceStep) {
-        void* const p = ask(reinterpret_cast<void*>(near), n);
+    uintptr_t place = kPlaceFrom;   // (not "near": a macro of Windows' headers)
+    for (int i = 0; i < kPlaceTries; i++, place += kPlaceStep) {
+        void* const p = ask(reinterpret_cast<void*>(place), n);
         if (!p) return nullptr;
         if ((uintptr_t)p >= kPlaceLow && (uintptr_t)p + n <= kPlaceEnd) return p;
         back(p, n);
