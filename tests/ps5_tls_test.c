@@ -102,7 +102,7 @@ static uintptr_t tp_seen;
 static int value_seen, byte_seen;
 static void *tells(void *p) {
     if (p) hos_ps5_tls_thread_starts();   /* (as the host's threads do) */
-    tp_seen = thread_pointer(), value_seen = forty, byte_seen = one_byte;
+    tp_seen = who(), value_seen = forty, byte_seen = one_byte;
     forty = 1, one_byte = 1;
     return NULL;
 }
@@ -145,6 +145,7 @@ int main(int argc, char **argv) {
     own(1000);   /* (before the start: by the thread library) */
     hos_ps5_tls_probe();
     CHECK(good && !on);
+    if (getenv("BY_SELF")) by_self = 1;   /* (the PS5's way: %fs:0 is not its thread pointer) */
     still(1000);
     start(getenv("BEFORE") ? "0" : "1");
     puts(said);
@@ -172,7 +173,7 @@ int main(int argc, char **argv) {
             CHECK(!pthread_create(&t, NULL, brief, (void *)7) && !pthread_join(t, NULL));
         }
         CHECK(late_rounds == 50 * (late_each < 4 ? late_each : 4));
-        for (int i = 0; i < TLS_SLOTS; i++) CHECK(!slots[i] || slots[i]->tp == thread_pointer());   /* (nobody's but main's) */
+        for (int i = 0; i < TLS_SLOTS; i++) CHECK(!slots[i] || slots[i]->tp == who());   /* (nobody's but main's) */
     } else if (!strcmp(what, "left")) {
         /* a table a dead thread left in the slots under its address; the next thread there must not take it for its own: one of the
            host's looks first of all, another finds out at the first variable that is not in it */
@@ -199,7 +200,7 @@ int main(int argc, char **argv) {
         const double lib = cost();
         start("1");
         const double fast = cost();
-        printf("a lookup: %.2f ns by the thread library, %.2f ns by the thread pointer\n", lib, fast);
+        printf("a lookup: %.2f ns by the thread library, %.2f ns by %s\n", lib, fast, by_self ? "pthread_self()" : "the thread pointer");
         CHECK(fast < lib);
         own(1000);   /* (it counted in one of them) */
     }

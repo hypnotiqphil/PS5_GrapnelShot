@@ -37,11 +37,13 @@ def main():
     small = ["-DTLS_SLOTS=8"]
     clang, gcc = [a.cc, "-femulated-tls", "-fuse-ld=lld"], ["gcc", "-DBY_HAND"]
     kinds = [("plain", clang, [], [("values", {}), ("churn", {}), ("rounds", {}), ("rounds", {"LATE": "4"}), ("rounds", {"LATE": "6"}), ("left", {}), ("switch", {}),
-                                 ("values", {"BEFORE": "1"}), ("churn", {"BEFORE": "1"})]),
-             ("small", clang, [*small, "-DTLS_VARS=8"], [("values", {"WANT_NO_SLOT": "1"}), ("churn", {}), ("rounds", {}), ("rounds", {"LATE": "6"}), ("switch", {})]),
-             ("tsan", gcc, ["-g", "-fsanitize=thread"], [("values", {}), ("churn", {}), ("rounds", {"LATE": "2"}), ("switch", {})]),
+                                 ("values", {"BEFORE": "1"}), ("churn", {"BEFORE": "1"}), *[(r, {"BY_SELF": "1", **e}) for r, e in
+                                 (("values", {}), ("churn", {}), ("rounds", {"LATE": "6"}), ("left", {}), ("switch", {}))]]),
+             ("small", clang, [*small, "-DTLS_VARS=8"], [("values", {"WANT_NO_SLOT": "1"}), ("churn", {}), ("rounds", {}), ("rounds", {"LATE": "6"}), ("switch", {}), ("churn", {"BY_SELF": "1"})]),
+             ("tsan", gcc, ["-g", "-fsanitize=thread"], [("values", {}), ("churn", {}), ("rounds", {"LATE": "2"}), ("switch", {}),
+                                                         ("churn", {"BY_SELF": "1"}), ("switch", {"BY_SELF": "1"})]),
              ("tsan small", gcc, [*small, "-DTLS_VARS=8", "-g", "-fsanitize=thread"], [("churn", {}), ("switch", {})]),
-             ("asan", gcc, ["-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"], [("values", {}), ("churn", {}), ("rounds", {}), ("left", {}), ("switch", {})])]
+             ("asan", gcc, ["-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"], [("values", {}), ("churn", {}), ("rounds", {}), ("left", {}), ("switch", {}), ("churn", {"BY_SELF": "1"}), ("left", {"BY_SELF": "1"})])]
     with tempfile.TemporaryDirectory(prefix="ps5-tls-") as tmp:
         made = []
         for name, cc, flags, runs in kinds:
@@ -61,9 +63,11 @@ def main():
             out = j.communicate(timeout=100)[0]
             print(f"--- {name} {r} {' '.join(f'{k}={v}' for k, v in env.items())}: exit {j.returncode}\n{out}", end="")
             bad += j.returncode != 0
-        out = subprocess.run([str(Path(tmp) / "plain"), "cost"], env={}, capture_output=True, text=True, timeout=60)   # (alone: it is a measurement)
-        print(f"--- cost: exit {out.returncode}\n{out.stdout}{out.stderr}", end="")
-        assert not bad and not out.returncode
+        for env in ({}, {"BY_SELF": "1"}):   # (alone: they are measurements)
+            out = subprocess.run([str(Path(tmp) / "plain"), "cost"], env=env, capture_output=True, text=True, timeout=60)
+            print(f"--- cost {env}: exit {out.returncode}\n{out.stdout}{out.stderr}", end="")
+            bad += out.returncode != 0
+        assert not bad
 
 
 if __name__ == "__main__":

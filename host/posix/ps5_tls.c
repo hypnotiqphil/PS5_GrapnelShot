@@ -5,16 +5,17 @@
    five registers saved, two calls, some 55 instructions, for an address. The renderer's thread asks for them at every draw, in
    727 places of its code: Castle Town's ~2,900 draws a frame are limited by that thread.
 
-   Here the table is found by the thread pointer, which the processor has at hand (%fs:0, the ABI's: a thread's control block
-   begins with its own address, and the thread library reads its own data beside it at every call). A hashed list of slots names
+   Here the table is found by who asks: the thread pointer where the processor has it at hand (%fs:0, the ABI's: a thread's
+   control block begins with its own address), else pthread_self(), a call but a small one. The PS5 is the second case: %fs:0
+   did not hold a thread pointer there on the run of 23/12/2026. Both name one live thread and no other. A hashed list of slots names
    the tables; a table says whose it is, so a slot that names another thread's, or a dead one's, is only a miss, and the thread
    library is asked as before. Tables come from a pool that is never given back, so a slot always names readable memory. What the
    variables hold, when they are made and when they go is as with compiler-rt's: made at the first use with the initial value,
    freed by the key's destructor, and a variable asked for after that is a new one, freed in the next round.
 
    Until hos_ps5_tls_start (hos_main.c, stage 4, the settings read) every ask goes by the thread library. hos_ps5_tls_probe, first
-   thing in main, has looked under a guard whether the thread pointer is what the ABI says; when it is not, nothing changes.
-   HOOKSHOT_PS5_TLS_FAST=0: nothing changes either.
+   thing in main, has looked under a guard whether %fs:0 is the thread pointer; when it is not, or could not be tried, a thread
+   is named by pthread_self(). HOOKSHOT_PS5_TLS_FAST=0: nothing changes, every ask goes by the thread library.
 
    No table may be left in a slot for the next thread at the same address. A thread's own goes with its destructors; the new
    ones that later destructors ask for are never put in a slot (is_ending: the thread library stops after 4 rounds, whatever is
@@ -26,6 +27,7 @@
    tests/test_ps5_tls.py builds this file on a PC (PS5_TLS_TEST) under -femulated-tls: values, threads coming and going, the
    destructors' rounds, full slots, more variables than a table holds, the switch while threads run, and what a call costs. */
 #if defined(__PROSPERO__) || defined(PS5_TLS_TEST)
+#include <errno.h>
 #include <pthread.h>
 #include <setjmp.h>
 #include <signal.h>
@@ -70,6 +72,8 @@ typedef struct Table {
 static Table *slots[TLS_SLOTS];
 static int on;     /* the thread pointer is used */
 static int good;   /* hos_ps5_tls_probe: it is what the ABI says */
+static int by_self = 1;   /* a thread is named by pthread_self(): %fs:0 not known to be its pointer (until the probe says) */
+static char seen[128] = "not tried";   /* what the probe saw, for the start's line */
 static uintptr_t variables;
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_once_t once = PTHREAD_ONCE_INIT;
@@ -84,6 +88,10 @@ static inline uintptr_t thread_pointer(void) {
     uintptr_t tp;
     __asm__("movq %%fs:0, %0" : "=r"(tp));
     return tp;
+}
+/* who runs: both ways name one live thread and no other */
+static inline uintptr_t who(void) {
+    return __atomic_load_n(&by_self, __ATOMIC_RELAXED) ? (uintptr_t)pthread_self() : thread_pointer();
 }
 static inline unsigned slot_of(uintptr_t tp) { return (unsigned)((tp * 0x9E3779B97F4A7C15ULL) >> 40) & (TLS_SLOTS - 1); }
 
@@ -160,7 +168,7 @@ static void init(void) {
 
 static Table *mine(void) {
     const int fast = __atomic_load_n(&on, __ATOMIC_ACQUIRE);
-    const uintptr_t tp = fast ? thread_pointer() : 0;
+    const uintptr_t tp = fast ? who() : 0;
     if (fast) {
         Table **at = slot_with(tp), *const t = at ? __atomic_load_n(at, __ATOMIC_ACQUIRE) : NULL;
         if (t && pthread_getspecific(key) == t) return t;
@@ -232,7 +240,7 @@ __attribute__((hot, aligned(64))) void *__emutls_get_address(Control *c) {
     if (LIKELY(__atomic_load_n(&on, __ATOMIC_RELAXED))) {
         const uintptr_t i = __atomic_load_n(&c->object.index, __ATOMIC_ACQUIRE) - 1;
         if (LIKELY(i < TLS_VARS)) {
-            const uintptr_t tp = thread_pointer();
+            const uintptr_t tp = who();
             Table *const t = __atomic_load_n(&slots[slot_of(tp)], __ATOMIC_ACQUIRE);
             if (LIKELY(t) && LIKELY(__atomic_load_n(&t->tp, __ATOMIC_RELAXED) == tp)) {
                 void *const p = t->data[i];
@@ -246,7 +254,7 @@ __attribute__((hot, aligned(64))) void *__emutls_get_address(Control *c) {
 /* The start of a thread: a table left at its address by one that ended without its destructors is not its own */
 void hos_ps5_tls_thread_starts(void) {
     if (!__atomic_load_n(&on, __ATOMIC_ACQUIRE)) return;
-    for (Table **at; (at = slot_with(thread_pointer()));) {
+    for (Table **at; (at = slot_with(who()));) {
         let_go(__atomic_load_n(at, __ATOMIC_ACQUIRE));
         COUNT(left_behind, 1);
     }
@@ -258,32 +266,39 @@ static void on_fault(int sig) { (void)sig, siglongjmp(out, 1); }
 /* First in main, while no other thread runs: is the word at %fs:0 the address it is read from? A fault here is an answer too */
 void hos_ps5_tls_probe(void) {
     struct sigaction s, segv, bus;
+    volatile uintptr_t tp = 0, word = 0;   /* (volatile: read after a jump out of the handler) */
     memset(&s, 0, sizeof s);
     s.sa_handler = on_fault;
     sigemptyset(&s.sa_mask);
-    if (sigaction(SIGSEGV, &s, &segv)) return;
-    if (sigaction(SIGBUS, &s, &bus)) { sigaction(SIGSEGV, &segv, NULL); return; }
-    if (!sigsetjmp(out, 1)) {
-        const uintptr_t tp = thread_pointer();
-        if (tp && !(tp & 7) && *(const volatile uintptr_t *)tp == tp) __atomic_store_n(&good, 1, __ATOMIC_RELEASE);
+    if (sigaction(SIGSEGV, &s, &segv)) { snprintf(seen, sizeof seen, "no handler could be set to try it (errno %d)", errno); return; }
+    if (sigaction(SIGBUS, &s, &bus)) {
+        snprintf(seen, sizeof seen, "no handler could be set to try it (errno %d)", errno);
+        sigaction(SIGSEGV, &segv, NULL);
+        return;
     }
+    if (!sigsetjmp(out, 1)) {
+        tp = thread_pointer();
+        if (tp && !(tp & 7) && (word = *(const volatile uintptr_t *)tp) == tp) __atomic_store_n(&good, 1, __ATOMIC_RELEASE);
+        snprintf(seen, sizeof seen, "%%fs:0 holds %#lx and the word there is %#lx", (unsigned long)tp, (unsigned long)word);
+    } else snprintf(seen, sizeof seen, "reading %s faulted (%%fs:0 gave %#lx)", tp ? "the word %fs:0 points at" : "%fs:0", (unsigned long)tp);
+    if (good) __atomic_store_n(&by_self, 0, __ATOMIC_RELEASE);
     sigaction(SIGBUS, &bus, NULL);
     sigaction(SIGSEGV, &segv, NULL);
 }
-/* The settings read: from here by the thread pointer (HOOKSHOT_PS5_TLS_FAST=0: not). What was decided, in a line for the log */
+/* The settings read: from here the fast way (HOOKSHOT_PS5_TLS_FAST=0: not). What was decided, in a line for the log */
 void hos_ps5_tls_start(char *line, size_t cap) {
     const char *e = getenv("HOOKSHOT_PS5_TLS_FAST");
-    const int want = !(e && !strcmp(e, "0")), use = want && __atomic_load_n(&good, __ATOMIC_ACQUIRE);
-    __atomic_store_n(&on, use, __ATOMIC_RELEASE);
-    snprintf(line, cap, "thread_locals: a thread's own are found %s (HOOKSHOT_PS5_TLS_FAST)",
-             use     ? "by its thread pointer from here on"
-             : !want ? "by the thread library, as before"
-                     : "by the thread library, as before: %fs:0 IS NOT THE THREAD POINTER HERE");
+    const int want = !(e && !strcmp(e, "0")), self = __atomic_load_n(&by_self, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&on, want, __ATOMIC_RELEASE);
+    snprintf(line, cap, "thread_locals: a thread's own are found %s (HOOKSHOT_PS5_TLS_FAST)%s%s",
+             !want ? "by the thread library, as before" : self ? "by pthread_self() from here on" : "by its thread pointer from here on",
+             self ? "; not by the thread pointer: " : "", self ? seen : "");
 }
 /* For the scheduling report: how it goes. Asks past the slots are the ones that cost what they always did */
 void hos_ps5_tls_report(char *line, size_t cap) {
     snprintf(line, cap, "thread_locals %s: %lu variables, %ld threads have some (%ld at the most), %ld asks of the thread library, %ld of "
-             "them for want of a slot, %ld tables left behind", __atomic_load_n(&on, __ATOMIC_RELAXED) ? "by the thread pointer" : "by the thread library",
+             "them for want of a slot, %ld tables left behind", !__atomic_load_n(&on, __ATOMIC_RELAXED) ? "by the thread library"
+             : __atomic_load_n(&by_self, __ATOMIC_RELAXED) ? "by pthread_self()" : "by the thread pointer",
              (unsigned long)__atomic_load_n(&variables, __ATOMIC_RELAXED), __atomic_load_n(&tables_now, __ATOMIC_RELAXED),
              __atomic_load_n(&tables_most, __ATOMIC_RELAXED), __atomic_load_n(&asked, __ATOMIC_RELAXED),
              __atomic_load_n(&no_slot, __ATOMIC_RELAXED), __atomic_load_n(&left_behind, __ATOMIC_RELAXED));
