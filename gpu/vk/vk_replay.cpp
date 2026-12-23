@@ -6375,7 +6375,8 @@ void present_image_with_trial(VkImage src, uint32_t sw, uint32_t sh, const int c
 // recording; on the PS5 it took 4 ms a frame in town with the graphics chip at 12 ms and 9 with it at 17. Said every 600 presents
 // with the render thread's line (bh_log)
 struct PresentTime {
-    std::atomic<int64_t> drain{0}, whole{0}, presenter{0}, slot{0}, acquire{0}, image{0}, submit{0}, hand{0};
+    std::atomic<int64_t> drain{0}, whole{0}, start{0}, textures{0}, last_part{0}, screen{0}, presenter{0}, slot{0}, acquire{0}, image{0},
+        submit{0}, hand{0};
 } present_time;
 struct PresentTimed {
     std::atomic<int64_t>& into;
@@ -6498,9 +6499,12 @@ void do_present(const nvn_tex* t, const int crop[4], uint64_t native_generation 
         present_shown_wait = game_wait;
         rec_value_now = value;
         ub_first_of_recording = ub_updates.size();
+        const auto start_from = std::chrono::steady_clock::now();
         Recording& r = begin_recording(value);
         memory_begin_submission();
         memory_gpu_writes_begin();   // (ub_snapshot's guard: a submission's start, not a part's: split_part)
+        present_time.start.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start_from).count(),
+                                     std::memory_order_relaxed);
         // A held present may resume after its generation's texture release. Finish its bookkeeping
         // without recreating an image from that old descriptor at the reusable reservation.
         const bool dropped_output = output_trial_skip_present(t, trial.native_generation);
@@ -6576,7 +6580,7 @@ void do_present(const nvn_tex* t, const int crop[4], uint64_t native_generation 
         interpolated = !preview && framegen_on() && tex && fg_inline &&
                        framegen_record(r.cmd, texture_view(tex, t, nullptr, VK_IMAGE_VIEW_TYPE_2D, ViewUse::Sample), sw,
                                        sh, crop, present_native_pq.load(std::memory_order_relaxed), game_at, game_wait);
-        texture_frame(retired ? swept_upto : completed());
+        { PresentTimed timed{present_time.textures}; texture_frame(retired ? swept_upto : completed()); }
         full_barrier(r.cmd);
         presents++;
         presents_now = presents;
@@ -6678,7 +6682,7 @@ void do_present(const nvn_tex* t, const int crop[4], uint64_t native_generation 
                         headless_fx ? nullptr : crop, value);   // the bridge captures the same output effects' picture, without Longshot overlays
         memory_end_submission(r.cmd, r.part);
         full_barrier(r.cmd);
-        submit_recording(r);   // (nothing is stopped at a present: drain)
+        { PresentTimed timed{present_time.last_part}; submit_recording(r); }   // (nothing is stopped at a present: drain)
         if (pushed.load() < value) pushed = value;
         done_max = std::max(done_max, value), signaled = std::max(signaled, value);
         memory_replayed_through(signaled);
@@ -6941,7 +6945,7 @@ void do_present(const nvn_tex* t, const int crop[4], uint64_t native_generation 
         if (dev.offscreen || interpolated) return;
         trial = {};
     }
-    present_image_with_trial(src, sw, sh, crop, direct_view, source_srgb, direct_scale, trial);
+    { PresentTimed timed{present_time.screen}; present_image_with_trial(src, sw, sh, crop, direct_view, source_srgb, direct_scale, trial); }
 }
 
 } // namespace
@@ -9138,12 +9142,15 @@ void bh_log() {
     bh_st.held = 0;
     {
         const auto ms = [&](std::atomic<int64_t>& a) { return a.exchange(0, std::memory_order_relaxed) / 1e6 / frames; };
-        const double drained = ms(present_time.drain), whole = ms(present_time.whole), presenter = ms(present_time.presenter),
-                     slot = ms(present_time.slot), acquire = ms(present_time.acquire), image = ms(present_time.image),
-                     submit = ms(present_time.submit), hand = ms(present_time.hand);
-        logf("vk: a present on the render thread (ms a frame): stopped work drained first %.2f; the present %.2f: the presenter "
-             "%.2f, the slot's last copy %.2f, the next image %.2f, until it is free %.2f, submit %.2f, hand-over %.2f, the rest %.2f",
-             drained, whole, presenter, slot, acquire, image, submit, hand, whole - presenter - slot - acquire - image - submit - hand);
+        const double drained = ms(present_time.drain), whole = ms(present_time.whole), start = ms(present_time.start),
+                     textures = ms(present_time.textures), last_part = ms(present_time.last_part), screen = ms(present_time.screen),
+                     presenter = ms(present_time.presenter), slot = ms(present_time.slot), acquire = ms(present_time.acquire),
+                     image = ms(present_time.image), submit = ms(present_time.submit), hand = ms(present_time.hand);
+        logf("vk: a present on the render thread (ms a frame): stopped work drained first %.2f; the present %.2f: starting its "
+             "recording %.2f, textures %.2f, the frame's last part %.2f, the screen's image %.2f (of it: the presenter %.2f, the "
+             "slot's last copy %.2f, the next image %.2f, until it is free %.2f, submit %.2f, hand-over %.2f), the rest %.2f",
+             drained, whole, start, textures, last_part, screen, presenter, slot, acquire, image, submit, hand,
+             whole - start - textures - last_part - screen);
     }
     memory_capture_buffers_log();   // (RX_VK_CAP_READY: the capture buffers made, taken and let go)
     fo_log(frames);
