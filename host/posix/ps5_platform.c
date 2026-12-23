@@ -1017,7 +1017,11 @@ static void *err_main(void *unused) {
             fputs(line, err_klog);
             fflush(err_klog);
             /* (hos_log's lines: "[  12.345] [hos ...") */
-            if (!strstr(line, "] [hos ") && strncmp(line, "[hos ", 5)) err_keep(line, len);
+            if (!strstr(line, "] [hos ") && strncmp(line, "[hos ", 5)) {
+                err_keep(line, len);
+                /* (the driver's own 10 s timing of what the renderer submits, into the log that reaches the PC) */
+                if (!strncmp(line, "radv/ps5 submissions", 20)) hos_ps5_trail("%.*s", (int)len - 1, line);
+            }
             len = 0;
         }
     }
