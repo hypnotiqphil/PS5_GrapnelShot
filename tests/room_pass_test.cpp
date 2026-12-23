@@ -177,14 +177,29 @@ int main() {
         NEED(room_for(screen) && went_n > before, "two presents later what was in use may go");
         sound("the last resort, again");
     }
-    {   // the last of the memory is the render targets' (RX_VK_ROOM_TARGETS_MB, 64): all of the scene in use, 250 MiB free
+    {   // the last of the memory is the render targets' while textures can go (RX_VK_ROOM_TARGETS_MB, 64): 250 MiB free, 100 of the 300 unused
+        start(250 + 300, 255000);
+        for (int i = 0; i < 300; i++) add(MB, frame_no - (i < 100 ? 5 : 0), completed_value - 1);
+        ImageNeed one{{MB}};
+        NEED(room_for(one, false) && went_n == 100 && hos_ps5_free_estimate == 350 * (int64_t)MB, "%zu went for a texture, %lld MiB free", went_n,
+             (long long)(hos_ps5_free_estimate / (int64_t)MB));
+    }
+    {   // and all of the scene in use: a texture takes of it, down to where a target would be refused
         start(250 + 300 + 5 * 15 + 2 * 8, 260000);
         for (int i = 0; i < 300; i++) add(MB, frame_no, completed_value + 20);
         for (int i = 0; i < 2; i++) wait_in_pool(8 * MB, 9);    // (a shape that does not come back)
         for (int i = 0; i < 5; i++) wait_in_pool(15 * MB, 1);   // (the screen's own, about to be taken again)
         ImageNeed one{{MB}}, screen{{15 * MB}};
-        NEED(!room_for(one, false), "a texture takes the render targets' last memory: %lld MiB free", (long long)(hos_ps5_free_estimate / (int64_t)MB));
+        NEED(room_for(one, false), "a texture of the view is missing with %lld MiB free", (long long)(hos_ps5_free_estimate / (int64_t)MB));
         NEED(pool.size() == 5 && pool_young == kRoomYoung && !pool_pressure, "%zu of the pool's 7 are left: its youngest go for a texture", pool.size());
+        const int64_t had = hos_ps5_free_estimate;
+        for (int64_t mb : {225, 223}) {
+            hos_ps5_free_estimate = mb * (int64_t)MB;
+            NEED(room_for(one, false) == (mb >= 224), "a texture with %lld MiB free", (long long)mb);
+        }
+        frame_no++, hos_ps5_free_estimate = had;   // (another present: each kind has a pass in it)
+        for (auto& kv : textures) kv.second->last_frame = frame_no;
+        for (auto& w : pool) w.since++;
         NEED(room_for(screen) && pool.size() == 5, "a render target is refused with %lld MiB free, %zu in the pool", (long long)(hos_ps5_free_estimate / (int64_t)MB),
              pool.size());
         // and when that is gone too, the pool's youngest go for the one asked for now; the texture's fruitless pass has not spent this present's

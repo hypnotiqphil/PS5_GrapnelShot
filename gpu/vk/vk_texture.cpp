@@ -4670,15 +4670,17 @@ uint64_t room_floor() {   // (the title's memory floor: host/posix/ps5_platform.
     }();
     return bytes;
 }
-/// (2026-12-22, evening) RX_VK_ROOM_TARGETS_MB=<MiB> (64; 0: as before): the last of the memory over the title's floor is for render
-/// targets alone. A texture left out is an object missing, a render target left out is the scene black for a picture; and the textures
-/// took all there was, down to the last MiB, so that it was a target that met the end of it (the gaming PC's run with the console's
-/// memory: 11 black pictures, 9 of them right after a refused image of 2560x1440). With it the pool keeps its youngest (pool_young)
+/// (2026-12-22, evening) RX_VK_ROOM_TARGETS_MB=<MiB> (64; 0: as before): the last of the memory over the title's floor is kept for render
+/// targets while anything else can go for a texture. A texture left out is an object missing, a render target left out is the scene black
+/// for a picture; and the textures took all there was, down to the last MiB, so that it was a target that met the end of it (the gaming
+/// PC's run with the console's memory: 11 black pictures, 9 of them right after a refused image of 2560x1440). When nothing more can go a
+/// texture takes of it too: refused there, 11 textures of the view were missing in every picture (town-run.sh, 2600 MiB). With it the pool
+/// keeps its youngest (pool_young)
 uint64_t room_reserve() {
     static const uint64_t bytes = [] {
         const char* e = getenv("RX_VK_ROOM_TARGETS_MB");
         const uint64_t mb = room_line() ? e && *e ? (uint64_t)std::max(0, atoi(e)) : 64 : 0;
-        logf("vk: room: %llu MiB over the floor are for render targets alone (RX_VK_ROOM_TARGETS_MB)", (unsigned long long)mb);
+        logf("vk: room: %llu MiB over the floor are kept for render targets while textures can go (RX_VK_ROOM_TARGETS_MB)", (unsigned long long)mb);
         return mb << 20;
     }();
     return bytes;
@@ -4805,6 +4807,7 @@ bool room_for(ImageNeed& need, bool target = true) {
     const uint64_t bytes = std::max<uint64_t>(need.mr.size, 1);
     const uint64_t keep = target ? 0 : room_reserve();
     if (room_make(bytes, keep) || room_last(bytes, keep)) return true;
+    if (keep && tex_peaks::room_enough(room_free(), bytes, room_floor(), kRoomBlock)) return true;   // (nothing more can go for it: of the targets' share)
     static uint64_t refused, targets;
     static std::chrono::steady_clock::time_point told;
     targets += target;
