@@ -50,6 +50,7 @@ RECORD = "next-build.json"
 NEED_GB, TITLE_GB, SHADERS_GB, FLAT_GB = 20, 5.5, 8.5, 26
 MEMORY_GB = 7.5
 LONGEST_OUT = 90          # (characters: the deepest file a build makes is about 130 below it, and Windows' limit is 260)
+LONGEST_TOP = 100         # (the same for this program's own folder: its deepest file is 140 below it, make_package.py)
 GAME_S, SHADERS_S, FLAT_S = 780.0, 700.0, 500.0   # (each part on the PC this was written on, 12 threads: their shares of the one bar)
 # (the settings that are about a run on the console, or about the preparation itself, which chooses them: build-next.sh's list)
 NOT_FOR_PREPARE = {"RX_VK_SHOTS", "RX_VK_SHOT_EVERY", "RX_VK_SKIP_FILE", "RX_VK_PRECOMPILE", "RX_VK_PCACHE_FILE", "RX_VK_LOAD"}
@@ -211,6 +212,11 @@ def checks(p, nup, out):
             "them away, tell it to allow this folder." % (len(lost), ", ".join(lost[:3])))
     else:
         add("files", True, "This program's files are all here.")
+    if not p["top"].isascii():
+        add("place", False, "This program's own folder has letters in its name that the PS5 tools cannot read (%s). Move it to one with plain "
+            "letters, C:\\GrapnelNext for example." % p["top"])
+    elif len(p["top"]) > LONGEST_TOP:
+        add("place", False, "This program's own folder has too long a path. Move it to a short one, C:\\GrapnelNext for example.")
     code, text = runs(p, "cpu")
     if code is None:
         add("cpu", False, "Windows did not start one of this program's files (%s). An antivirus may have blocked it: see README.txt." % text)
@@ -288,13 +294,16 @@ def crc32_file(path):
     return crc
 
 
-def clean_env():
-    """The little of the player's environment a program needs: nothing of theirs changes what is built"""
-    keep = ("SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "TEMP", "TMP", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "PROGRAMDATA", "NUMBER_OF_PROCESSORS",
+def clean_env(work):
+    """The little of the player's environment a program needs: nothing of theirs changes what is built. Its passing files go under work: the
+    player's own folder for them has their name in it, in whatever letters"""
+    keep = ("SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "PROGRAMDATA", "NUMBER_OF_PROCESSORS",
             "PROCESSOR_ARCHITECTURE", "HOME", "LANG")
     env = {k: os.environ[k] for k in keep if k in os.environ}
     root = env.get("SYSTEMROOT", r"C:\Windows")
     env["PATH"] = root + r"\System32;" + root if WINDOWS else "/usr/bin:/bin"
+    env["TEMP"] = env["TMP"] = env["TMPDIR"] = os.path.join(work, "tmp")
+    os.makedirs(env["TEMP"], exist_ok=True)
     return env
 
 
@@ -346,7 +355,7 @@ def flat_copy(nup, out, say, bar):
 
 def build_title(p, nup, out, jobs, say, bar):
     work = os.path.join(out, "work")
-    env = clean_env()
+    env = clean_env(work)
     # (LONGSHOT_VERSION and not a VERSION file in the tree: a named version makes a title that reports nothing to anyone on its own,
     # builder/crates/build-driver/src/build.rs)
     env.update(RX_TARGET="ps5", LONGSHOT_OWN_TOOLS="1", LONGSHOT_ROOT=ROOT, LONGSHOT_LLVM=p["llvm"], LONGSHOT_HEADERS=p["headers"],
@@ -423,6 +432,36 @@ def tool_facts(p):
         return json.load(f)
 
 
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def prepared_from(facts, env, data):
+    """What a preparation is made from: the tool, the settings it gets, the game's own shaders and the list of pipelines. The same again is
+    the same shaders again"""
+    h = hashlib.sha256(json.dumps([facts["program_stamp"], sorted((k, x["sha256"]) for k, x in facts["files"].items()),
+                                   sorted((k, v) for k, v in env.items() if k.startswith(("RX_VK_", "RADV_", "HOS_", "LONGSHOT_")))]).encode())
+    for n in PREPARE_DATA[:2]:
+        h.update(sha256_file(os.path.join(data, n)).encode())
+    return h.hexdigest()
+
+
+def prepared_there(data, was):
+    """Whether what the record tells of (its shaders' part) still lies in data, whole"""
+    sizes = {"hookshot_programs.bin": was.get("programs_bytes"), "hookshot_programs.idx": was.get("index_bytes"),
+             "hookshot_pipelines.bin": was.get("notes_bytes")}
+    try:
+        db = sum(os.path.getsize(os.path.join(d, f)) for d, _, fs in os.walk(os.path.join(data, "radv-shader-cache")) for f in fs if f == "mesa_cache.db")
+        return all(v and os.path.getsize(os.path.join(data, k)) == v for k, v in sizes.items()) and db > 0 and db == was.get("driver_bytes") and \
+            os.path.isfile(os.path.join(data, send_next.PREPARED))
+    except OSError:
+        return False
+
+
 def prepare_shaders(p, out, say, bar):
     """The console's shaders. The tool's folder is <out>/work/shaders: the tool itself beside data/ (the title's lists), what it makes in
     cache/ and radv-shader-cache/. Relative names only: the driver opens files by names in this PC's own letters"""
@@ -435,13 +474,20 @@ def prepare_shaders(p, out, say, bar):
         if not os.path.isfile(os.path.join(data, n)):
             raise Stop("no_lists", "The title's data folder lacks %s: build the game again." % n)
         same_file(os.path.join(data, n), os.path.join(run, "data", n))
-    env = clean_env()
+    env = clean_env(os.path.join(out, "work"))
     env.update({k: v for k, v in settings().items() if k.startswith(("RX_VK_", "RADV_PS5_")) and k not in NOT_FOR_PREPARE})
     env.update(GRAPNEL_VK_ICD=os.path.join(p["prepare"], "vulkan_radeon.dll"), VK_DRIVER_FILES=os.path.join(p["prepare"], "icd.json"),
                VK_LOADER_LAYERS_DISABLE="~implicit~", XDG_CACHE_HOME=os.path.join(run, "xdg"), MESA_SHADER_CACHE_DIR="radv-shader-cache",
                MESA_SHADER_CACHE_MAX_SIZE="10G", MESA_DISK_CACHE_DATABASE="1", MESA_DISK_CACHE_DATABASE_EXCLUSIVE="1",
                RX_VK_CONSOLE_PREPARE_RUN="1", HOS_HEADLESS="1", HOS_SANDBOX="0", LONGSHOT_SHADER_STORE="0")
     say("stage", text="Preparing the graphics for the PS5")
+    title_crc = read_record(out).get("title", {}).get("crc32")
+    source, was = prepared_from(facts, env, data), read_record(out).get("shaders") or {}
+    if was.get("from") == source and prepared_there(data, was):
+        say("log", text="the graphics are prepared already, from the same shaders with the same tool")
+        write_record(out, shaders=dict(was, title=title_crc))
+        bar.at(GAME_S + SHADERS_S)
+        return
     done, error, code = False, None, None
     # (its two long counts: the programs translated, then the pipelines compiled; between them the lists are read again)
     first, second = 0.36, 0.45
@@ -471,11 +517,11 @@ def prepare_shaders(p, out, say, bar):
     try:
         with open(programs, "rb") as f:
             head = f.read(16)
-        size, more = os.path.getsize(programs), os.path.getsize(index) and os.path.getsize(notes)
+        size, index_size, notes_size = os.path.getsize(programs), os.path.getsize(index), os.path.getsize(notes)
     except OSError:
-        head, size, more = b"", 0, 0
+        head, size, index_size, notes_size = b"", 0, 0, 0
     # (the console takes the file only when its head names the console's own stamp: else it would translate every shader itself, for hours)
-    if head[4:16].hex() != "00000000" + facts["program_stamp"] or size < 1 << 30 or not more:
+    if head[4:16].hex() != "00000000" + facts["program_stamp"] or size < 1 << 30 or not index_size or not notes_size:
         raise Stop("shaders", "The graphics files made are not what the PS5 needs (head %s, %d bytes). Please report this with the log." %
                    (head.hex(), size))
     db = os.path.join(run, "radv-shader-cache")
@@ -492,16 +538,17 @@ def prepare_shaders(p, out, say, bar):
         for f in fs:
             same_file(os.path.join(d, f), os.path.join(here, f))
             count += os.path.getsize(os.path.join(d, f)) if f == "mesa_cache.db" else 0
-    # (which preparation this is, by what is in it and not by its bytes: the threads that make the file write it in another order each time. The sender
-    # leaves a console that has it already with its own files, to which it has added since)
+    # (which preparation this is, by the programs in it and not by its bytes: the threads that make the file write it in another order each time, and a
+    # second run adds some programs once more. The sender leaves a console that has it already with its own files, to which it has added since)
     with open(index, "rb") as f:
         records = f.read()[16:]
-    keys = sorted(records[i:i + 8] for i in range(0, len(records) - 19, 20))
+    keys = sorted({records[i:i + 8] for i in range(0, len(records) - 19, 20)})
     with open(os.path.join(data, send_next.PREPARED), "w", encoding="utf-8", newline="\n") as f:
         json.dump({"stamp": facts["program_stamp"], "driver": facts["driver_build_id"], "programs": len(keys),
                    "keys": hashlib.sha256(b"".join(keys)).hexdigest()}, f)
         f.write("\n")
-    write_record(out, shaders={"programs_bytes": size, "driver_bytes": count, "stamp": facts["program_stamp"], "title": read_record(out).get("title", {}).get("crc32")})
+    write_record(out, shaders={"programs_bytes": size, "index_bytes": index_size, "notes_bytes": notes_size, "driver_bytes": count,
+                               "stamp": facts["program_stamp"], "title": title_crc, "from": source})
     bar.at(GAME_S + SHADERS_S)
 
 

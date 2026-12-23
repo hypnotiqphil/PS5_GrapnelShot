@@ -225,7 +225,7 @@ def without_home(path):
 def names_of_this_pc(path):
     """This PC's names found in a file: its user's, its home folder's, its Windows user's folder"""
     data = open(path, "rb").read()
-    words = {os.path.expanduser("~"), os.environ.get("USER", ""), "/mnt/c/", "/mnt/d/"}
+    words = {os.path.expanduser("~"), os.environ.get("USER", ""), *("/mnt/%s/" % d for d in "cde")}
     return sorted(w for w in words if len(w) > 3 and w.encode() in data)
 
 

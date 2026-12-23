@@ -36,7 +36,7 @@ import zipfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
 TOP = "GrapnelNext"
-LEFT_OUT = ("website/", ".forgejo/", ".circleci/", ".claude/", ".github/", "tests/", "docs/", ".mise", "assets/screenshots/")
+LEFT_OUT = ("website/", ".forgejo/", ".circleci/", ".claude/", ".github/", "tests/", "docs/", ".mise", "assets/screenshots/", "assets/saves/", "assets/routes/")
 GENERATED = re.compile(r"^(gen/shaders(/.*|\.lock)|gpu/vk/(host_shaders|shaders)/[A-Za-z0-9_]+_spv\.h)$")
 LLVM = ("clang.exe", "clang++.exe", "clang-23.exe", "ld.lld.exe", "llvm-ar.exe", "libLLVM-23.dll", "libclang-cpp.dll", "libc++.dll", "libunwind.dll")
 # (what a PS5 build reads of the kit; not its cpm\, whose headers tools\headers has, nor the parts Next has its own of)
@@ -51,7 +51,7 @@ GAME_FOLDERS = ("kit/sdk",)   # (a folder named sdk, which GAME_NAMES' module of
 PRIVATE_NET = re.compile(rb"(?<![\d.])(?:192\.168|10\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01]))\.\d{1,3}\.\d{1,3}(?![\d.])")
 EXAMPLES = (b"192.168.1.20", b"192.168.1.10", b"192.168.1.50", b"192.168.1.23")   # (what the pages and the options show as an example)
 OURS = ("app/scripts/grapnel-next/", "app/ps5/", "app/gpu/vk/vk_", "app/host/posix/", "app/builder/crates/ps5-builder/", "README", "NOTICE", "PACKAGE")
-LONGEST = 150          # (a path inside the zip: Windows' limit is 260, and the player's folder comes before it)
+LONGEST = 158          # (a path inside the zip: Windows' limit is 260, and the player's folder comes before it: next_build.py's LONGEST_TOP)
 
 
 def die(text):
@@ -76,6 +76,16 @@ def put(src, dst):
     shutil.copyfile(src, dst)
 
 
+def without_places(path):
+    """A library's own record of where it was made (FFmpeg keeps its configure line) without this PC's folders: the same number of letters, dashes"""
+    with open(path, "rb") as f:
+        data = f.read()
+    new = re.sub(rb"/(?:home|root|Users|mnt/[a-z])/[^\s'\"\0]*(?=/)", lambda m: b"-" * len(m.group(0)), data)
+    if new != data:
+        with open(path, "wb") as f:
+            f.write(new)
+
+
 def put_tree(src, dst, leave=lambda rel: False):
     for d, dirs, files in os.walk(src):
         rel_d = os.path.relpath(d, src).replace(os.sep, "/")
@@ -93,7 +103,7 @@ def app(a, top):
         die("the checkout has changes: commit them first (the package is HEAD, and says which)")
     dst = os.path.join(top, "app")
     with tarfile.open(fileobj=io.BytesIO(git(a.root, "archive", "--format=tar", "HEAD", binary=True))) as t:
-        t.extractall(dst, members=[m for m in t.getmembers() if not m.name.startswith(LEFT_OUT) and (m.isfile() or m.isdir())], filter="data")
+        t.extractall(dst, members=[m for m in t.getmembers() if not (m.name + "/").startswith(LEFT_OUT) and (m.isfile() or m.isdir())], filter="data")
     for name in ("CLAUDE.md", "AGENTS.md"):
         if os.path.exists(os.path.join(dst, name)):
             os.remove(os.path.join(dst, name))
@@ -221,7 +231,7 @@ def tree(top):
 def refuse(files, names):
     """What must not be in a download: the game's, this PC's names, a private address, a link, a path too long for Windows"""
     bad = []
-    names = [n.encode() for n in names if len(n) > 3]
+    names = [n.encode(e) for n in names if len(n) > 3 for e in ("utf-8", "utf-16-le")]
     lower = {}
     for rel, p in files.items():
         if os.path.islink(p):
@@ -276,7 +286,10 @@ def main():
         src = os.path.join(a.kit, n)
         (put_tree if os.path.isdir(src) else put)(src, os.path.join(top, "kit", n))
     put(a.rust, os.path.join(top, "kit", "rust", "liblongshot_rs.a"))
-    put_tree(a.ffmpeg, os.path.join(top, "kit", "ffmpeg"), leave=lambda rel: rel.startswith(("share", "lib/pkgconfig")))
+    ff = os.path.join(top, "kit", "ffmpeg")
+    put_tree(a.ffmpeg, ff, leave=lambda rel: rel.startswith(("share", "lib/pkgconfig")))
+    for n in sorted(os.listdir(os.path.join(ff, "lib"))):
+        without_places(os.path.join(ff, "lib", n))
     put_tree(a.prepare, os.path.join(top, "prepare"))
     with open(os.path.join(a.prepare, "prepare.json"), encoding="utf-8") as f:
         facts = json.load(f)
@@ -289,7 +302,7 @@ def main():
     launcher(a, top)
     words(a, top)
     files = tree(top)
-    names = set(a.name) | {os.path.expanduser("~"), os.environ.get("USER", ""), "/mnt/d/", "/mnt/c/", "/mnt/e/"}
+    names = set(a.name) | {os.path.expanduser("~"), os.environ.get("USER", ""), *("/mnt/%s/" % d for d in "cde")}
     bad = refuse(files, sorted(names))
     if bad:
         for b in bad[:60]:

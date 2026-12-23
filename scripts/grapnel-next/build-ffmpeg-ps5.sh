@@ -11,7 +11,7 @@
 #     wrappers: those ask prospero-llvm-config for LLVM's bindir, which needs an llvm-config on the PATH that only
 #     build-next.sh puts there.
 #
-#   wsl bash /mnt/e/GrapnelNext/src/scripts/grapnel-next/build-ffmpeg-ps5.sh
+#   bash scripts/grapnel-next/build-ffmpeg-ps5.sh   (on Linux, or in WSL)
 #
 # It writes E:\GrapnelNext\ps5-deps\ffmpeg (outside the kit, which a toolchain update replaces), and does nothing when
 # that is already built from these versions. Needs the network and make; nasm, llvm-ar and llvm-nm are used when they
