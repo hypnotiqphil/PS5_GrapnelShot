@@ -27,9 +27,10 @@ static double now(void) {
     return t.tv_sec + t.tv_nsec / 1e9;
 }
 static void key_of(uint8_t *k, unsigned i) {
-    memset(k, 0, 20);
+    memset(k, 0, 32);
     k[0] = (uint8_t)(i % 7);   /* (many share the first byte) */
     memcpy(k + 4, &i, 4);
+    memcpy(k + 28, &i, 4);   /* (all 32 bytes are the key: one kept shorter would be another's) */
 }
 static size_t blob_of(uint8_t *b, unsigned i) {
     const size_t n = 100 + i * 13 % 900;
@@ -37,7 +38,7 @@ static size_t blob_of(uint8_t *b, unsigned i) {
     return n;
 }
 static int put(struct multipart *c, unsigned i) {
-    uint8_t k[20], b[1000];
+    uint8_t k[32], b[1000];
     const size_t n = blob_of(b, i);
     key_of(k, i);
     const int r = mesa_cache_db_multipart_entry_write(c, k, b, n);
@@ -46,7 +47,7 @@ static int put(struct multipart *c, unsigned i) {
 }
 /* 1 found and its own bytes, 0 not found */
 static int get(struct multipart *c, unsigned i) {
-    uint8_t k[20], b[1000];
+    uint8_t k[32], b[1000];
     size_t got = 0;
     const size_t n = blob_of(b, i);
     key_of(k, i);

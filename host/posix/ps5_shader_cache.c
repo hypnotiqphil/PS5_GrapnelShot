@@ -28,9 +28,15 @@
    file's own writes it, one entry at a time, once nothing was looked for during a second; and in between when much waits. Until
    then a look finds the copy. And a look passes over the part being written: what is in there alone (one entry in thirty) is
    compiled again, which costs less than the wait. What still waits when the title ends is lost, and compiled again the next
-   time it is asked for. HOOKSHOT_PS5_CACHE_LATER=0: written at once, on the driver's thread, as Mesa does. */
+   time it is asked for. HOOKSHOT_PS5_CACHE_LATER=0: written at once, on the driver's thread, as Mesa does.
+   (Until the evening of 22/12/2026 the copy kept 20 bytes of the key where the driver has 32: what was written later was never found
+   again. ps5_shader_index.c writes the right ones beside those.)
+
+   And (2026-12-22) the list of what is in the parts is kept by ps5_shader_index.c, at a tenth of the memory: the other wraps here ask it
+   first, and Mesa's own functions for a part that is not opened there. */
 #if defined(__PROSPERO__) || defined(HOOKSHOT_PS5_HOST_MODEL)
 #include "ps5.h"
+#include "ps5_shader_index.h"
 
 #include <pthread.h>
 #include <stddef.h>
@@ -46,7 +52,7 @@
 #define SLOW_NS 100000000ull
 #define SLOW_TOLD 80
 #define SAY_EVERY_NS 10000000000ull
-#define KEY_BYTES 20
+#define KEY_BYTES 32   /* (the driver's, BLAKE3's whole) */
 #ifndef LATER_MOST   /* (a test's own) */
 #define LATER_MOST ((uint64_t)32 << 20)   /* what may wait: past it, the driver's thread writes, as before */
 #endif
@@ -125,18 +131,27 @@ static void count(struct counts *c, uint64_t began, int hit, const char *what, u
                   (unsigned long long)__atomic_load_n(&later.peak, __ATOMIC_RELAXED) >> 10,
                   (unsigned long long)__atomic_load_n(&later.answered, __ATOMIC_RELAXED),
                   (unsigned long long)__atomic_load_n(&later.passed, __ATOMIC_RELAXED));
+    static char list_said[200];   /* (one thread at a time comes here, 10 s after the last) */
+    char list[200];
+    hos_ps5_shader_index_note(list, sizeof list);
+    if (strcmp(list, list_said)) hos_ps5_trail("shader cache: %s", strcpy(list_said, list));
 }
 
 /* mesa_cache_db.c: void *mesa_cache_db_read_entry(struct mesa_cache_db *, const uint8_t *cache_key, size_t *size) */
 void *__real_mesa_cache_db_read_entry(void *db, const uint8_t *key, size_t *size);
 void *__wrap_mesa_cache_db_read_entry(void *db, const uint8_t *key, size_t *size) {
+    const uint64_t began = now_ns();
+    void *r;
+    if (hos_ps5_shader_index_read(db, key, size, &r)) {   /* (it stops for no write) */
+        count(&reads, began, r != NULL, "read", r ? *size : 0);
+        return r;
+    }
     if (__atomic_load_n(&part_written, __ATOMIC_ACQUIRE) == db) {   /* (NULL with HOOKSHOT_PS5_CACHE_LATER=0) */
         __atomic_add_fetch(&later.passed, 1, __ATOMIC_RELAXED);
         return NULL;
     }
     const int kept = times_kept();
-    const uint64_t began = now_ns();
-    void *const r = __real_mesa_cache_db_read_entry(db, key, size);
+    r = __real_mesa_cache_db_read_entry(db, key, size);
     if (r && !kept) hold_times(db);
     count(&reads, began, r != NULL, "read", r && size ? *size : 0);
     return r;
@@ -158,11 +173,46 @@ _Bool __real_mesa_cache_db_entry_write(void *db, const uint8_t *key, const void 
 _Bool __wrap_mesa_cache_db_entry_write(void *db, const uint8_t *key, const void *blob, size_t size) {
     const int pass = written_later();
     const uint64_t began = now_ns();
+    int done;
+    if (hos_ps5_shader_index_write(db, key, blob, size, &done)) {
+        count(&writes, began, done, "write", size);
+        return done;
+    }
     if (pass) __atomic_store_n(&part_written, db, __ATOMIC_RELEASE);
     const _Bool r = __real_mesa_cache_db_entry_write(db, key, blob, size);
     if (pass) __atomic_store_n(&part_written, NULL, __ATOMIC_RELEASE);
     count(&writes, began, r, "write", size);
     return r;
+}
+
+/* ---- a part's list, ps5_shader_index.c's ---- */
+_Bool __real_mesa_cache_db_open_exclusive(void *db, const char *path);
+_Bool __wrap_mesa_cache_db_open_exclusive(void *db, const char *path) {
+    return hos_ps5_shader_index_open(db, path) || __real_mesa_cache_db_open_exclusive(db, path);
+}
+void __real_mesa_cache_db_close(void *db);
+void __wrap_mesa_cache_db_close(void *db) {
+    if (!hos_ps5_shader_index_close(db)) __real_mesa_cache_db_close(db);
+}
+void __real_mesa_cache_db_set_size_limit(void *db, uint64_t bytes);
+void __wrap_mesa_cache_db_set_size_limit(void *db, uint64_t bytes) {
+    hos_ps5_shader_index_limit(db, bytes);
+    __real_mesa_cache_db_set_size_limit(db, bytes);
+}
+_Bool __real_mesa_cache_db_has_space(void *db, size_t size);
+_Bool __wrap_mesa_cache_db_has_space(void *db, size_t size) {
+    int room;
+    return hos_ps5_shader_index_room(db, size, &room) ? room : __real_mesa_cache_db_has_space(db, size);
+}
+_Bool __real_mesa_cache_db_entry_remove(void *db, const uint8_t *key);
+_Bool __wrap_mesa_cache_db_entry_remove(void *db, const uint8_t *key) {
+    int removed;
+    return hos_ps5_shader_index_remove(db, key, &removed) ? removed : __real_mesa_cache_db_entry_remove(db, key);
+}
+double __real_mesa_cache_db_eviction_score(void *db);   /* (asked of every part when all are full: which one is to let its oldest half go) */
+double __wrap_mesa_cache_db_eviction_score(void *db) {
+    int room;
+    return hos_ps5_shader_index_room(db, 0, &room) ? 0 : __real_mesa_cache_db_eviction_score(db);
 }
 
 /* ---- later ---- */

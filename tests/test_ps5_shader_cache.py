@@ -34,7 +34,7 @@ def main():
         for name, flags, runs in (("plain", ["-O1", "-Werror"], ("later", "at-once", "many")),
                                   ("tsan", ["-O1", "-g", "-fsanitize=thread"], ("many",))):
             made = subprocess.run([a.cc, "-std=gnu11", "-Wall", "-Wextra", *flags, "-DHOOKSHOT_PS5_HOST_MODEL=1", "-DLATER_MOST=((uint64_t)60000)",
-                                   "-DTEST_MANY=160", "-I", str(ROOT / "host/posix"), "-I", str(ROOT / "tests"), str(FILE),
+                                   "-DTEST_MANY=160", "-I", str(ROOT / "host/posix"), "-I", str(ROOT / "tests"), str(FILE), str(FILE.with_name("ps5_shader_index.c")),
                                    *(str(ROOT / "tests" / f"ps5_shader_cache_{n}.c") for n in ("test", "fake", "fake_multipart")),
                                    *wraps, "-pthread", "-o", str(d / name)], capture_output=True, text=True)
             if made.returncode and name == "tsan" and "tsan" in made.stderr:
