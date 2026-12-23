@@ -401,8 +401,12 @@ fn anchors(o: &Options, tc: &toolchain::Toolchain, p: &plan::Plan) -> key::Ancho
     for (name, cc) in [("cc", &tc.cc), ("cxx", &tc.cxx)] {
         // (the compiler's install: its own headers, wherever the tools were unpacked)
         if let Some(prefix) = std::fs::canonicalize(cc).ok().and_then(|c| c.parent()?.parent().map(Path::to_path_buf)) {
-            a.add(name, &prefix);
+            a.add(name, &key::as_spelled(&prefix));
         }
+    }
+    if let Some(kit) = &tc.ps5 {
+        // (Grapnel Shot Next: a player's new version is unzipped anywhere, and its kit is the one the objects were made with)
+        a.add("kit", &kit.root);
     }
     let s = &o.settings;
     for (name, dir) in [("sysroot", &s.sysroot), ("mingw", &s.mingw), ("ffmpeg", &s.ffmpeg)] {

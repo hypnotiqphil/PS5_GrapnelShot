@@ -115,6 +115,15 @@ impl Anchors {
     }
 }
 
+/// A folder as a compiler writes it into its list of headers: Windows' canonical form (`\\?\D:\...`), which no compiler writes, without its
+/// prefix. With the prefix an anchor named nothing, and the compiler's own headers kept the folder it lies in.
+pub fn as_spelled(folder: &Path) -> PathBuf {
+    match folder.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+        Some(s) if !s.starts_with(r"UNC\") => PathBuf::from(s),
+        _ => folder.to_path_buf(),
+    }
+}
+
 /// The flags as they change the object: the depfile's (`-MD`, `-MF <file>`) left out, as they change only where the
 /// list of headers goes; every anchored folder named. `-I` folders stay (their order decides which header is found).
 pub fn normal_flags(flags: &[String], anchors: &Anchors) -> String {
@@ -218,6 +227,27 @@ mod tests {
         let mut b = Anchors::folding(false);
         b.add("work", Path::new("/home/İsmail/work"));
         assert_eq!(b.name("/home/İsmail/work/a /HOME/İsmail/work/b"), "<work>/a /HOME/İsmail/work/b");
+    }
+
+    #[test]
+    fn a_new_unzip_folder_is_not_part_of_a_key() {
+        // (Grapnel Shot Next's download: the next version in another folder, the same build folder: 900 units compiled again, 23/12/2026)
+        let key = |package: &str| {
+            let mut a = Anchors::folding(true);
+            a.add("root", Path::new(&format!(r"{package}\app")));
+            a.add("work", Path::new(r"D:\Build\work"));
+            a.add("cc", &as_spelled(Path::new(&format!(r"\\?\{package}\tools\llvm"))));
+            a.add("kit", Path::new(&format!(r"{package}\kit")));
+            let flags = s(&["-isysroot", &format!("{package}/kit/sdk"), &format!(r"-I{package}\app\host"), r"-ID:\Build\work\gen"]);
+            let headers = [format!("{package}/kit/sdk/target/include/string.h"), format!("{package}/tools/llvm/lib/clang/23/include/stddef.h")];
+            (normal_flags(&flags, &a), headers.map(|h| a.name(&h)))
+        };
+        let (flags, headers) = key(r"C:\GrapnelNext\GrapnelNext");
+        assert_eq!(flags, "-isysroot\0<kit>/sdk\0-I<root>/host\0-I<work>/gen");
+        assert_eq!(headers, ["<kit>/sdk/target/include/string.h", "<cc>/lib/clang/23/include/stddef.h"]);
+        assert_eq!(key(r"E:\New Version 2\GrapnelNext"), (flags, headers));
+        assert_eq!(as_spelled(Path::new(r"\\?\UNC\server\share")), PathBuf::from(r"\\?\UNC\server\share"));
+        assert_eq!(as_spelled(Path::new("/usr/lib/llvm")), PathBuf::from("/usr/lib/llvm"));
     }
 
     #[test]
