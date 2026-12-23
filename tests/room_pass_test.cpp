@@ -3,6 +3,7 @@
 // code in and builds this with the address sanitizer: what the pass lets go is let go once, and what may still be read stays.
 #define __PROSPERO__ 1
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdarg>
 #include <cstdint>

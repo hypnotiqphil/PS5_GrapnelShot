@@ -4816,6 +4816,7 @@ bool room_for(ImageNeed& need, bool target = true) {
     return false;
 }
 
+std::atomic<uint32_t> targets_missing{0};   // (render targets that could not be made since do_present last asked)
 /// (as_target: texture_get's for a render target or a copy's destination, not for sampling: its image goes to the render targets'
 /// blocks, and to the target pool when its texture goes)
 /// (longshot) a size and sample count Vulkan can make on this GPU: they come from the game's texture (its width a u32 it
@@ -5271,6 +5272,7 @@ Texture* create(const Key& key, const nvn_tex* t, VkFormat vf, bool astc, int bw
                  (ci.usage &= ~VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, x.usage = ci.usage, create_image(ci, x.image, x.allocation))) &&
                !((ci.usage & VK_IMAGE_USAGE_STORAGE_BIT) && (is_bc(x.format) || is_astc(x.format)) &&
                  (ci.usage &= ~VK_IMAGE_USAGE_STORAGE_BIT, x.usage = ci.usage, create_image(ci, x.image, x.allocation)))))) {
+        if (as_target && !is_bc(x.format) && !is_astc(x.format)) targets_missing.fetch_add(1, std::memory_order_relaxed);
         static int logged;
         if (logged++ < 16)
             logf("vk: image %ux%ux%u x%u levels %u format %d (NVN %#x) not made", x.width, x.height, x.depth, x.layers,
@@ -8383,6 +8385,8 @@ void retire_finish() {
     }
 }
 } // namespace
+
+uint32_t texture_targets_missing() { return targets_missing.exchange(0, std::memory_order_relaxed); }
 void texture_frame(uint64_t completed) {
     const TraceTimer timed{st_texture_frame_ns};   // (longshot: the frame trace's tex_frame_ms)
     burst_frame_close();

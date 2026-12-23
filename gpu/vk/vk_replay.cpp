@@ -48,6 +48,7 @@
 #include "mesh_conv.h"   // (RX_VK_MESH_CONV=2: the indirect mesh draws after a barrier of the game's, scanned there)
 #include "vk_dump.h"
 #include "dark_watch.h"   // (Grapnel Shot Next: RX_VK_FLASH_DARK)
+#include "hold_broken.h"   // (Grapnel Shot Next: RX_VK_HOLD_BROKEN)
 #include "vk_paths.h"   // (log_path: the frame trace in the game folder's logs/)
 #include "vk_gprof.h"
 #include "vk_framegen.h"
@@ -6370,6 +6371,21 @@ void present_image_with_trial(VkImage src, uint32_t sw, uint32_t sh, const int c
                               bool source_srgb, bool allow_scale, OutputTrialSource trial,
                               VkFormat framegen_format = VK_FORMAT_UNDEFINED);
 
+/// (Grapnel Shot Next, hold_broken.h) The frame about to be presented is not to be shown: a render target of it could not be made
+static bool present_broken(int64_t present) {
+    static const uint32_t most = [] {
+        const char* e = getenv("RX_VK_HOLD_BROKEN");
+        return e && *e ? (uint32_t)std::max(0, atoi(e)) : 8u;
+    }();
+    static HoldBroken rule;
+    const uint32_t missing = texture_targets_missing();
+    const bool hold = rule.hold(missing != 0, most);
+    if (missing && (rule.broken <= 40 || rule.broken % 50 == 0))
+        logf("vk: present %lld: %u of its render targets could not be made for want of memory: %s (RX_VK_HOLD_BROKEN; %llu such frames so far, %llu "
+             "not shown)", (long long)present, missing, hold ? "it is not shown, the picture before it stays" : "shown as it is",
+             (unsigned long long)rule.broken, (unsigned long long)rule.held);
+    return hold;
+}
 void do_present(const nvn_tex* t, const int crop[4], uint64_t native_generation = 0) {
     if (skip_tail_on()) {   // (HOS_FRAME_SKIP_TAIL: the frame's end; a frame presented without a part before an upscale has none)
         skip_tail_presented.store(rec_cur_value, std::memory_order_release);
@@ -6412,11 +6428,13 @@ void do_present(const nvn_tex* t, const int crop[4], uint64_t native_generation 
     bool source_srgb = false;
     bool direct_scale = false;
     bool shot = false, interpolated = false;
+    bool broken = false;   // (not to be shown: present_broken)
     VkImage made_src = VK_NULL_HANDLE;
     int made_index = 0;
     VkImage headless_fx = VK_NULL_HANDLE;   // the output effects' picture at the capture pixel grid, reused by both screenshot routes
     {
         std::lock_guard lk(replay_mu);
+        broken = present_broken(presents + 1) && !framegen_on();
         bench_frame(presents);
         {   // (next: RX_VK_HITCH_MS=<ms>, default 40, 0 off: a log line for each frame that took longer between two presents, with where the
             // replay's time went meanwhile (the phases in the same order as "a frame's replay time", from other threads as well), for finding
@@ -6597,6 +6615,7 @@ void do_present(const nvn_tex* t, const int crop[4], uint64_t native_generation 
                 struct stat sb;
                 shot = stat(shot_go, &sb) == 0;
             }
+            shot = shot && !broken;   // (the pictures are what the screen shows)
             // (RX_VK_SHOT_MENU=1, a debug aid: without a window neither the Insert menu nor the mods' UI is ticked or drawn;
             // this ticks both at each present (renderer_tick, ui_tick first) and draws into the shots what a window's present
             // draws over the game (record_overlays_image: the mods' HUDs, windows and world labels, then the menu and its page))
@@ -6663,7 +6682,7 @@ void do_present(const nvn_tex* t, const int crop[4], uint64_t native_generation 
             reflex_game_submitted();
             framegen_queue(value);
         }
-        else note_shown_frame(true);   // (the FPS counter's, as frame generation's thread counts what it shows)
+        else if (!broken) note_shown_frame(true);   // (the FPS counter's, as frame generation's thread counts what it shows)
         // (and the built-in interpolation's and FSR 3.1's images, off for a while: after the queue, so a set this present recorded
         // is the display thread's to show and free before any drain waits for it; and counted as on, whatever the row says now)
         framegen_idle(interpolated);
@@ -6898,6 +6917,7 @@ void do_present(const nvn_tex* t, const int crop[4], uint64_t native_generation 
         log_frame_stats();
     }
     if (output_trial_skip_present(t, trial.native_generation)) return;
+    if (broken) return;
     if (dev.offscreen) frame_log_present();   // (no window: the copy into the offscreen image above is its present)
     const bool pending_preview = trial.generation &&
                                  trial.generation != output_kept_generation.load(std::memory_order_acquire);
