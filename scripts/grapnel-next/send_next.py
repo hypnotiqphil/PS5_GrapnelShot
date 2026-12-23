@@ -60,10 +60,12 @@ NUP_ENV = "HOOKSHOT_PS5_NUP"
 ENV_FILE = "hookshot_env.txt"
 ENV_NOTE = "# (send_next.py) where the game file is"
 CONSOLE_CACHE = "radv-shader-cache"
+PREPARED = "next-shaders.json"   # (the package's build: which preparation the shader files beside it are of, next_build.py)
+GROWS = ("hookshot_programs.bin", "hookshot_programs.idx", "hookshot_pipelines.bin", CONSOLE_CACHE + "/")   # (what the console adds to as it plays)
 BLOCK = 1 << 20
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-E = "/mnt/d/GrapnelNext"
+E = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))   # (the folder the checkout is in, as src/)
 DEFAULT_BUILD = os.path.join(E, "work", "builds", "default")
 DEFAULT_STATE = os.path.join(E, "work", "console")
 DEFAULT_KIT = os.path.join(E, "kit")
@@ -318,6 +320,13 @@ class Console:
         check_path(p, True)
         self.ftp.rmd(self.path(p))
 
+    def alive(self):
+        """A word to the server while this PC reads its own files: some hang up on a client that is silent for a minute"""
+        try:
+            self.ftp.voidcmd("NOOP")
+        except ftplib.Error:
+            pass
+
     def crc32(self, p):
         check_path(p, False)
         c = [0]
@@ -330,11 +339,15 @@ class Console:
 
 # ---- the PC's side ----
 
-def crc32_file(path):
-    c = 0
+def crc32_file(path, console=None):
+    """console: kept awake meanwhile"""
+    c, last = 0, time.time()
     with open(path, "rb") as f:
         for block in iter(lambda: f.read(BLOCK), b""):
             c = zlib.crc32(block, c)
+            if console and time.time() - last > 15:
+                last = time.time()
+                console.alive()
     return c
 
 
@@ -371,6 +384,8 @@ class Journal:
 
 
 class Progress:
+    hook = None   # (the package's window: called with done, total, bytes a second, seconds left, the file; what it raises stops the send)
+
     def __init__(self, total):
         self.total, self.done, self.t0, self.last = total, 0, time.time(), 0.0
         self.name = ""
@@ -382,9 +397,50 @@ class Progress:
             self.last = now
             rate = self.done / max(now - self.t0, 1e-6)
             left = (self.total - self.done) / rate if rate > 0 else 0
+            if Progress.hook:
+                Progress.hook(self.done, self.total, rate, left, self.name)
+                return
             sys.stdout.write("\r  %5.1f%%  %7.1f MB/s  %3d min left  %-60s" % (
                 100.0 * self.done / max(self.total, 1), rate / 1e6, left / 60, self.name[-60:]))
             sys.stdout.flush()
+
+
+def settings_of(text):
+    """{name: value} of a settings file's lines"""
+    lines = [l.strip() for l in (text or "").splitlines()]
+    return dict(l.split("=", 1) for l in lines if l and not l.startswith("#") and "=" in l)
+
+
+def merged_env(old, new, sent):
+    """A console's settings file brought to a new package's (new), the player's own choices kept: a line of theirs that the package does not have, and
+    a value that is not the one sent before (sent: the text of the last send from this PC, None when there was none: every value is then theirs)"""
+    mine, before = settings_of(old), settings_of(sent)
+    own = {k: v for k, v in mine.items() if k != NUP_ENV and before.get(k) != v}
+    if not mine or not own:
+        return new
+    out, seen = [], set()
+    for line in new.splitlines():
+        k = line.split("=", 1)[0].strip()
+        if "=" in line and not line.startswith("#") and k in own:
+            line = "%s=%s" % (k, own[k])
+            seen.add(k)
+        out.append(line)
+    more = ["%s=%s" % (k, v) for k, v in own.items() if k not in seen]
+    return "\n".join(out + (["", "# (kept from before)"] + more if more else [])) + "\n"
+
+
+def grown(console, build, there):
+    """The shader files that stay as the console has them: it has this very preparation's already and has added to them since. there: its data folder"""
+    top = os.path.join(build, "data")
+    try:
+        with open(os.path.join(top, PREPARED), "rb") as f:
+            mine = f.read()
+    except OSError:
+        return set()
+    if there.get(PREPARED) != len(mine) or console.read(REMOTE_DATA + "/" + PREPARED) != mine:
+        return set()
+    files = {rel: size for rel, size in local_tree(top).items() if rel.startswith(GROWS)}
+    return set(files) if all(there.get(rel, -1) >= size for rel, size in files.items()) else set()
 
 
 def env_text(old, nup_at, log_udp=None, sets=()):
@@ -413,7 +469,18 @@ def env_text(old, nup_at, log_udp=None, sets=()):
     return text
 
 
-def plan(console, build, place, nup, nup_at, log_udp=None, sets=()):
+def volumes(console):
+    """The extension disks the console has"""
+    return [v for v in EXT_VOLUMES if console.isdir(v) and console.entries(v)]
+
+
+def title_places(console, there):
+    """Where the title is now: the internal storage, an extension disk (there: volumes())"""
+    return [q for q in [INTERNAL] + list(there) if console.size(place_paths(q)[0] + "/eboot.bin") is not None]
+
+
+def plan(console, build, place, nup, nup_at, log_udp=None, sets=(), settings=None, sent=None):
+    """settings: the package's own settings file, brought to the console's (merged_env); without it the console's are kept as they are"""
     title, game_dir = place_paths(place)
     if place != INTERNAL and not (console.isdir(place) and console.entries(place)):
         raise SendError("no extension disk at %s on the console" % place)
@@ -431,7 +498,7 @@ def plan(console, build, place, nup, nup_at, log_udp=None, sets=()):
         p["nup"], p["nup_at"] = None, remote if console.size(remote) is not None else None
     old_env = console.read(REMOTE_DATA + "/" + ENV_FILE) if console.size(REMOTE_DATA + "/" + ENV_FILE) is not None else None
     p["env_old"] = old_env.decode("utf-8", "replace") if old_env is not None else None
-    p["env"] = env_text(p["env_old"], p["nup_at"], log_udp, sets)
+    p["env"] = env_text(merged_env(p["env_old"], settings, sent) if settings else p["env_old"], p["nup_at"], log_udp, sets)
     return p
 
 
@@ -454,8 +521,7 @@ def send(console, build, state, host, p, log, resend=()):
     journal = Journal(state, host)
     title_local, data_local = os.path.join(build, TITLE_ID), os.path.join(build, "data")
     data = {rel: os.path.join(data_local, *rel.split("/")) for rel in local_tree(data_local)}
-    if ENV_FILE in data:
-        raise SendError("the build's data folder has a %s: not expected from this build, left for you to look at" % ENV_FILE)
+    data.pop(ENV_FILE, None)   # (the package's build puts Next's settings there for a copy by hand: here the console's own are kept, plan)
     if p["env"] != (p["env_old"] or ""):
         env = os.path.join(state, "console-send", ENV_FILE)
         os.makedirs(os.path.dirname(env), exist_ok=True)
@@ -464,7 +530,15 @@ def send(console, build, state, host, p, log, resend=()):
         data[ENV_FILE] = env
     title_files = local_tree(title_local)
     there = {REMOTE_DATA: console.tree(REMOTE_DATA), p["title"]: console.tree(p["title"])}
-    jobs = [(data[rel], REMOTE_DATA + "/" + rel, os.path.getsize(data[rel]), there[REMOTE_DATA].get(rel)) for rel in sorted(data)]
+    p["kept"] = grown(console, build, there[REMOTE_DATA])
+    if p["kept"]:
+        log("the console has these shaders already, with what it added as it played: they stay")
+    elif PREPARED in data and PREPARED in there[REMOTE_DATA]:   # (other shaders come: until all of them are there the console has none whole)
+        console.delete(REMOTE_DATA + "/" + PREPARED)
+        journal.files.pop(REMOTE_DATA + "/" + PREPARED, None)
+        del there[REMOTE_DATA][PREPARED]
+    jobs = [(data[rel], REMOTE_DATA + "/" + rel, os.path.getsize(data[rel]), there[REMOTE_DATA].get(rel))
+            for rel in sorted(data, key=lambda r: (r == PREPARED, r)) if rel not in p["kept"]]
     if p["nup"] and p["nup"]["send"]:
         jobs.append((p["nup"]["local"], p["nup"]["remote"], os.path.getsize(p["nup"]["local"]), p["nup"]["there"]))
     for rel in sorted(title_files, key=lambda r: (r == "eboot.bin", r)):
@@ -475,7 +549,7 @@ def send(console, build, state, host, p, log, resend=()):
         if p["nup"] and remote == p["nup"]["remote"]:   # (the game file by its size alone: 26 GB are not read for a CRC)
             todo.append((local, remote, size, t if t is not None and t < size else 0, None))
             continue
-        crc = crc32_file(local)
+        crc = crc32_file(local, console)
         known = journal.files.get(remote, {})
         if any(remote.endswith("/" + n) for n in resend):   # (--resend: sent whole again, whatever the journal says)
             todo.append((local, remote, size, 0, crc))
@@ -501,7 +575,7 @@ def send(console, build, state, host, p, log, resend=()):
         console.upload(local, remote, offset, prog.add)
         if crc is not None:
             journal.mark(remote, size, crc)
-    if todo:
+    if todo and not Progress.hook:
         sys.stdout.write("\n")
     # (the title's files and folders the build no longer has; a driver's cache the console made itself is kept when the build
     # has none of its own)
@@ -527,6 +601,8 @@ def verify(console, build, p, sent=None):
     bad = []
     title_local = os.path.join(build, TITLE_ID)
     data = local_tree(os.path.join(build, "data"))
+    for rel in {ENV_FILE} | p.get("kept", set()):
+        data.pop(rel, None)
     for remote_top, files in ((REMOTE_DATA, data), (p["title"], local_tree(title_local))):
         there = console.tree(remote_top)
         for rel, size in files.items():
@@ -557,6 +633,7 @@ def fetch_logs(console, state, log):
     if not names:
         raise SendError("no logs in %s on the console: start the game once first" % REMOTE_DATA)
     log("logs: %d files in %s: %s" % (len(names), dest, " ".join(names)))
+    return dest
 
 
 def ask(question, yes):

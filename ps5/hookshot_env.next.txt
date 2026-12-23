@@ -1,28 +1,21 @@
-# Grapnel Shot Next (GRPN00002): the settings sent to /data/grapnel-next/hookshot_env.txt when the console has none yet
+# Grapnel Shot Next (GRPN00002): the settings a console without any gets, as /data/grapnel-next/hookshot_env.txt
 # (scripts/grapnel-next/send_next.py). Once the file there has settings of its own, the sender keeps them and only sets the
-# HOOKSHOT_PS5_NUP line. Taken from Grapnel Shot's tested console settings: the memory and GPU-stability ones only. Left out on
-# purpose: what names Grapnel's own program keys or its folder (skip.txt, TAAU keys), and what Next does differently (shaders
-# prepared on the PC, the pipeline cache file shipped).
-# Nothing here names /data/grapnel.
+# HOOKSHOT_PS5_NUP line. These are the ones the console it was made on plays with (23/12/2026), less what only its logs needed; the
+# shader preparation on the PC runs under the same (scripts/grapnel-next/package/next_build.py). Change one at a time.
 
 # ---- the renderer's memory: the console has about 12 GiB shared by the CPU and the GPU ----
 RX_VK_MIRROR=0
 RX_VK_VRAM_MB=1024
 RADV_PS5_TASK_WORKGROUPS=65536
-MESA_SHADER_CACHE_MAX_SIZE=8G
-# the driver's own shader cache in the data folder, which the title can write: in its own folder (/app0) the driver reads
-# the cache and never writes it, so every pipeline the prepared cache lacks was compiled again at every start (15 to 39 s
-# each). Here what the console compiles is kept, and the next start finds it
-MESA_SHADER_CACHE_DIR=/data/grapnel-next/radv-shader-cache
 HOOKSHOT_PS5_FAULT_KB=64
 RX_VK_IMPORT_CHUNK_MB=4
 HOOKSHOT_PS5_STACK_MB=1
 # the title closes itself, with a line in the trail, when less than 192 MiB of direct memory is left
 HOOKSHOT_PS5_MEMORY_FLOOR_MB=192
+# (must stay: the console has no mesh shaders of its own, and the GPU hangs on the first 3D picture without this)
 RX_VK_FORCE_MESH_FALLBACK=1
 RX_VK_VMA_BLOCK_MB=16
 RX_VK_IMAGE_BLOCK_MB=4
-RX_VK_WORKERS=2
 RX_VK_STAGING_ARENA_MB=16
 RX_VK_TARGET_POOL_MB=128
 RX_VK_IMAGE_DEDICATED_KB=256
@@ -41,6 +34,11 @@ RX_VK_TEX_SKIP_MB=4
 RADV_PS5_SYNC_CS=1
 RX_VK_BATCH_MAX=1
 RADV_PS5_LATE_ALLOC=off
+RX_VK_GPU_HANG_SEC=3
+# (the driver's own way of submitting: with the title's thread for it, far-off things flickered, 23/12/2026)
+HOOKSHOT_PS5_SUBMIT_THREAD=0
+# (must stay 0: 1 draws characters' heads and leaves as garbage)
+RX_VK_INDEX_FIRST=0
 
 # ---- memory given back during play ----
 RX_VK_STAGING_KEEP_MB=64
@@ -52,9 +50,30 @@ RX_VK_EVICT_BURST_UNUSED=20
 RX_VK_EVICT_BURST_MADE=20
 RX_VK_EVICT_KEEP_FREE_MB=1200
 RX_VK_DEAD_EVERY=2
-HOOKSHOT_PS5_COLD=1
+HOOKSHOT_PS5_COLD=0
 HOOKSHOT_PS5_COLD_CAP_MB=1024
+HOOKSHOT_PS5_COMPILE_HEAP=1
+HOOKSHOT_PS5_HELPERS_SHARED=1
 
+# ---- shaders: made on the PC, read ahead, and what the console adds is kept ----
+# the driver's own shader cache in the data folder, which the title can write: in its own folder (/app0) the driver reads
+# the cache and never writes it, so every pipeline the prepared cache lacks was compiled again at every start (15 to 39 s
+# each). Here what the console compiles is kept, and the next start finds it
+MESA_SHADER_CACHE_DIR=/data/grapnel-next/radv-shader-cache
+MESA_SHADER_CACHE_MAX_SIZE=8G
+RX_VK_WORKERS=2
+RX_VK_ASYNC=1
+RX_VK_LOAD=create
+# (nothing is compiled ahead on the console: it took 18 minutes and could not be kept)
+RX_VK_PRECOMPILE=0
 # the pipeline file of the PC build is neither read nor written: the driver's own cache serves (Grapnel's setting). The
 # renderer opens that file at every start whatever this says, so the build does not send one: 316 MB there cost minutes
 RX_VK_PCACHE_FILE=0
+RX_VK_PCACHE_LOAD=0
+
+# ---- the processor's time ----
+HOS_TSC_CLOCK=1
+RX_VK_CHEAP_CLOCK=1
+RX_VK_REPORT_TSC=1
+RX_VK_SMALL_COSTS=1
+RX_VK_CUBEMAP_EVERY=3
