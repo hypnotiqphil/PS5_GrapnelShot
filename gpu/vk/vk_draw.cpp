@@ -14883,8 +14883,8 @@ void precompile_warm(void (*progress)(size_t done, size_t total)) {
             if (progress) progress(total + computes.size() + meshes_done.load() * kMeshWork, all_n);
             prepare_progress_log("mesh programs", meshes_done.load(), meshes.size(), m0, log_at);
         });
-        logf("vk: preparation: the compute pipelines of %zu mesh programs of %zu compiled for the console (%zu not made) in %.1f s%s",
-             meshes_built.load(), meshes.size(), meshes_failed.load(),
+        logf("vk: preparation: the mesh programs' own compute pipelines: %zu of %zu programs, %zu variants compiled for the console, %zu not made, in %.1f s%s",
+             meshes_done.load(), meshes.size(), meshes_built.load(), meshes_failed.load(),
              std::chrono::duration<double>(std::chrono::steady_clock::now() - m0).count(), prepare_stopped() ? "; stopped before the end" : "");
     }
     PREP_CRUMB("warm: the computes are done; the cache saved next");

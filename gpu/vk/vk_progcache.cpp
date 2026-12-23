@@ -1652,12 +1652,14 @@ std::vector<uint64_t> program_cache_compute_keys() {
 }
 std::vector<uint64_t> program_cache_fallback_keys() {
     disk_init();
-    std::vector<uint64_t> keys;
-    if (!disk_on) return keys;
+    std::unordered_set<uint64_t> keys;
+    if (!disk_on) return {};
     std::lock_guard lk(disk_mu);
-    for (const auto& kv : disk_records)
-        if (!kv.second.empty() && (kv.second[0].kind & 4)) keys.push_back(kv.first);
-    return keys;
+    // (and those read in already, as program_cache_each: the state list's stay in memory, three in four of them. A borrow reads both)
+    for (const auto* list : {&disk_records, &disk_taken})
+        for (const auto& kv : *list)
+            if (!kv.second.empty() && (kv.second[0].kind & 4)) keys.insert(kv.first);
+    return {keys.begin(), keys.end()};
 }
 size_t program_cache_fallback_steps() {
     disk_init();
