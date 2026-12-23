@@ -14794,7 +14794,8 @@ void precompile_warm(void (*progress)(size_t done, size_t total)) {
     // first draw or a little before, 0.1 to 4 s apiece, its draws left out until then: the castle and the trees at the first walk into Hyrule
     // Field. 48 of the 49 programs it compiled itself in the logs of 20 to 23/12/2026 were these)
     const char* const cache_run = getenv("RX_VK_CONSOLE_PREPARE_RUN");
-    const std::vector<uint64_t> meshes = cache_run && !strcmp(cache_run, "1") ? program_cache_fallback_keys() : std::vector<uint64_t>{};
+    std::vector<uint64_t> meshes = cache_run && !strcmp(cache_run, "1") ? program_cache_fallback_keys() : std::vector<uint64_t>{};
+    for (std::vector<uint64_t>* const keys : {&progs, &computes, &meshes}) program_cache_in_file_order(*keys);
     constexpr size_t kMeshWork = 6;   // (one of them in noted pipelines' compile time, for the bar)
     const size_t all_n = total + computes.size() + meshes.size() * kMeshWork;
     std::atomic<size_t> done{0}, built{0}, failed{0}, no_program{0};

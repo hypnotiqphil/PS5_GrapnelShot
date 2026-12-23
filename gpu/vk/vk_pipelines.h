@@ -29,6 +29,7 @@ struct NoteRef {
 std::vector<NoteRef> pipe_notes_refs(bool* whole = nullptr);
 std::unordered_set<uint64_t> program_cache_kept_keys();   // (vk_progcache.cpp: kept program keys, for load-at-create index)
 std::vector<uint64_t> program_cache_compute_keys();   // (vk_progcache.cpp: the kept compute programs, for the first start's warm)
+void program_cache_in_file_order(std::vector<uint64_t>& keys);   // (Grapnel Shot Next: for a pass that reads many programs from a hard disk)
 std::vector<uint64_t> program_cache_fallback_keys();   // (Grapnel Shot Next: the kept mesh fallback programs, for the PC's preparation of the console's cache)
 size_t program_cache_fallback_steps();   // (vk_progcache.cpp: the load at create's steps, for the first start's bar)
 std::string load_fallback_path();   // (longshot_load_start.txt beside the notes: load_default.h)

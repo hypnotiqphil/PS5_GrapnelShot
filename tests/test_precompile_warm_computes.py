@@ -32,6 +32,7 @@ FIXTURE = r'''
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <unordered_set>
 #include <string>
@@ -49,10 +50,15 @@ static bool env_on(const char*) { return preparing; }
 @WRITE@
 @READ@
 std::vector<uint64_t> program_cache_compute_keys() { return {11, 22, 33, 44}; }
-
+std::vector<uint64_t> program_cache_fallback_keys() { return {55, 66}; }
+static std::vector<uint64_t> progs, meshes_now;
+static int put_in_order = 0;
+void program_cache_in_file_order(std::vector<uint64_t>&) { put_in_order++; }
 
 std::vector<uint64_t> warm_keys() {
 @CUT@
+    (void)kMeshWork;
+    meshes_now = meshes;
     return computes;
 }
 
@@ -86,6 +92,14 @@ int main() {
     plan_now.none = true;
     plan_now.keys = {22};
     check(warm_keys().empty(), "none: some compute programs warmed");
+
+    // (Grapnel Shot Next: the mesh fallback programs' own pipelines, by a PC run that makes the console's caches and by no other)
+    check(meshes_now.empty() && put_in_order == 12, "a start warms the mesh programs, or a list is not put in the file's order");
+    char on[] = "RX_VK_CONSOLE_PREPARE_RUN=1", off[] = "RX_VK_CONSOLE_PREPARE_RUN=0";
+    putenv(on);
+    check(warm_keys().empty() && is(meshes_now, {55, 66}), "the PC's run for the console leaves the mesh programs out");
+    putenv(off);
+    check(warm_keys().empty() && meshes_now.empty(), "RX_VK_CONSOLE_PREPARE_RUN=0 warms the mesh programs");
 
     plan_now = {};
     plan_now.keys = {22, 44};

@@ -107,7 +107,7 @@ def main():
     functions += block(cache, "void program_cache_save(") + "\n" + block(cache, "bool program_cache_payload(") + "\n"
     functions += STAGE_MODULES + block(cache, "void program_cache_read(") + "\n"
     functions += block(cache, "bool program_cache_variant(") + "\n"
-    functions += block(cache, "size_t program_cache_load_some(") + "\n"
+    functions += block(cache, "static int64_t first_place(") + "\n" + block(cache, "size_t program_cache_load_some(") + "\n"
     functions += block(cache, "namespace module_remake {") + "\n"
     for m in ("bool program_modules_dropped(", "size_t program_cache_drop_loaded(", "bool give_back_record(",
               "ProgramsGivenBack program_cache_give_back("):

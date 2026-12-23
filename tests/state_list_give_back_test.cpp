@@ -109,6 +109,7 @@ void vkDestroyDescriptorSetLayout(uintptr_t, VkDescriptorSetLayout l, const void
     ++set_layouts_destroyed;
 }
 unsigned usable_cpus() { return 1; }   // (program_cache_load_some reads on this thread alone)
+void prepare_compiled() {}             // (the preparation's watchdog, told of every record read)
 
 void vkDestroyShaderModule(uintptr_t, VkShaderModule m, const void*) {
     const auto it = module_words.find(m);

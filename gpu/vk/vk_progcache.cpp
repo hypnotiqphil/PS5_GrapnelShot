@@ -1661,6 +1661,27 @@ std::vector<uint64_t> program_cache_fallback_keys() {
             if (!kv.second.empty() && (kv.second[0].kind & 4)) keys.insert(kv.first);
     return {keys.begin(), keys.end()};
 }
+/// (Grapnel Shot Next) keys put in the order their records lie in the file, for a pass that reads many of them. A hard disk gives the PC's 7.6 GB file
+/// at 20 MB/s in the order of a hash map (23/12/2026: 24,472 programs read back in three minutes, the disk alone at work), and several times that one
+/// record after the other. Those with no record come last
+static int64_t first_place(const std::vector<DiskRecord>& records) { return records.empty() ? INT64_MAX : records[0].at; }
+void program_cache_in_file_order(std::vector<uint64_t>& keys) {
+    disk_init();
+    if (!disk_on) return;
+    std::vector<std::pair<int64_t, uint64_t>> placed;
+    placed.reserve(keys.size());
+    {
+        std::lock_guard lk(disk_mu);
+        for (const uint64_t key : keys) {
+            int64_t at = INT64_MAX;
+            for (const auto* list : {&disk_records, &disk_taken})
+                if (const auto it = list->find(key); it != list->end()) at = std::min(at, first_place(it->second));
+            placed.push_back({at, key});
+        }
+    }
+    std::stable_sort(placed.begin(), placed.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    for (size_t i = 0; i < keys.size(); i++) keys[i] = placed[i].second;
+}
 size_t program_cache_fallback_steps() {
     disk_init();
     // (the records program_cache_load_some(..., fallbacks) would take now, then what is in memory: start_steps::create_steps)
@@ -1728,6 +1749,8 @@ size_t program_cache_load_some(const std::unordered_set<uint64_t>& wanted, const
             }
         }
     }
+    // (in the file's order: program_cache_in_file_order)
+    std::sort(work.begin(), work.end(), [](const auto& a, const auto& b) { return first_place(a.second) < first_place(b.second); });
     std::vector<std::vector<std::unique_ptr<Program>>> made(work.size());
     std::atomic<size_t> next{0};
     const auto worker = [&] {
@@ -1737,6 +1760,7 @@ size_t program_cache_load_some(const std::unordered_set<uint64_t>& wanted, const
             if (i >= work.size()) break;
             if (in) program_cache_read(in, nullptr, work[i].first, work[i].second, made[i]);
             else program_cache_read(disk_in, &disk_mu, work[i].first, work[i].second, made[i]);
+            prepare_compiled();   // (the preparation's watchdog: a slow disk that reads is no driver that hangs. It stopped a run after 300 s of this)
         }
         if (in) fclose(in);
     };
