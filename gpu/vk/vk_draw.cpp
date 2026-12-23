@@ -14789,7 +14789,14 @@ void precompile_warm(void (*progress)(size_t done, size_t total)) {
         computes.erase(std::remove_if(computes.begin(), computes.end(),
                                       [&](uint64_t k) { return plan.none || !plan.keys.count(k); }),
                        computes.end());
-    const size_t all_n = total + computes.size();
+    // (Grapnel Shot Next, a PC run making the console's caches, RX_VK_CONSOLE_PREPARE_RUN=1: and the mesh fallback programs' own compute pipelines,
+    // every variant kept. No note and no plan names them. The console draws every mesh program that way, and compiled each of these itself, at its
+    // first draw or a little before, 0.1 to 4 s apiece, its draws left out until then: the castle and the trees at the first walk into Hyrule
+    // Field. 48 of the 49 programs it compiled itself in the logs of 20 to 23/12/2026 were these)
+    const char* const cache_run = getenv("RX_VK_CONSOLE_PREPARE_RUN");
+    const std::vector<uint64_t> meshes = cache_run && !strcmp(cache_run, "1") ? program_cache_fallback_keys() : std::vector<uint64_t>{};
+    constexpr size_t kMeshWork = 6;   // (one of them in noted pipelines' compile time, for the bar)
+    const size_t all_n = total + computes.size() + meshes.size() * kMeshWork;
     std::atomic<size_t> done{0}, built{0}, failed{0}, no_program{0};
     const std::string notes_path = pipe_notes_path();
     auto log_at = std::chrono::steady_clock::now() + std::chrono::seconds(10);
@@ -14856,8 +14863,32 @@ void precompile_warm(void (*progress)(size_t done, size_t total)) {
         prepare_progress_log("compute pipelines", computes_done.load(), computes.size(), c0, log_at);
         warm_save_tick(save_at);
     });
+    std::atomic<size_t> meshes_done{0}, meshes_built{0}, meshes_failed{0};
+    if (!meshes.empty()) {
+        const auto m0 = std::chrono::steady_clock::now();
+        warm_bounded::run(computes_done == computes.size() && !prepare_stopped() ? meshes.size() : 0, threads, [&](size_t i) {
+            static thread_local bool off = (ub_thread_off(), true);
+            (void)off;
+            program_cache_borrow(meshes[i], [&](Program& p) {
+                const BorrowTplGuard tpl_guard{p};
+                if (!p.fallback || p.failed || prepare_stopped()) return;
+                ensure_layout(p);
+                (fallback_compute_pipelines(p) ? meshes_built : meshes_failed)++;   // (play's own path, so the console's keys)
+                for (const VkPipeline pl : p.fallback_compute)
+                    if (pl) vkDestroyPipeline(dev.device, pl, nullptr);
+                p.fallback_compute.clear();
+            });
+            meshes_done++;
+        }, [] { return prepare_stopped(); }, [&](size_t) {
+            if (progress) progress(total + computes.size() + meshes_done.load() * kMeshWork, all_n);
+            prepare_progress_log("mesh programs", meshes_done.load(), meshes.size(), m0, log_at);
+        });
+        logf("vk: preparation: the compute pipelines of %zu mesh programs of %zu compiled for the console (%zu not made) in %.1f s%s",
+             meshes_built.load(), meshes.size(), meshes_failed.load(),
+             std::chrono::duration<double>(std::chrono::steady_clock::now() - m0).count(), prepare_stopped() ? "; stopped before the end" : "");
+    }
     PREP_CRUMB("warm: the computes are done; the cache saved next");
-    const bool all = done == total && computes_done == computes.size();
+    const bool all = done == total && computes_done == computes.size() && meshes_done == meshes.size();
     static const bool prepare_only = env_on("LONGSHOT_PREPARE_ONLY");   // (a --prepare-shaders run: vk_main.cpp)
     if (all && !prepare_stopped()) {
         // (the whole cache written, a GB and more, with every pipeline counted: the start-up screen says so, not "a few seconds

@@ -1650,6 +1650,15 @@ std::vector<uint64_t> program_cache_compute_keys() {
         if (!kv.second.empty() && (kv.second[0].kind & 1)) keys.push_back(kv.first);
     return keys;
 }
+std::vector<uint64_t> program_cache_fallback_keys() {
+    disk_init();
+    std::vector<uint64_t> keys;
+    if (!disk_on) return keys;
+    std::lock_guard lk(disk_mu);
+    for (const auto& kv : disk_records)
+        if (!kv.second.empty() && (kv.second[0].kind & 4)) keys.push_back(kv.first);
+    return keys;
+}
 size_t program_cache_fallback_steps() {
     disk_init();
     // (the records program_cache_load_some(..., fallbacks) would take now, then what is in memory: start_steps::create_steps)
