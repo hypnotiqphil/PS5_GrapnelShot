@@ -19,7 +19,7 @@ What to do
 ----------
 1. Unzip the whole download: right-click it, "Extract All...", into a folder with a short name, C:\GrapnelNext for example.
 2. Double-click GrapnelNext.exe.
-3. Choose your .nup file. The program checks it and your PC by itself. Press Build. This takes about 25 minutes on a PC with six cores
+3. Choose your .nup file. The program checks it and your PC by itself. Press Build. This takes about half an hour on a PC with six cores
    and over an hour on a small one.
 4. Turn on your PS5 and start its jailbreak. Type the PS5's address, press Connect, then Send.
 5. Start Grapnel Shot Next from the PS5's home screen.

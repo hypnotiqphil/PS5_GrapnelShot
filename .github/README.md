@@ -34,7 +34,7 @@ PC*, click *More info*, then *Run anyway*: the program has no paid signature.
 
 <p align="center"><img src="guide/1-game.png" alt="The first step: your game file, the folder to build in, and the checks" width="640"></p>
 
-The build takes about 25 minutes on a PC with six cores and over an hour on a small one. You can use the PC meanwhile, and stop it when you
+The build takes about half an hour on a PC with six cores and over an hour on a small one. You can use the PC meanwhile, and stop it when you
 like: it goes on from there.
 
 **5. Send it to your PS5.** Turn on the PS5 and start its jailbreak. Type the PS5's address (on the PS5: *Settings*, *Network*,

@@ -54,7 +54,7 @@ LONGEST_OUT = 90          # (characters: the deepest file a build makes is about
 LONGEST_TOP = 100         # (the same for this program's own folder: its deepest file is 140 below it, make_package.py)
 COMPILED = 2   # (what of the programs is compiled for the PS5's driver: raised when the preparation compiles more, so that a PS5 that has the same
                # programs gets the driver's files again. 2: the pipelines the list names, the mesh programs' own, every compute program's)
-GAME_S, SHADERS_S, FLAT_S = 780.0, 700.0, 500.0   # (each part on the PC this was written on, 12 threads: their shares of the one bar)
+GAME_S, SHADERS_S, FLAT_S = 780.0, 800.0, 500.0   # (each part on the PC this was written on, 12 threads: their shares of the one bar)
 # (the settings that are about a run on the console, or about the preparation itself, which chooses them: build-next.sh's list)
 NOT_FOR_PREPARE = {"RX_VK_SHOTS", "RX_VK_SHOT_EVERY", "RX_VK_SKIP_FILE", "RX_VK_PRECOMPILE", "RX_VK_PCACHE_FILE", "RX_VK_LOAD"}
 PREPARE_DATA = ("longshot_shaders.bin", "longshot_pipeline_states_shipped.bin", "longshot_romfs.idx", ".longshot_romfs.json", "image.bin")

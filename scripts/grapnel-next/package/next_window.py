@@ -421,7 +421,7 @@ class Window:
         built = self.built()
         if self.busy == "build":
             self.title.config(text="Building your game")
-            self.about.config(text="This takes about 25 minutes on a PC with six cores and over an hour on a small one. You can use the PC meanwhile: only leave this "
+            self.about.config(text="This takes about half an hour on a PC with six cores and over an hour on a small one. You can use the PC meanwhile: only leave this "
                               "window open. If you stop, it goes on from there next time.")
         elif self.error:
             self.title.config(text="The build stopped")
