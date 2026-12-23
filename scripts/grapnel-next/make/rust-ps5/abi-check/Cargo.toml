@@ -1,0 +1,13 @@
+# What Rust's libc crate says of the console's system, beside what the kit's headers say: check.sh links both and compares.
+[package]
+name = "abi-check"
+version = "0.0.0"
+edition = "2024"
+publish = false
+[lib]
+crate-type = ["staticlib"]
+[dependencies]
+libc = "=0.2.191"
+[profile.release]
+panic = "abort"
+[workspace]

@@ -1,0 +1,44 @@
+Rust's standard library for the PS5, applied by env.sh to a copy of the toolchain's rust-src (1.99.1), never to the toolchain.
+1. Its FreeBSD code is written for FreeBSD 12's structures, the console has FreeBSD 11's: a folder entry's number is 32 bits wide there.
+2. Its handler for a full stack is left out: the game has its own crash handler and never starts Rust's, and it would import
+   sigaltstack, which no eboot of ours has imported (an import the console lacks can keep the title from starting).
+--- a/std/src/sys/fs/unix.rs
++++ b/std/src/sys/fs/unix.rs
+@@ -916,7 +916,7 @@
+                         target_os = "netbsd",
+                         target_os = "openbsd",
+                     ))]
+-                    d_ino: (*entry_ptr).d_fileno,
++                    d_ino: (*entry_ptr).d_fileno as u64,
+                     #[cfg(any(target_os = "nuttx", target_os = "vita",))]
+                     d_ino: 0,
+                     #[cfg(not(any(
+--- a/std/src/sys/pal/unix/stack_overflow.rs
++++ b/std/src/sys/pal/unix/stack_overflow.rs
+@@ -29,7 +29,7 @@
+     not(miri),
+     any(
+         target_os = "linux",
+-        target_os = "freebsd",
++        all(target_os = "freebsd", not(target_vendor = "sie")),
+         target_os = "hurd",
+         target_os = "macos",
+         target_os = "netbsd",
+@@ -47,7 +47,7 @@
+     not(miri),
+     any(
+         target_os = "linux",
+-        target_os = "freebsd",
++        all(target_os = "freebsd", not(target_vendor = "sie")),
+         target_os = "hurd",
+         target_os = "macos",
+         target_os = "netbsd",
+@@ -632,7 +632,7 @@
+     miri,
+     not(any(
+         target_os = "linux",
+-        target_os = "freebsd",
++        all(target_os = "freebsd", not(target_vendor = "sie")),
+         target_os = "hurd",
+         target_os = "macos",
+         target_os = "netbsd",

@@ -1,0 +1,28 @@
+Grapnel Shot Next @VERSION@ for Windows: what is in this folder
+==============================================================
+
+No file of the game, and nothing made from one, is in this folder. Grapnel Shot Next is not made, checked or approved by Nintendo or Sony.
+
+Grapnel Shot Next is free software: GPL-3.0-or-later (LICENSES\GPL-3.0.txt). It is a port to the PS5 of Longshot 4.1 and comes after
+Grapnel Shot; parts follow Longshot Oberon. Its whole source is app\, at commit
+@COMMIT@.
+How each program here was made: app\scripts\grapnel-next\make\README.md.
+
+app\        Longshot's and Next's source. Parts of others are in app\third_party and app\gpu\vk\eden, each with its own licence file.
+builder\    grapnel-next-builder.exe: app\builder\crates\ps5-builder. GPL-3.0-or-later. Rust's standard library (MIT or Apache-2.0) and
+            the crates that app\Cargo.lock names (MIT, Apache-2.0, BSD, ISC, Zlib and other free licences) are inside.
+prepare\    The shader preparation: Next's own renderer and host (GPL-3.0-or-later) with FFmpeg's libavcodec, libswscale, libswresample
+            and libavutil (LGPL-2.1-or-later), dav1d (BSD-2-Clause), LLVM's libc++ and libunwind (Apache-2.0 with LLVM-exception);
+            vulkan_radeon.dll: Mesa's RADV for the PS5 (MIT), with MinGW-w64's runtime and winpthreads. Its own texts: prepare\LICENSES.
+kit\        The PS5 toolchain, Grapnel's kit 0.3.3: kit\NOTICE.md names each part, its licence and its source. In place of that kit's own:
+            kit\rust\liblongshot_rs.a (Next's Rust part, GPL-3.0-or-later) and kit\ffmpeg (FFmpeg 9.0.2's libavcodec, libswscale and
+            libavutil, LGPL-2.1-or-later, ffmpeg.org; made by app\scripts\grapnel-next\build-ffmpeg-ps5.sh). Its cpm\ and prepare\ are
+            left out.
+tools\llvm  LLVM 23.1.5 of llvm-mingw (github.com/mstorsjo/llvm-mingw): clang, lld, llvm-ar and clang's own headers. Apache-2.0 with
+            LLVM-exception (LICENSES\LLVM.txt).
+tools\headers  Vulkan-Headers 1.4.345 and SPIRV-Headers 1.4.341.0 (github.com/KhronosGroup; Apache-2.0 or MIT), VulkanMemoryAllocator 3.3.0
+            (github.com/GPUOpen-LibrariesAndSDKs; MIT). Their own licence files are beside them.
+python\     CPython 3.13 (python-build-standalone, github.com/astral-sh/python-build-standalone) with Tcl/Tk 8.6: LICENSES\Python.txt.
+            zstandard 0.25 (BSD-3-Clause), beside it in site-packages.
+
+FFmpeg is a library of its own here: its source is at ffmpeg.org (releases/ffmpeg-9.0.2), and you may put your own build in kit\ffmpeg.

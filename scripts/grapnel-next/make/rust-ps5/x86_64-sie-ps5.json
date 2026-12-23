@@ -1,0 +1,27 @@
+{
+  "arch": "x86_64",
+  "cpu": "x86-64",
+  "crt-static-respected": true,
+  "data-layout": "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128",
+  "default-dwarf-version": 2,
+  "dynamic-linking": false,
+  "eh-frame-header": true,
+  "has-thread-local": false,
+  "linker-flavor": "gnu-cc",
+  "llvm-target": "x86_64-sie-ps5",
+  "max-atomic-width": 64,
+  "metadata": {
+    "description": "PlayStation 5 (its system is FreeBSD 11's), for Grapnel Shot Next's Rust",
+    "host_tools": false,
+    "std": true,
+    "tier": 3
+  },
+  "os": "freebsd",
+  "panic-strategy": "abort",
+  "plt-by-default": false,
+  "position-independent-executables": true,
+  "stack-probes": { "kind": "inline" },
+  "target-family": ["unix"],
+  "target-pointer-width": 64,
+  "vendor": "sie"
+}

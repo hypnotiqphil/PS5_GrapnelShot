@@ -12,7 +12,7 @@
     <out>/longshot_vk.dll      the renderer with the console build's C++ library layout (the PS5 kit's libc++ 18.1 headers) and its
                                shader stamp: the same translation, so the same records, as the console's (vk_libcxx.py is Linux's)
     <out>/vulkan_radeon.dll    the console's driver built for Windows (Grapnel's toolchain, the same build ID as the eboot's), icd.json
-    <out>/prepare.json         what it is: the shader stamp, the driver's build ID, each file's size and SHA-256
+    <out>/prepare.json         what it is: the shader stamp, the program file's stamp, the driver's build ID, each file's size and SHA-256
     <out>/LICENSES/
 
 The package's builder runs `longshot-game.exe --prepare-shaders` with RX_VK_CONSOLE_PREPARE_RUN=1 beside the data folder of the game it
@@ -33,6 +33,9 @@ import sys
 CXX_EXT = (".cpp", ".cc", ".cxx", ".c++")
 # (the lift's own files that are made from the game: its images, imports and function table, and the module's table that names them)
 LIFT_OUT = ("lift_image.o", "lift_imports.o", "lift_table.o", "lift_a64_module.o")
+# (the stamp in the head of the console's own hookshot_programs.bin, by shader stamp: vk_progcache.cpp program_cache_stamp makes it of the shader stamp and
+# of what the console's driver answers. The console takes the file by it, so a new shader stamp needs a run on the console before a package)
+PROGRAM_STAMPS = {"210b33c2506bbfc5": "7b440fb64cf319e7"}
 HOST_LIBS = ["-lwinhttp", "-luser32", "-lwinmm", "-ladvapi32", "-lole32", "-lshell32", "-lgdi32", "-ldbghelp", "-lsetupapi", "-lwinusb",
              "-lhid"]                                                                     # (build-compile lib.rs host_libs)
 FFMPEG = ["avcodec", "swscale", "swresample", "avutil", "dav1d"]
@@ -209,6 +212,16 @@ def host(a):
     return exe
 
 
+def without_home(path):
+    """The program with this PC's home folder written over, letter for letter: Rust's library and a few asserts name the files they were compiled from,
+    for messages alone, and the same length moves nothing in the file"""
+    home = os.path.expanduser("~").encode()
+    data = open(path, "rb").read()
+    if len(home) > 4 and home in data:
+        with open(path, "wb") as f:
+            f.write(data.replace(home, b"/" + b"-" * (len(home) - 1)))
+
+
 def names_of_this_pc(path):
     """This PC's names found in a file: its user's, its home folder's, its Windows user's folder"""
     data = open(path, "rb").read()
@@ -251,12 +264,14 @@ def main():
             rel = os.path.relpath(p, a.out).replace(os.sep, "/")
             if rel == "prepare.json":
                 continue
+            if f.endswith((".exe", ".dll")):
+                without_home(p)
             bad = names_of_this_pc(p)
             if bad:
-                print("make_prepare_tool: note: %s names %s" % (rel, ", ".join(bad)), flush=True)
+                die("%s names %s" % (rel, ", ".join(bad)))
             files[rel] = {"bytes": os.path.getsize(p), "sha256": sha256(p)}
     with open(os.path.join(a.out, "prepare.json"), "w", newline="\n") as f:
-        json.dump({"format": 1, "name": "grapnel-next-prepare", "system": "windows-x64", "shader_stamp": stamp,
+        json.dump({"format": 1, "name": "grapnel-next-prepare", "system": "windows-x64", "shader_stamp": stamp, "program_stamp": PROGRAM_STAMPS[stamp],
                    "driver_build_id": drv["driver_build_id"], "mesa": drv.get("mesa"), "files": dict(sorted(files.items()))}, f, indent=1)
         f.write("\n")
     print("prepare tool: %s (%d MB), shader stamp %s, driver %s" % (a.out, sum(x["bytes"] for x in files.values()) >> 20, stamp,
