@@ -29,6 +29,9 @@ If Windows says "Windows protected your PC"
 -------------------------------------------
 GrapnelNext.exe has no paid signature. Click "More info", then "Run anyway".
 
+If it says "Smart App Control blocked an app": that Windows setting only starts programs it knows, and this one is too new. Use another PC,
+or decide for yourself whether to turn the setting off (Windows Security, App & browser control): it counts for every program.
+
 
 If an antivirus takes a file away
 ---------------------------------

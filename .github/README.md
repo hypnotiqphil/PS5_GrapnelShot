@@ -27,8 +27,8 @@ Plan about an hour, most of it waiting: half for the build, half for the copy to
 
 **2. Unzip it.** Right-click the file, *Extract All…*, and type a short folder: `C:\GrapnelNext`. This takes a few minutes.
 
-**3. Start `GrapnelNext.exe`** in that folder. If Windows says *Windows protected your PC*, click *More info*, then *Run anyway*: the
-program has no paid signature.
+**3. Start it.** Open the folder `GrapnelNext` that is now there and double-click `GrapnelNext.exe`. If Windows says *Windows protected your
+PC*, click *More info*, then *Run anyway*: the program has no paid signature.
 
 **4. Choose your game file, then press Build.** The program first checks your game and your PC, and tells you what is missing.
 
@@ -64,6 +64,7 @@ Kokiri Forest, the Deku Tree, Hyrule Field and Castle Town have been played. Lat
 | What you see | What to do |
 |---|---|
 | "This folder is not complete" | You started the program from inside the zip: unzip all of it first (step 2). |
+| "Smart App Control blocked…" | That Windows setting only starts programs it knows, and this one is too new. Use another PC, or decide for yourself whether to turn the setting off (*Windows Security*, *App & browser control*): it counts for every program. |
 | "files are missing or changed" | An antivirus took some away. Tell it to allow the folder, then unzip the download again. |
 | Your game file is refused | It must be the Switch 2 Edition with the update v131072. The program says what it found instead. |
 | The build stops | Press **Go on**: it goes on where it stopped. If it stops at the same place again, press **Copy a report**. |

@@ -213,6 +213,13 @@ class Build(unittest.TestCase):
         self.assertEqual(stops(self.out, dict(p, top=os.path.join(self.top, "x" * 100))), ["place"])
         os.remove(p["rust"])
         self.assertEqual(stops(self.out), ["files"])
+        free, nb.free_gb = nb.free_gb, lambda folder: 12.0   # (12 GB free: too little for a first build, enough once its shaders are there)
+        try:
+            self.assertFalse(dict((r[0], r[1]) for r in nb.checks(p, self.nup, self.out))["disk"])
+            nb.write_record(self.out, title={"crc32": "1"}, shaders={"title": "1"})
+            self.assertTrue(dict((r[0], r[1]) for r in nb.checks(p, self.nup, self.out))["disk"])
+        finally:
+            nb.free_gb = free
 
 
 if __name__ == "__main__":
