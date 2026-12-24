@@ -377,13 +377,18 @@ static int log_take_locked(char **out) {
    the disk busy: its 4 KB reads took 10-200 ms where they take 0.4 ms, and what the game read from it meanwhile (a page of
    its own code, a file of the game's) waited as long: the long frames of a session. */
 #ifdef __PROSPERO__
-/* (ps5, Grapnel) hookshot_log.txt, a copy of every line (standard error is klog's: host/hos_main.c game_main opens it). A
+/* (ps5, Grapnel) hookshot_log.txt, with every line (standard error is klog's: host/hos_main.c game_main opens it). A
    title's own writes under /data are held back by the console (Grapnel's fifth run: 131 ms, then seconds a write), which is
    what the storage broker is for (host/posix/ps5_broker.h): a batch goes through it at the file's end when it is there,
-   through stdio otherwise. Called with log_write_lock held, or by a thread that could not queue its line */
+   through stdio otherwise. Called with log_write_lock held, or by a thread that could not queue its line.
+   (Grapnel Shot Next, 23/12/2026) Once the file is open klog gets none of these lines: it takes about 11 KB a second, the
+   speed of a serial line, and a save being loaded says 20. The writer then stood in standard error for as long as a batch
+   took, holding the stream, the file's lines behind it; and the driver's report of every 10 s, printed by the thread that
+   submits the picture, waited for the stream: a freeze of 4.6 s, twice that day. HOOKSHOT_PS5_KLOG=1: klog has them too */
 void hos_ps5_trail(const char *fmt, ...);   /* (host/posix/ps5_platform.c: the stage trail) */
 #include "ps5_broker.h"
 FILE *hos_log_tee;
+int hos_log_klog;   /* (host/hos_main.c game_main, with the file: HOOKSHOT_PS5_KLOG) */
 char hos_log_tee_path[HB_MAX_PATH + 1];   /* (host/hos_main.c game_main: the file's path, for the broker) */
 static int64_t ps5_tee_at = -1;
 static void ps5_tee_write(const char *p, size_t n) {
@@ -403,9 +408,15 @@ static void ps5_tee_write(const char *p, size_t n) {
     }
 }
 static void ps5_log_emit(const char *line) {
+    ps5_tee_write(line, strlen(line));
     fputs(line, stderr);
     fflush(stderr);
-    ps5_tee_write(line, strlen(line));
+}
+/* a batch: the file first. 1: written, standard error need not have it */
+static int ps5_log_batch(const char *all, size_t n) {
+    if (!hos_log_tee) return 0;
+    ps5_tee_write(all, n);
+    return !hos_log_klog;
 }
 #endif
 static void log_write(char **lines, int n) {
@@ -420,17 +431,17 @@ static void log_write(char **lines, int n) {
             at += len;
             free(lines[i]);
         }
-        fwrite(all, 1, total, stderr);
 #ifdef __PROSPERO__
-        ps5_tee_write(all, total);
+        if (!ps5_log_batch(all, total))
 #endif
+        fwrite(all, 1, total, stderr);
         free(all);
     } else {   /* (one line, or no memory for the batch: line by line) */
         for (int i = 0; i < n; i++) {
-            fputs(lines[i], stderr);
 #ifdef __PROSPERO__
-            ps5_tee_write(lines[i], strlen(lines[i]));
+            if (!ps5_log_batch(lines[i], strlen(lines[i])))
 #endif
+            fputs(lines[i], stderr);
             free(lines[i]);
         }
     }

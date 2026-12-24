@@ -11,6 +11,7 @@
 #define HOS_TSC_CLOCK_START   /* (hos_ps5_tsc_clock_start, below) */
 #include "tsc_clock.h"
 #include "ps5_data_folder.h"   /* (lot 80: /data/grapnel, and /data/hookshot taken over) */
+#include "ps5_trail_queue.h"
 #ifndef LONGSHOT_ENV_H   /* (env_on: the switches' one rule) */
 #include "../../gpu/vk/compat/longshot_env.h"
 #endif
@@ -992,13 +993,45 @@ int hos_ps5_fnmatch_casefold(const char *p, const char *n) {
 
 /* ---- standard error's last lines (2026-11-10, the eighth run: an abort with no word of why; what the aborting code wrote
    went to klog only). After klog's capture, standard error is one more pipe: its reader gives every line on to klog's
-   stream as before and keeps the last 4 KiB of the lines that are not hos_log's (those are in hookshot_log.txt) ---- */
+   stream (by a queue: klog_main) and keeps the last 4 KiB of the lines that are not hos_log's (those are in hookshot_log.txt) ---- */
 static FILE *err_klog;
 static int err_read = -1;
 static char err_ring[4096];
 static unsigned long err_n;   /* (bytes ever kept: the ring's write position is err_n % size) */
 static void err_keep(const char *line, size_t n) {
     for (size_t i = 0; i < n; i++) err_ring[__atomic_fetch_add(&err_n, 1, __ATOMIC_RELAXED) % sizeof err_ring] = line[i];
+}
+/* (Grapnel Shot Next, 23/12/2026) klog takes about 11 KB a second, the speed of a serial line. The reader below gave it each
+   line itself, so after a burst the pipe was full, and who wrote to standard error next stood until klog had made room. The
+   driver writes there every 10 s, on the thread that submits the picture: a freeze of 4.6 s, and its line came out 5.8 s
+   after that, a full pipe at that speed. So the reader queues the line for a thread that feeds klog, and the queue
+   refuses what it has no room for (ps5_trail_queue.h): the pipe is read at once, however slow klog is */
+static struct trail_queue klog_lines;
+static int klog_queued;
+static void klog_out(const char *line, size_t n) {
+    fwrite(line, 1, n, err_klog);
+    fflush(err_klog);
+}
+static void *klog_main(void *unused) {
+    (void)unused;
+    char line[TQ_LINE];
+    for (;;) {
+        unsigned long refused = 0;
+        const size_t n = tq_take(&klog_lines, line, &refused);
+        if (n) { klog_out(line, n); continue; }
+        if (refused) {
+            const int k = snprintf(line, sizeof line, "ps5: %lu lines of standard error are not in klog: it was too slow for them\n", refused);
+            klog_out(line, (size_t)k);
+        }
+        usleep(20000);
+    }
+    return NULL;
+}
+/* (the reader's own line: one longer than the queue's is cut) */
+static void klog_give(char *line, size_t n) {
+    if (!klog_queued) { klog_out(line, n); return; }
+    if (n > TQ_LINE) line[TQ_LINE - 1] = '\n', n = TQ_LINE;
+    tq_put(&klog_lines, line, n);
 }
 static void *err_main(void *unused) {
     (void)unused;
@@ -1014,14 +1047,13 @@ static void *err_main(void *unused) {
             if (chunk[i] != '\n' && len < sizeof line - 2) continue;
             if (line[len - 1] != '\n') line[len++] = '\n';
             line[len] = 0;
-            fputs(line, err_klog);
-            fflush(err_klog);
             /* (hos_log's lines: "[  12.345] [hos ...") */
             if (!strstr(line, "] [hos ") && strncmp(line, "[hos ", 5)) {
                 err_keep(line, len);
                 /* (the driver's own 10 s timing of what the renderer submits, into the log that reaches the PC) */
                 if (!strncmp(line, "radv/ps5 submissions", 20)) hos_ps5_trail("%.*s", (int)len - 1, line);
             }
+            klog_give(line, len);
             len = 0;
         }
     }
@@ -1030,9 +1062,12 @@ static void *err_main(void *unused) {
 void hos_ps5_stderr_tail(char *out, size_t cap) {
     if (!cap) return;
     const unsigned long end = __atomic_load_n(&err_n, __ATOMIC_RELAXED);
-    unsigned long from = end > sizeof err_ring ? end - sizeof err_ring : 0;
-    if (end - from > cap - 1) from = end - (cap - 1);
-    size_t n = 0;
+    /* (as far back as fits with each line's end told as " | ": the last words were cut by what the ends took) */
+    unsigned long from = end;
+    size_t n = 4;
+    for (; from && end - from < sizeof err_ring; from--)
+        if ((n += err_ring[(from - 1) % sizeof err_ring] == '\n' ? 3 : 1) > cap) break;
+    n = 0;
     for (unsigned long i = from; i < end && n + 4 < cap; i++) {
         const char c = err_ring[i % sizeof err_ring];
         if (c == '\n') out[n++] = ' ', out[n++] = '|', out[n++] = ' ';
@@ -1050,6 +1085,8 @@ static void err_capture(void) {
     fflush(stderr);
     err_klog = stderr;
     pthread_t t;
+    klog_queued = pthread_create(&t, NULL, klog_main, NULL) == 0;   /* (without it the reader feeds klog, as before) */
+    if (klog_queued) pthread_detach(t);
     if (pthread_create(&t, NULL, err_main, NULL)) { fclose(stream), close(ends[0]); return; }
     pthread_detach(t);
     stderr = stream;

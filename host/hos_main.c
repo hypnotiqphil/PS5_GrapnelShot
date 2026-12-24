@@ -951,9 +951,11 @@ static int game_main(int argc, char **argv) {
                 MoveFileExA(from, to, MOVEFILE_REPLACE_EXISTING);
             }
 #ifdef __PROSPERO__
-            /* (ps5) standard error is klog's pipe (hos_ps5_start), which a freopen would end: the log file is a copy of what
-               hos_log writes instead (host/hos_thread.c), so klog keeps every line and the file is beside the game as on a PC */
+            /* (ps5) standard error is klog's pipe (hos_ps5_start), which a freopen would end: hos_log writes the file beside
+               the game as on a PC (host/hos_thread.c), and klog gets its lines only with HOOKSHOT_PS5_KLOG=1: it is slow */
             extern FILE *hos_log_tee;
+            extern int hos_log_klog;
+            hos_log_klog = env_on("HOOKSHOT_PS5_KLOG");
             if ((hos_log_tee = fopen(path, "w"))) setvbuf(hos_log_tee, NULL, _IONBF, 0), chmod(path, 0666);
             extern char hos_log_tee_path[];
             if (hos_log_tee) snprintf(hos_log_tee_path, 1024, "%s", path);   /* (the log thread's block goes through the broker) */
