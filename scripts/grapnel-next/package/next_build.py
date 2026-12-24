@@ -406,6 +406,8 @@ def build_title(p, nup, out, jobs, say, bar):
         elif kind == "error":
             error = e
         elif kind == "warning":
+            if "--no-prepare-shaders" in e.get("text", ""):
+                continue   # ("the game prepares them at its first start": no, prepare_shaders does, next)
             if e.get("code") != "slow_disk":
                 say("note", text=e.get("text", ""))
             say("log", text="warning: " + e.get("text", ""))

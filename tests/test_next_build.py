@@ -52,6 +52,7 @@ say(type="stage", stage="compile", text=""); say(type="progress", overall=0.5)
 open(os.path.join(out, "GRPN00002", "eboot.bin"), "wb").write(open(os.path.join(top, "eboot"), "rb").read())
 for n in ("longshot_shaders.bin", "longshot_pipeline_states_shipped.bin", "longshot_romfs.idx", ".longshot_romfs.json", "image.bin"):
     open(os.path.join(out, "data", n), "wb").write(n.encode())
+say(type="warning", code="shaders", text="The shaders were not prepared now (--no-prepare-shaders): the game prepares them at its first start.")
 '''
 TOOL = '''#!python
 import os, struct, sys
@@ -145,6 +146,7 @@ class Build(unittest.TestCase):
         self.assertEqual(code, 0, said)
         self.assertEqual([e["text"] for e in said if e["type"] == "stage"], ["Building the game for the PS5", "Preparing the graphics for the PS5"])
         self.assertEqual(said[-1]["type"], "done")
+        self.assertNotIn("first start", json.dumps(said))   # (what is not so is not told)
         for p in ("GRPN00002/eboot.bin", "data/image.bin", "data/hookshot_programs.idx", "data/hookshot_pipelines.bin", "data/hookshot_env.txt",
                   "data/next-shaders.json", "data/radv-shader-cache/mesa_shader_cache_db/part0/mesa_cache.db"):
             self.assertTrue(os.path.isfile(self.at(*p.split("/"))), p)
