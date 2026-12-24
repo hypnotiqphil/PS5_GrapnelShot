@@ -30,8 +30,9 @@ hookshot_env.txt on the console is kept as it is apart from its HOOKSHOT_PS5_NUP
 Before anything there is replaced, /data/grapnel-next/user (the saves) is copied to <state>/console-saves/<date>/, and the
 send stops if that fails. What was sent is known from a journal, <state>/console-sent.json (per console address: size and
 CRC32 of each file sent whole): a file the journal and the console both have as on the PC is kept, one begun with the same
-content goes on from where it stopped, the rest is sent whole. At the end every file's size is read back, and eboot.bin's
-CRC32 whole. --logs brings the console's logs (the data folder's .txt, .json and .log files) back into
+content goes on from where it stopped, the rest is sent whole. /data/grapnel-next/next-sent.txt names the PC that sent last
+(a random number of its journal's): after a send from another PC the journal tells nothing, and all is sent. At the end every file's
+size is read back, and eboot.bin's CRC32 whole. --logs brings the console's logs (the data folder's .txt, .json and .log files) back into
 <state>/console-logs/<date>/.
 
 (--root: a folder of this PC standing for the console's /, for tests against a local FTP server.)
@@ -41,6 +42,7 @@ import datetime
 import ftplib
 import json
 import os
+import secrets
 import socket
 import struct
 import sys
@@ -61,6 +63,7 @@ ENV_FILE = "hookshot_env.txt"
 ENV_NOTE = "# (send_next.py) where the game file is"
 CONSOLE_CACHE = "radv-shader-cache"
 PREPARED = "next-shaders.json"   # (the package's build: which preparation the shader files beside it are of, next_build.py)
+SENT_BY = "next-sent.txt"
 GROWS = ("hookshot_programs.bin", "hookshot_programs.idx", "hookshot_pipelines.bin", CONSOLE_CACHE + "/")   # (what the console adds to as it plays)
 BLOCK = 1 << 20
 
@@ -369,7 +372,7 @@ class Journal:
                 self.all = json.load(f)
         except (OSError, ValueError):
             self.all = {}
-        self.files = self.all.setdefault(host, {})
+        self.files, self.id = self.all.setdefault(host, {}), self.all.setdefault("id", secrets.token_hex(8))
 
     def save(self):
         os.makedirs(os.path.dirname(self.path), exist_ok=True)
@@ -532,6 +535,11 @@ def send(console, build, state, host, p, log, resend=()):
         data[ENV_FILE] = env
     title_files = local_tree(title_local)
     there = {REMOTE_DATA: console.tree(REMOTE_DATA), p["title"]: console.tree(p["title"])}
+    mark = REMOTE_DATA + "/" + SENT_BY
+    by = console.read(mark).decode("ascii", "replace").strip() if SENT_BY in there[REMOTE_DATA] else None
+    if by not in (None, journal.id) and journal.files:   # (a file of the same size need not be the one this PC sent)
+        log("another PC has sent to this console since: what was sent from here says nothing any more")
+        journal.files.clear()
     p["kept"] = grown(console, build, there[REMOTE_DATA])
     if p["kept"]:
         log("the console has these shaders already, with what it added as it played: they stay")
@@ -564,6 +572,14 @@ def send(console, build, state, host, p, log, resend=()):
         todo.append((local, remote, size, offset, crc))
     total = sum(s - o for _, _, s, o, _ in todo)
     log("send: %d files, %d already there; %.2f GB to send" % (len(jobs), len(jobs) - len(todo), total / 1e9))
+    if todo and by != journal.id:   # (before anything changes there, and with this PC's journal kept: a send that is cut goes on)
+        journal.save()
+        mine = os.path.join(state, "console-send", SENT_BY)
+        os.makedirs(os.path.dirname(mine), exist_ok=True)
+        with open(mine, "w", encoding="ascii") as f:
+            f.write(journal.id + "\n")
+        console.mkdirs(REMOTE_DATA)
+        console.upload(mine, mark)
     prog = Progress(total)
     made = set()
     for local, remote, size, offset, crc in todo:

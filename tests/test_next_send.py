@@ -6,7 +6,7 @@ on a folder of this PC. The fake console has another title, Grapnel Shot and its
   - a first send: every file there whole, eboot.bin last, the package's settings in hookshot_env.txt, the game file sent;
   - a send over an install that was played: the saves copied to the PC first and left as they are, the shader files the console has added to
     kept (the same preparation), or replaced (another one), files the title no longer has removed;
-  - an interrupted send goes on, and what arrived is not sent again;
+  - an interrupted send goes on, and what arrived is not sent again; after a send from another PC, all is sent again;
   - the settings: a value the player changed and a line of their own stay, the rest follows the package;
   - a name outside Next's folders is refused.
 
@@ -154,6 +154,25 @@ class Send(unittest.TestCase):
         stored = self.go()
         self.assertFalse(whole & set(stored), "a file that had arrived was sent again")
         self.assertEqual(self.there("data/homebrew/GRPN00002/eboot.bin"), self.here("GRPN00002/eboot.bin"))
+
+    def test_two_pcs(self):
+        """Another PC's send in between: a file of the same size need not be this PC's any more"""
+        self.go()
+        first, mine = self.state, self.here("GRPN00002/eboot.bin")
+        self.state = os.path.join(self.top, "other PC")   # (a journal of its own)
+        write(os.urandom(len(mine)), self.out, "GRPN00002", "eboot.bin")
+        write(b"other text", self.out, "data", "texts", "usen.zs")
+        self.assertGreater(len(self.go()), 5, "a PC that never sent there knows nothing of what is there")
+        self.assertEqual(self.go(), [])
+        theirs, self.state = self.state, first
+        write(mine, self.out, "GRPN00002", "eboot.bin")
+        self.assertIn("/data/homebrew/GRPN00002/eboot.bin", self.go())
+        self.assertEqual(self.there("data/homebrew/GRPN00002/eboot.bin"), mine)
+        self.assertTrue(any("another PC" in s for s in self.said))
+        self.said.clear()
+        self.assertEqual(self.go(), [])
+        self.assertEqual(self.said[-1].split(";")[1], " 0.00 GB to send")
+        self.assertNotEqual(sn.Journal(first, "ps5").id, sn.Journal(theirs, "ps5").id)
 
     def test_extension_disk(self):
         os.makedirs(os.path.join(self.jail, "mnt", "ext1", "homebrew"))
