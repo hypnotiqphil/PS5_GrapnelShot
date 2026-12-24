@@ -80,8 +80,9 @@ or Nintendo about the PS5 version: it is not theirs.
 
 ## Good to know
 
-- **A newer version:** unzip it into a new folder and choose the same build folder as before. Your saves stay on the PS5, and a copy of them
-  is put on your PC first.
+- **A newer version:** unzip it into a new folder, start it there and press **Update**, then **Send**. It remembers your game file and your
+  build folder, and only what is new is built and sent: a few minutes. Your saves stay on the PS5, and a copy of them is put on your PC
+  first.
 - **Free space on the PC:** once you play, you may delete the folder `work` in the build folder.
 - **Remove it:** on the PC, delete the program's folder and the build folder. On the PS5, delete the title, and with a file manager the folder
   `/data/grapnel-next`: your saves are in it.
