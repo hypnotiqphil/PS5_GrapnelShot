@@ -4,7 +4,8 @@ Grapnel Shot Next @VERSION@ for Windows
 This makes the PS5 version of The Legend of Zelda: Ocarina of Time (the Nintendo Switch 2 Edition) on your own PC, from your own copy
 of the game, and sends it to your PS5. The game itself is not in this download.
 
-This is a preview. Grapnel Shot is the finished version; both can be on the same PS5.
+It takes the place of Grapnel Shot 0.2.7. On the PS5 it is a title of its own: it does not touch an older Grapnel Shot there, and each
+keeps its own saves.
 
 
 What you need
@@ -66,4 +67,5 @@ Open a command prompt in this folder:
   python\python.exe -I app\scripts\grapnel-next\send_next.py --help
 
 
-Free software: GPL-3.0-or-later. NOTICE.txt and LICENSES\ say what each part is and where its source is.
+Free software: GPL-3.0-or-later. NOTICE.txt and LICENSES\ say what each part is and where its source is; app\CREDITS.md thanks everyone
+whose work is in it.

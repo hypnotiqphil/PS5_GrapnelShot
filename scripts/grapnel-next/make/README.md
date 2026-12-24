@@ -11,7 +11,7 @@ Everything here runs on Linux (or WSL), and nothing of it is needed to use the p
 | `prepare/vulkan_radeon.dll` | Grapnel's kit 0.3.3 | Mesa's RADV for the PS5, the same commit as the console's driver |
 | `kit/rust/liblongshot_rs.a` | `rust-ps5/build.sh <tree> <out>` | `game/`, and Rust 1.99.1's own library with `rust-ps5/std-for-freebsd11.patch` |
 | `kit/ffmpeg` | `../build-ffmpeg-ps5.sh` | FFmpeg 9.0.2 |
-| the rest of `kit/` | Grapnel's kit 0.3.3 | `kit/NOTICE.md` names each part's source |
+| the rest of `kit/` | Grapnel's kit 0.3.3 (this repository's release `toolchain-0.3.3`) | `kit/NOTICE.md` names each part's source |
 | `tools/llvm`, `tools/headers` | nobody here: tools.lock's own downloads for Windows, less what a PS5 build does not run | `tools.lock` |
 | `python/` | python-build-standalone 3.13 with Tkinter, and zstandard 0.25 | their projects |
 | `app/gen`, `app/gpu/vk/**/*_spv.h` | `gen-shaders all --pinned` | the GLSL beside them |
@@ -28,7 +28,7 @@ bash scripts/grapnel-next/make/win-prepare.sh       # the shader preparation fro
 bash scripts/grapnel-next/make/win-builder.sh       # the build program. Cargo.lock's crates must be there: cargo fetch --locked, once
 python3 -I scripts/grapnel-next/make/crate-licences.py --tree ~/grapnel-next/wintree --cargo ~/grapnel-next/win-tools/cargo-win.sh \
     --out ~/grapnel-next/win-builder/rust-crates.txt
-python3 -I scripts/grapnel-next/package/make_package.py --version 0.1 --generated ~/grapnel-next/wintree --out ~/grapnel-next/package \
+python3 -I scripts/grapnel-next/package/make_package.py --version <version> --generated ~/grapnel-next/wintree --out ~/grapnel-next/package \
     --builder ~/grapnel-next/win-builder/grapnel-next-builder.exe --crates ~/grapnel-next/win-builder/rust-crates.txt --prepare ~/grapnel-next/win-prepare --kit <kit> --rust <liblongshot_rs.a> \
     --ffmpeg <ffmpeg> --llvm ~/grapnel-next/win-tools/llvm-mingw --headers ~/grapnel-next/tools-store/tools/headers --python <python> \
     --mingw ~/grapnel-next/win-tools/mingw --name <this PC's user>

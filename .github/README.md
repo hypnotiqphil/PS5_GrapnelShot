@@ -7,9 +7,8 @@
 Your own PC makes it, from your own copy of the game. No emulator.</p>
 
 > [!NOTE]
-> **This is a preview** of the next Grapnel Shot, made from Longshot 4.1. The finished one is
-> [Grapnel Shot](https://github.com/hypnotiqphil/PS5_GrapnelShot/tree/main). You can have both on one PS5: they are two titles, and
-> each keeps its own saves.
+> **Grapnel Shot Next takes the place of Grapnel Shot**, whose last version was 0.2.7. It is made anew from Longshot 4.1. On the PS5 it is
+> a title of its own: it does not touch an older Grapnel Shot there, and each keeps its own saves.
 
 ## What you need
 
@@ -23,7 +22,8 @@ Plan about an hour, most of it waiting: half for the build, half for the copy to
 
 ## Set it up
 
-**1. Download** `GrapnelNext-…-windows-x64.zip` from the [Releases](https://github.com/hypnotiqphil/PS5_GrapnelShot/releases) page.
+**1. Download** `GrapnelNext-…-windows-x64.zip` from the
+[newest release](https://github.com/hypnotiqphil/PS5_GrapnelShot/releases/latest).
 
 **2. Unzip it.** Right-click the file, *Extract All…*, and type a short folder: `C:\GrapnelNext`. This takes a few minutes.
 
@@ -83,6 +83,8 @@ or Nintendo about the PS5 version: it is not theirs.
 - **A newer version:** unzip it into a new folder, start it there and press **Update**, then **Send**. It remembers your game file and your
   build folder, and only what is new is built and sent: a few minutes. Your saves stay on the PS5, and a copy of them is put on your PC
   first.
+- **Coming from Grapnel Shot 0.2.7:** Next goes beside it and starts with saves of its own. It leaves your old ones alone, and does not bring
+  them over.
 - **Free space on the PC:** once you play, you may delete the folder `work` in the build folder.
 - **Remove it:** on the PC, delete the program's folder and the build folder. On the PS5, delete the title, and with a file manager the folder
   `/data/grapnel-next`: your saves are in it.
@@ -90,12 +92,14 @@ or Nintendo about the PS5 version: it is not theirs.
 ## For developers
 
 How the download is made: [scripts/grapnel-next/make](../scripts/grapnel-next/make/README.md). The game's menus and options are described in
-[Longshot's own README](../README.md).
+[Longshot's own README](../README.md). The source of the older Grapnel Shot is under the tag
+[v0.2.7](https://github.com/hypnotiqphil/PS5_GrapnelShot/tree/v0.2.7).
 
-Grapnel Shot Next is free software, GPL-3.0-or-later ([LICENSE](../LICENSE)). It is made from
-[Longshot](https://git.magicbean.dev/MagicBeanDev/Longshot) 4.1 and Grapnel Shot, with parts after rimidalv333's
-[Longshot Oberon](https://github.com/rimidalv333/longshot-oberon), and draws through [PS5_Mesa](https://github.com/mihawk-99/PS5_Mesa). What
-is in the download, whose it is and under which licence: [NOTICE.txt](../scripts/grapnel-next/package/NOTICE.txt).
+Grapnel Shot Next is free software, GPL-3.0-or-later ([LICENSE](../LICENSE)). It is
+[Longshot](https://git.magicbean.dev/MagicBeanDev/Longshot) 4.1 with the PS5 port of [Grapnel](https://github.com/morpheus302/PS5_Grapnel) by
+morpheus302, worked on since. Parts follow rimidalv333's [Longshot Oberon](https://github.com/rimidalv333/longshot-oberon), and it draws
+through Mihawk's [PS5_Mesa](https://github.com/mihawk-99/PS5_Mesa). Everyone whose work is in it: [CREDITS.md](../CREDITS.md). What is in the
+download, whose it is and under which licence: [NOTICE.txt](../scripts/grapnel-next/package/NOTICE.txt).
 
 This is an unofficial fan project, not affiliated with or approved by Nintendo or Sony Interactive Entertainment. This repository contains no
 game code, game data or keys.

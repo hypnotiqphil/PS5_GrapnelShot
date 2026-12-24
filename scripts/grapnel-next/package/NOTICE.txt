@@ -3,8 +3,9 @@ Grapnel Shot Next @VERSION@ for Windows: what is in this folder
 
 No file of the game, and nothing made from one, is in this folder. Grapnel Shot Next is not made, checked or approved by Nintendo or Sony.
 
-Grapnel Shot Next is free software: GPL-3.0-or-later (LICENSES\GPL-3.0.txt). It is a port to the PS5 of Longshot 4.1 and comes after
-Grapnel Shot; parts follow Longshot Oberon. Its whole source is app\, at commit
+Grapnel Shot Next is free software: GPL-3.0-or-later (LICENSES\GPL-3.0.txt). It is Longshot 4.1 (git.magicbean.dev/MagicBeanDev/Longshot)
+with the PS5 port of Grapnel 0.2.6 by morpheus302 (github.com/morpheus302/PS5_Grapnel), changed since 11 December 2026; parts follow
+Longshot Oberon by rimidalv333. Everyone whose work is in it: app\CREDITS.md. Its whole source is app\, at commit
 @COMMIT@.
 How each program here was made: app\scripts\grapnel-next\make\README.md.
 
