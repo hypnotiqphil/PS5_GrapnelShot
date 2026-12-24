@@ -373,6 +373,7 @@ class Journal:
         except (OSError, ValueError):
             self.all = {}
         self.files, self.id = self.all.setdefault(host, {}), self.all.setdefault("id", secrets.token_hex(8))
+        self.settings = self.all.setdefault("settings", {})   # (by console: the package's settings it was brought to last)
 
     def save(self):
         os.makedirs(os.path.dirname(self.path), exist_ok=True)
@@ -416,7 +417,8 @@ def settings_of(text):
 
 def merged_env(old, new, sent):
     """A console's settings file brought to a new package's (new), the player's own choices kept: a line of theirs that the package does not have, and
-    a value that is not the one sent before (sent: the text of the last send from this PC, None when there was none: every value is then theirs)"""
+    a value that is not the package's of the last send (sent: that package's own settings, last_settings; None when there was no send: every value
+    is then theirs). Not the file as it was sent: their choices are in that, and the next send would take them for the package's"""
     mine, before = settings_of(old), settings_of(sent)
     own = {k: v for k, v in mine.items() if k != NUP_ENV and before.get(k) != v}
     if not mine or not own:
@@ -430,6 +432,11 @@ def merged_env(old, new, sent):
         out.append(line)
     more = ["%s=%s" % (k, v) for k, v in own.items() if k not in seen]
     return "\n".join(out + (["", "# (kept from before)"] + more if more else [])) + "\n"
+
+
+def last_settings(state, host):
+    """The settings of the package this PC sent to this console last, or None"""
+    return Journal(state, host).settings.get(host)
 
 
 def grown(console, build, there):
@@ -502,7 +509,7 @@ def plan(console, build, place, nup, nup_at, log_udp=None, sets=(), settings=Non
         remote = game_dir + "/game.nup"
         p["nup"], p["nup_at"] = None, remote if console.size(remote) is not None else None
     old_env = console.read(REMOTE_DATA + "/" + ENV_FILE) if console.size(REMOTE_DATA + "/" + ENV_FILE) is not None else None
-    p["env_old"] = old_env.decode("utf-8", "replace") if old_env is not None else None
+    p["env_old"], p["settings"] = old_env.decode("utf-8", "replace") if old_env is not None else None, settings
     p["env"] = env_text(merged_env(p["env_old"], settings, sent) if settings else p["env_old"], p["nup_at"], log_udp, sets)
     return p
 
@@ -591,6 +598,8 @@ def send(console, build, state, host, p, log, resend=()):
         if crc is not None:
             journal.mark(remote, size, crc, begun=True)
         console.upload(local, remote, offset, prog.add)
+        if remote == REMOTE_DATA + "/" + ENV_FILE and p.get("settings"):
+            journal.settings[host] = p["settings"]
         if crc is not None:
             journal.mark(remote, size, crc)
     if todo and not Progress.hook:
@@ -610,6 +619,8 @@ def send(console, build, state, host, p, log, resend=()):
     for rel in sorted(set(console.folders(p["title"])) - mine, key=lambda r: (-r.count("/"), r)):
         if not keep(rel):
             console.rmdir(p["title"] + "/" + rel)
+    if p.get("settings"):
+        journal.settings[host] = p["settings"]
     journal.save()
     return {remote for _, remote, _, _, _ in todo}   # (what this run actually uploaded: verify's CRC reads eboot.bin back
                                                      #  over FTP, minutes of transfer, so a settings-only send skips it)

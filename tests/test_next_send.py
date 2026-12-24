@@ -62,7 +62,7 @@ class Send(unittest.TestCase):
         write(os.urandom(2 << 20), self.nup)
         self.server = ftp_fake.Server(self.jail)
         self.port = self.server.start()
-        self.said = []
+        self.said, self.settings = [], SETTINGS
         sn.Progress.hook = lambda *a: None
 
     def tearDown(self):
@@ -78,10 +78,7 @@ class Send(unittest.TestCase):
     def go(self, place=sn.INTERNAL, cut=None):
         c = sn.Console("127.0.0.1", self.port, root=self.jail)
         try:
-            sent = None
-            if os.path.isfile(os.path.join(self.state, "console-send", sn.ENV_FILE)):
-                sent = read(self.state, "console-send", sn.ENV_FILE).decode()
-            p = sn.plan(c, self.out, place, self.nup, None, settings=SETTINGS, sent=sent)
+            p = sn.plan(c, self.out, place, self.nup, None, settings=self.settings, sent=sn.last_settings(self.state, "ps5"))
             sn.backup_saves(c, self.state, p["saves"], self.said.append)
             self.server.log.clear()
             self.server.cut_after = cut
@@ -195,6 +192,22 @@ class Send(unittest.TestCase):
         self.assertEqual(got, {"A": "5", "B": "9", "D": "4", "MINE": "1"})
         got = sn.settings_of(sn.merged_env(SETTINGS, new, None))                                        # (what was sent is not known: theirs stay)
         self.assertEqual(got, {"A": "1", "B": "2", "D": "4", "C": "3"})
+
+    def test_own_settings_stay(self):
+        """What the player set stays through every later send, and what they did not set follows each package"""
+        env = lambda: sn.settings_of(self.there("data/grapnel-next/hookshot_env.txt").decode())
+        write((SETTINGS.replace("B=2", "B=9") + "MINE=1\n").encode(), self.jail, "data", "grapnel-next", sn.ENV_FILE)
+        self.go()                                                                 # (a PS5 this PC never sent to: all there is theirs)
+        self.assertEqual(env(), {"A": "1", "B": "9", "C": "3", "MINE": "1"})
+        for a in ("5", "6", "6"):
+            self.settings = "# Next's\nA=%s\nB=2\nC=3\nD=4\n" % a
+            write(os.urandom(3 << 20), self.out, "GRPN00002", "eboot.bin")
+            self.go()
+            self.assertEqual(env(), {"A": a, "B": "9", "C": "3", "D": "4", "MINE": "1"})
+        write(self.there("data/grapnel-next/hookshot_env.txt").replace(b"C=3", b"C=8"), self.jail, "data", "grapnel-next", sn.ENV_FILE)
+        self.go()                                                                 # (a choice made after a send)
+        self.go()
+        self.assertEqual(env(), {"A": "6", "B": "9", "C": "8", "D": "4", "MINE": "1"})
 
     def test_refusals(self):
         c = sn.Console("127.0.0.1", self.port, root=self.jail)

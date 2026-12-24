@@ -75,15 +75,6 @@ def in_minutes(seconds):
     return "about %.1f hours" % (seconds / 3600)
 
 
-def last_settings(state):
-    """The settings file this PC sent last, or None"""
-    try:
-        with open(os.path.join(state, "console-send", send_next.ENV_FILE), encoding="utf-8") as f:
-            return f.read()
-    except OSError:
-        return None
-
-
 class Job:
     """The build's process and all it starts, in a Windows job object: ended together by Stop, or by the window's own end
     (as Grapnel Shot's builder does it, scripts/grapnel-builder/grapnel_gui.py on main)"""
@@ -596,7 +587,7 @@ class Window:
                 try:
                     with open(next_build.SETTINGS, encoding="utf-8") as f:
                         settings = f.read()
-                    p = send_next.plan(c, made, place, nup, None, settings=settings, sent=last_settings(state))
+                    p = send_next.plan(c, made, place, nup, None, settings=settings, sent=send_next.last_settings(state, ip))
                     if p["title_there"]:
                         put(("ask", "The game is already on your PS5", "Replace it with this build?\n\nYour saves stay on the PS5, and a copy of them is "
                              "kept on this PC first. Close the game on the PS5 before you go on."))
