@@ -213,7 +213,19 @@ class Build(unittest.TestCase):
             bar.at(done)
         told = [(now[0] - t, left) for t, left in said if left is not None and t < now[0] - 10]
         self.assertLess(max(left / true for true, left in told), 1.7)   # (by its speed alone: 3.2)
-        self.assertTrue(all(abs(left - true) < 0.1 * true + 5 for true, left in told if true < now[0] - 400), told[-1])
+        self.assertTrue(all(abs(left - true) < 0.35 * true + 5 for true, left in told if true < now[0] - 400), told[-1])
+
+    def test_time_left_while_little_ends(self):
+        """The title's last files take minutes in which the bar stands: the time left may grow by them, not to three times what it is"""
+        now, said = [0.0], []
+        bar = nb.Bar(lambda kind, **what: said.append((now[0], what["left"])), clock=lambda: now[0], threads=nb.THREADS)
+        done, total = 0.0, nb.GAME_S + nb.SHADERS_S
+        while done < total:
+            stands = 650 <= now[0] < 830
+            done = min(total, done + (0.02 if stands else 1.0))
+            now[0] += 1.0
+            bar.at(done)
+        self.assertLess(max(left / (now[0] - t) for t, left in said if left is not None and t < now[0] - 60), 1.4)
 
     def test_checks(self):
         p = nb.parts()

@@ -316,15 +316,16 @@ def clean_env(work):
 
 
 class Bar:
-    """The one bar over all the parts, and the time left by how fast this PC has been in the last minutes. What a stopped build had done goes
-    by in a moment: that is no measure of the PC, and the counting begins after it. The longest files come first and end late, so the first
-    minutes look three times slower than they are: until WINDOW seconds are seen, the PC is partly taken for what its threads say"""
-    WINDOW, FIRST, SKIP = 240.0, 30.0, 8.0   # (seconds looked back; seconds before the first word; no PC is this much faster than the usual one)
+    """The one bar over all the parts, and the time left by how fast this PC has been. What a stopped build had done goes by in a moment: that
+    is no measure of the PC, and the counting begins after it. The longest files come first and end late, so the first minutes look three times
+    slower than they are: until TRUST seconds are seen, the PC is partly taken for what its threads say. The speed of the last minutes alone
+    was tried: it said an hour while the last few files of the title were compiled, 16 minutes before the end"""
+    TRUST, FIRST, SKIP = 240.0, 30.0, 8.0   # (seconds until its own speed counts alone; before the first word; no PC is this much faster than usual)
 
     def __init__(self, say, flat=False, clock=time.time, threads=None):
         self.say, self.clock, self.last, self.before = say, clock, 0.0, FLAT_S if flat else 0.0
         self.guess = THREADS / (threads or os.cpu_count() or THREADS)   # (what a usual second takes here)
-        self.recent, self.marks, self.hold = [], [], 0.0
+        self.recent, self.begun, self.hold = [], None, 0.0
 
     def at(self, seconds):
         """seconds: how far the title and its shaders are, in the parts' usual seconds (below 0: the flat copy before them)"""
@@ -334,13 +335,12 @@ class Bar:
         self.last = now
         self.recent = [m for m in self.recent if now - m[0] <= 10.0] + [(now, done)]
         if done - self.recent[0][1] > self.SKIP * 10.0:
-            self.marks, self.hold = [], now + 10.0
+            self.begun, self.hold = None, now + 10.0
         left = None
         if now >= self.hold:
-            self.marks = [m for m in self.marks if now - m[0] <= self.WINDOW] + [(now, done)]
-            t, d = self.marks[0]
+            t, d = self.begun = self.begun or (now, done)
             if now - t >= self.FIRST and done - d >= 5:
-                seen = min(1.0, (now - t) / self.WINDOW) ** 2
+                seen = min(1.0, (now - t) / self.TRUST) ** 2
                 left = int((total - done) * (seen * (now - t) / (done - d) + (1 - seen) * self.guess))
         self.say("progress", overall=min(1.0, done / total), left=left)
 
