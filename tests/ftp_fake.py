@@ -13,6 +13,7 @@ import socket
 import socketserver
 import sys
 import threading
+import time
 
 
 class Handler(socketserver.StreamRequestHandler):
@@ -140,6 +141,7 @@ class Handler(socketserver.StreamRequestHandler):
         os.ftruncate(fd, off)
         os.close(fd)
         conn.close()
+        time.sleep(self.server.slow_disk)
         self.reply("226 Data transfer complete")
 
     def c_APPE(self, arg):
@@ -178,6 +180,7 @@ class Server(socketserver.ThreadingTCPServer):
         super().__init__(("127.0.0.1", port), Handler)
         self.jail = os.path.realpath(jail)
         self.cut_after = None
+        self.slow_disk = 0   # (seconds it is silent after an upload, as a console whose disk has much to write)
         self.log = []
 
     def start(self):

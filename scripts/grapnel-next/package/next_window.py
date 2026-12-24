@@ -601,7 +601,8 @@ class Window:
                 finally:
                     c.close()
             except (OSError, EOFError, send_next.ftplib.Error, send_next.SendError) as e:
-                put(("sent", str(e) or e.__class__.__name__))
+                log("send: %r" % e)
+                put(("sent", send_next.in_words(e)))
             finally:
                 send_next.Progress.hook = None
         threading.Thread(target=work, daemon=True).start()
@@ -678,7 +679,7 @@ class Window:
                         z.write(os.path.join(folder, n), n)
                 self.events.put(("logs", path, None))
             except (OSError, EOFError, send_next.ftplib.Error, send_next.SendError) as e:
-                self.events.put(("logs", None, str(e) or e.__class__.__name__))
+                self.events.put(("logs", None, send_next.in_words(e)))
         threading.Thread(target=work, daemon=True).start()
 
     def on_logs(self, path, error):

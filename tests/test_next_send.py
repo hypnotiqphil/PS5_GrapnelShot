@@ -8,6 +8,7 @@ on a folder of this PC. The fake console has another title, Grapnel Shot and its
     kept (the same preparation), or replaced (another one), files the title no longer has removed;
   - an interrupted send goes on, and what arrived is not sent again; after a send from another PC, all is sent again;
   - the settings: a value the player changed and a line of their own stay, the rest follows the package;
+  - a console whose disk stands still for a while is waited for;
   - a name outside Next's folders is refused.
 
     python3 tests/test_next_send.py
@@ -151,6 +152,23 @@ class Send(unittest.TestCase):
         stored = self.go()
         self.assertFalse(whole & set(stored), "a file that had arrived was sent again")
         self.assertEqual(self.there("data/homebrew/GRPN00002/eboot.bin"), self.here("GRPN00002/eboot.bin"))
+
+    def test_a_slow_disk(self):
+        """The console says nothing for a while after an upload: waited for, longer than for anything else; and one that is gone is told in words"""
+        c, patience = sn.Console("127.0.0.1", self.port, root=self.jail, timeout=0.5), sn.PATIENCE
+        c.mkdirs("/data/grapnel-next")
+        self.server.slow_disk = 1.2
+        c.upload(self.nup, "/data/grapnel-next/a")
+        self.assertEqual(self.there("data/grapnel-next/a"), read(self.nup))
+        self.assertEqual((c.ftp.timeout, c.ftp.sock.gettimeout()), (0.5, 0.5))
+        sn.PATIENCE = 0.5
+        try:
+            with self.assertRaises(TimeoutError) as e:
+                c.upload(self.nup, "/data/grapnel-next/b")
+        finally:
+            sn.PATIENCE, self.server.slow_disk = patience, 0
+        self.assertIn("stopped answering", sn.in_words(e.exception))
+        self.assertEqual(sn.in_words(sn.SendError("no room")), "no room")
 
     def test_two_pcs(self):
         """Another PC's send in between: a file of the same size need not be this PC's any more"""

@@ -66,6 +66,7 @@ PREPARED = "next-shaders.json"   # (the package's build: which preparation the s
 SENT_BY = "next-sent.txt"
 GROWS = ("hookshot_programs.bin", "hookshot_programs.idx", "hookshot_pipelines.bin", CONSOLE_CACHE + "/")   # (what the console adds to as it plays)
 BLOCK = 1 << 20
+PATIENCE = 180.0   # (seconds without a word in an upload: a disk that has gigabytes to write stands still at times, an extension disk above all)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 E = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))   # (the folder the checkout is in, as src/)
@@ -311,9 +312,16 @@ class Console:
 
     def upload(self, local, p, offset=0, progress=None):
         check_path(p, True)
-        with open(local, "rb") as f:
-            f.seek(offset)
-            self.ftp.storbinary("STOR " + self.path(p), f, blocksize=BLOCK, callback=progress, rest=offset or None)
+        usual, self.ftp.timeout = self.ftp.timeout, PATIENCE   # (the data's connection takes it from here, the answer's has its own)
+        self.ftp.sock.settimeout(PATIENCE)
+        try:
+            with open(local, "rb") as f:
+                f.seek(offset)
+                self.ftp.storbinary("STOR " + self.path(p), f, blocksize=BLOCK, callback=progress, rest=offset or None)
+        finally:
+            self.ftp.timeout = usual
+            if self.ftp.sock:
+                self.ftp.sock.settimeout(usual)
 
     def delete(self, p):
         check_path(p, True)
@@ -338,6 +346,13 @@ class Console:
             c[0] = zlib.crc32(block, c[0])
         self.ftp.retrbinary("RETR " + self.path(p), take, blocksize=BLOCK)
         return c[0]
+
+
+def in_words(e):
+    """What went wrong with a console, for one who does not know what a socket is"""
+    if isinstance(e, (TimeoutError, ConnectionError, EOFError)):
+        return "The PS5 stopped answering. Is it still on, and is it still on your network?"
+    return str(e) or e.__class__.__name__
 
 
 # ---- the PC's side ----
