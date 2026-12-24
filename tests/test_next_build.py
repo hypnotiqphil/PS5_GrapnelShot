@@ -7,6 +7,7 @@ Python scripts in the place of grapnel-next-builder.exe and longshot-game.exe, w
     the other), the record, the settings; a game file lying in the build folder is fine;
   - pressed again: the shaders are not prepared a second time, but for another title the record follows;
   - another tool, or a file gone: they are, and the same programs are the same preparation though some were written twice;
+  - a build of the version before is told from one of this version;
   - what the build program says goes to the player as it is; a shader file with another stamp is refused and never put with the title;
   - the passing files of both programs stay in the build folder;
   - the time left, after a part that was kept and in the first minutes.
@@ -173,6 +174,21 @@ class Build(unittest.TestCase):
         os.remove(self.at("data", "hookshot_pipelines.bin"))
         self.assertEqual((self.go()[0], self.runs()), (0, 3))
         self.assertTrue(self.read("data", "hookshot_pipelines.bin"))
+
+    def test_a_build_of_the_version_before(self):
+        # (told apart, so the window offers the update and not to send it)
+        self.addCleanup(setattr, nb, "version", nb.version)
+        told = lambda: ((nb.finished(self.out) or {"title": {}})["title"].get("version"), nb.made_by_another(self.out))
+        nb.version = lambda: "0.1"
+        self.assertEqual(told(), (None, None))
+        self.assertEqual(self.go()[0], 0)
+        self.assertEqual(told(), ("0.1", None))
+        nb.version = lambda: "0.2"
+        self.assertEqual(told(), ("0.1", "0.1"))
+        self.assertEqual((self.go()[0], self.runs()), (0, 1))   # (updated; the shaders stay)
+        self.assertEqual(told(), ("0.2", None))
+        nb.write_record(self.out, title={"crc32": "00000000", "version": "0.1"})   # (stopped between the title and its shaders: no build)
+        self.assertEqual(told(), (None, None))
 
     def test_what_stops_it(self):
         self.put("", "refuse")

@@ -123,6 +123,7 @@ class Window:
         self.answer = queue.Queue()
         self.console = None          # (address, what answered: on_console)
         self.done = set()
+        self.updating = False   # (the build under way brings one of another version to this one)
         self.page = 0
         self.saved = self.load()
         root.title("%s %s" % (NAME, next_build.version()) if next_build.version() else NAME)
@@ -280,7 +281,7 @@ class Window:
         self.back.config(state="normal" if self.page and not self.busy else "disabled")
         built = self.built()
         text, on = {
-            0: ("Build", bool(self.checked and self.checked[1] and self.checked[0] == self.inputs()) and not self.busy),
+            0: ("Build" if self.other() is None else "Update", bool(self.checked and self.checked[1] and self.checked[0] == self.inputs()) and not self.busy),
             1: ("Stop" if self.busy == "build" else "Next" if built and not self.error else "Go on", True),
             2: ("Stop" if self.busy == "send" else "Send", self.busy == "send" or bool(built and self.console and self.console[1]) and not self.busy),
             3: ("Close", not self.busy)}[self.page]
@@ -292,6 +293,7 @@ class Window:
         if self.page == 0:
             self.done.add(0)
             self.save()
+            self.updating = self.other() is not None
             self.show(1)
             self.build()
         elif self.page == 1:
@@ -311,11 +313,12 @@ class Window:
         return self.nup.get().strip(), os.path.abspath(self.out.get().strip() or ".")
 
     def built(self):
-        """The finished build in the folder: next_build.py's record, its shaders made for this very title"""
-        out = self.inputs()[1]
-        r = next_build.read_record(out)
-        same = r.get("title") and (r.get("shaders") or {}).get("title") == r["title"].get("crc32")
-        return r if same and os.path.isfile(os.path.join(next_build.made(out), next_build.TITLE_ID, "eboot.bin")) else None
+        """The finished build in the folder, made by this version: a new version's window does not send the build of the one before"""
+        return next_build.finished(self.inputs()[1]) if self.other() is None else None
+
+    def other(self):
+        """The version that made the build in the folder, when it is not this one"""
+        return next_build.made_by_another(self.inputs()[1])
 
     def page_game(self):
         self.text(self.body, "Which game file is yours?", "head")
@@ -391,6 +394,11 @@ class Window:
                 row.pack(anchor="w", pady=(int(10 * self.k), 0))
                 tk.Label(row, text="The game is already built in this folder.", font=self.f["bold"], bg=PAPER).pack(side="left")
                 ttk.Button(row, text="Send it to your PS5", command=self.skip_to_send).pack(side="left", padx=int(10 * self.k))
+            elif self.other() is not None:
+                was, now = self.other(), next_build.version()
+                self.text(self.marks, "The game in this folder is from %s. Press Update to bring it to %s. Only what is new is built, which usually takes a "
+                          "few minutes." % ("version " + was if was else "another version", "version " + now if now else "this one"), "bold",
+                          pady=(int(10 * self.k), 0))
 
     def skip_to_send(self):
         self.save()
@@ -411,9 +419,10 @@ class Window:
             return
         built = self.built()
         if self.busy == "build":
-            self.title.config(text="Building your game")
-            self.about.config(text="This takes about half an hour on a PC with six cores and over an hour on a small one. You can use the PC meanwhile: only leave this "
-                              "window open. If you stop, it goes on from there next time.")
+            self.title.config(text="Updating your game" if self.updating else "Building your game")
+            self.about.config(text=("Only what is new in this version is built, which usually takes a few minutes. " if self.updating else
+                                    "This takes about half an hour on a PC with six cores and over an hour on a small one. ") +
+                              "You can use the PC meanwhile: only leave this window open. If you stop, it goes on from there next time.")
         elif self.error:
             self.title.config(text="The build stopped")
             self.result.config(text=self.error, fg=RED if self.error != self.STOPPED else GREY, font=self.f["bold"])

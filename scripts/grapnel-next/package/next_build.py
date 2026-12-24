@@ -285,6 +285,20 @@ def read_record(out):
         return {}
 
 
+def finished(out):
+    """The finished build in the folder, whichever version made it: its record, with the shaders made for this very title; or None"""
+    r = read_record(out)
+    title, shaders = r.get("title") or {}, r.get("shaders") or {}
+    there = title.get("crc32") and shaders.get("title") == title["crc32"] and os.path.isfile(os.path.join(made(out), TITLE_ID, "eboot.bin"))
+    return r if there else None
+
+
+def made_by_another(out):
+    """The version that made the finished build in the folder when it is not this one ("" where it names none); None: this one, or no build"""
+    r = finished(out)
+    return r["title"].get("version", "") if r and r["title"].get("version", "") != version() else None
+
+
 def write_record(out, **what):
     r = read_record(out)
     r.update(what)

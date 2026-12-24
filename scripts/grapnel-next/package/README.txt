@@ -52,7 +52,8 @@ Good to know
 - What this builds comes from your game. Never share it.
 - Your saves stay on the PS5 when you send a new build. A copy of them is put on this PC first, in the build folder under
   ps5\console-saves.
-- A new version: unzip it into a new folder and choose the same build folder as before. Only what changed is built again.
+- A new version: unzip it into a new folder, start it there and press Update. The window remembers your game file and your build folder;
+  keep them. Only what is new is built and sent.
 - To free space on the PC once you play: delete the folder "work" in the build folder.
 - To remove everything from the PC: delete this folder and the build folder. The window's own choices are in %LOCALAPPDATA%\GrapnelNext.
 
