@@ -6,6 +6,7 @@ Everything here runs on Linux (or WSL), and nothing of it is needed to use the p
 | Part of the package | Made by | From |
 |---|---|---|
 | `builder/grapnel-next-builder.exe` | `win-builder.sh` | `builder/crates/ps5-builder` and the crates it uses |
+| `LICENSES/Rust-crates.txt` | `crate-licences.py` | the crates inside the package's three Rust programs, asked of cargo |
 | `prepare/longshot-game.exe`, `longshot_vk.dll` | `win-game.sh`, then `win-prepare.sh` | this source, with the PS5 build's compile commands for the renderer |
 | `prepare/vulkan_radeon.dll` | Grapnel's kit 0.3.3 | Mesa's RADV for the PS5, the same commit as the console's driver |
 | `kit/rust/liblongshot_rs.a` | `rust-ps5/build.sh <tree> <out>` | `game/`, and Rust 1.99.1's own library with `rust-ps5/std-for-freebsd11.patch` |
@@ -25,8 +26,10 @@ Everything here runs on Linux (or WSL), and nothing of it is needed to use the p
 bash scripts/grapnel-next/make/win-game.sh          # the source as committed into ~/grapnel-next/wintree, and the Windows game from it (JOBS=8)
 bash scripts/grapnel-next/make/win-prepare.sh       # the shader preparation from its objects; after a change of the renderer alone: --only renderer
 bash scripts/grapnel-next/make/win-builder.sh       # the build program. Cargo.lock's crates must be there: cargo fetch --locked, once
+python3 -I scripts/grapnel-next/make/crate-licences.py --tree ~/grapnel-next/wintree --cargo ~/grapnel-next/win-tools/cargo-win.sh \
+    --out ~/grapnel-next/win-builder/rust-crates.txt
 python3 -I scripts/grapnel-next/package/make_package.py --version 0.1 --generated ~/grapnel-next/wintree --out ~/grapnel-next/package \
-    --builder ~/grapnel-next/win-builder/grapnel-next-builder.exe --prepare ~/grapnel-next/win-prepare --kit <kit> --rust <liblongshot_rs.a> \
+    --builder ~/grapnel-next/win-builder/grapnel-next-builder.exe --crates ~/grapnel-next/win-builder/rust-crates.txt --prepare ~/grapnel-next/win-prepare --kit <kit> --rust <liblongshot_rs.a> \
     --ffmpeg <ffmpeg> --llvm ~/grapnel-next/win-tools/llvm-mingw --headers ~/grapnel-next/tools-store/tools/headers --python <python> \
     --mingw ~/grapnel-next/win-tools/mingw --name <this PC's user>
 ```

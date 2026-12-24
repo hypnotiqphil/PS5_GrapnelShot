@@ -10,7 +10,7 @@ How each program here was made: app\scripts\grapnel-next\make\README.md.
 
 app\        Longshot's and Next's source. Parts of others are in app\third_party and app\gpu\vk\eden, each with its own licence file.
 builder\    grapnel-next-builder.exe: app\builder\crates\ps5-builder. GPL-3.0-or-later. Rust's standard library (MIT or Apache-2.0) and
-            the crates that app\Cargo.lock names (MIT, Apache-2.0, BSD, ISC, Zlib and other free licences) are inside.
+            crates by others are inside, as in prepare\ and kit\rust: LICENSES\Rust-crates.txt names each with its licence and text.
 prepare\    The shader preparation: Next's own renderer and host (GPL-3.0-or-later) with FFmpeg's libavcodec, libswscale, libswresample
             and libavutil (LGPL-2.1-or-later), dav1d (BSD-2-Clause), LLVM's libc++ and libunwind (Apache-2.0 with LLVM-exception);
             vulkan_radeon.dll: Mesa's RADV for the PS5 (MIT), with MinGW-w64's runtime and winpthreads. Its own texts: prepare\LICENSES.

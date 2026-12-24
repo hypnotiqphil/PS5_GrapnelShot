@@ -211,7 +211,8 @@ def words(a, top):
                       (os.path.join(a.llvm, "LICENSE.TXT"), "LLVM.txt"), (os.path.join(a.python, "LICENSE.txt"), "Python.txt"),
                       (os.path.join(a.prepare, "LICENSES", "COPYING.MinGW-w64-runtime.txt"), "MinGW-w64-runtime.txt"),
                       (os.path.join(a.prepare, "LICENSES", "COPYING.winpthreads.txt"), "winpthreads.txt"),
-                      (os.path.join(a.prepare, "LICENSES", "mesa-license.rst"), "Mesa.txt"), (os.path.join(a.kit, "dav1d", "COPYING"), "dav1d.txt")):
+                      (os.path.join(a.prepare, "LICENSES", "mesa-license.rst"), "Mesa.txt"), (os.path.join(a.kit, "dav1d", "COPYING"), "dav1d.txt"),
+                      (a.crates, "Rust-crates.txt")):
         if not os.path.isfile(src):
             die("no licence text at %s" % src)
         put(src, os.path.join(lic, name))
@@ -261,14 +262,14 @@ def refuse(files, names):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    for n in ("version", "generated", "builder", "prepare", "kit", "rust", "ffmpeg", "llvm", "headers", "python", "mingw", "out"):
+    for n in ("version", "generated", "builder", "crates", "prepare", "kit", "rust", "ffmpeg", "llvm", "headers", "python", "mingw", "out"):
         ap.add_argument("--" + n, required=True)
     ap.add_argument("--root", default=ROOT, help="the checkout whose HEAD is packed")
     ap.add_argument("--name", action="append", default=[], help="a further name no file may hold (this PC's user, its folders)")
     ap.add_argument("--allow-dirty", action="store_true", help="a trial: the changed and new files of the checkout as they are")
     ap.add_argument("--no-zip", action="store_true")
     a = ap.parse_args()
-    for n in ("generated", "builder", "prepare", "kit", "rust", "ffmpeg", "llvm", "headers", "python", "mingw", "out", "root"):
+    for n in ("generated", "builder", "crates", "prepare", "kit", "rust", "ffmpeg", "llvm", "headers", "python", "mingw", "out", "root"):
         setattr(a, n, os.path.abspath(getattr(a, n)))
     if not re.fullmatch(r"\d+\.\d+(\.\d+)?(-[a-z0-9]+)?", a.version):
         die("a version is as 0.1 or 0.1-test2")
