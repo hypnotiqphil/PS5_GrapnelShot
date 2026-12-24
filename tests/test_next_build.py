@@ -9,7 +9,7 @@ Python scripts in the place of grapnel-next-builder.exe and longshot-game.exe, w
   - another tool, or a file gone: they are, and the same programs are the same preparation though some were written twice;
   - what the build program says goes to the player as it is; a shader file with another stamp is refused and never put with the title;
   - the passing files of both programs stay in the build folder;
-  - the time left, after a part that was kept.
+  - the time left, after a part that was kept and in the first minutes.
 
     python3 tests/test_next_build.py
 """
@@ -187,7 +187,7 @@ class Build(unittest.TestCase):
     def test_time_left(self):
         """A build gone on with, on a PC half as fast as the usual one: the kept part goes by at once, and the time left is told by the rest"""
         now, said = [1000.0], []
-        bar = nb.Bar(lambda kind, **what: said.append((now[0], what)), clock=lambda: now[0])
+        bar = nb.Bar(lambda kind, **what: said.append((now[0], what)), clock=lambda: now[0], threads=nb.THREADS // 2)
         done, total = 0.0, nb.GAME_S + nb.SHADERS_S
         while done < total:
             done = min(total, done + (15.0 if done < 300 else 0.5))   # (300 kept seconds in 20)
@@ -201,6 +201,19 @@ class Build(unittest.TestCase):
         for true, told in later:
             self.assertIsNotNone(told)
             self.assertLess(abs(told - true), 0.05 * true + 3)
+
+    def test_time_left_at_first(self):
+        """The usual PC, whose first two minutes end few files (the longest come first): not told as three times too long, and right in the end"""
+        now, said = [0.0], []
+        bar = nb.Bar(lambda kind, **what: said.append((now[0], what["left"])), clock=lambda: now[0], threads=nb.THREADS)
+        done, total = 0.0, nb.GAME_S + nb.SHADERS_S
+        while done < total:
+            done = min(total, done + (0.3 if now[0] < 120 else 1.05))
+            now[0] += 1.0
+            bar.at(done)
+        told = [(now[0] - t, left) for t, left in said if left is not None and t < now[0] - 10]
+        self.assertLess(max(left / true for true, left in told), 1.7)   # (by its speed alone: 3.2)
+        self.assertTrue(all(abs(left - true) < 0.1 * true + 5 for true, left in told if true < now[0] - 400), told[-1])
 
     def test_checks(self):
         p = nb.parts()

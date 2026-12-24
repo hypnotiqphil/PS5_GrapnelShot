@@ -54,7 +54,7 @@ LONGEST_OUT = 90          # (characters: the deepest file a build makes is about
 LONGEST_TOP = 100         # (the same for this program's own folder: its deepest file is 140 below it, make_package.py)
 COMPILED = 2   # (what of the programs is compiled for the PS5's driver: raised when the preparation compiles more, so that a PS5 that has the same
                # programs gets the driver's files again. 2: the pipelines the list names, the mesh programs' own, every compute program's)
-GAME_S, SHADERS_S, FLAT_S = 780.0, 800.0, 500.0   # (each part on the PC this was written on, 12 threads: their shares of the one bar)
+GAME_S, SHADERS_S, FLAT_S, THREADS = 780.0, 800.0, 500.0, 12   # (each part's seconds on the PC this was written on, and its threads: their shares of the bar)
 # (the settings that are about a run on the console, or about the preparation itself, which chooses them: build-next.sh's list)
 NOT_FOR_PREPARE = {"RX_VK_SHOTS", "RX_VK_SHOT_EVERY", "RX_VK_SKIP_FILE", "RX_VK_PRECOMPILE", "RX_VK_PCACHE_FILE", "RX_VK_LOAD"}
 PREPARE_DATA = ("longshot_shaders.bin", "longshot_pipeline_states_shipped.bin", "longshot_romfs.idx", ".longshot_romfs.json", "image.bin")
@@ -317,11 +317,13 @@ def clean_env(work):
 
 class Bar:
     """The one bar over all the parts, and the time left by how fast this PC has been in the last minutes. What a stopped build had done goes
-    by in a moment: that is no measure of the PC, and the counting begins after it"""
+    by in a moment: that is no measure of the PC, and the counting begins after it. The longest files come first and end late, so the first
+    minutes look three times slower than they are: until WINDOW seconds are seen, the PC is partly taken for what its threads say"""
     WINDOW, FIRST, SKIP = 240.0, 30.0, 8.0   # (seconds looked back; seconds before the first word; no PC is this much faster than the usual one)
 
-    def __init__(self, say, flat=False, clock=time.time):
+    def __init__(self, say, flat=False, clock=time.time, threads=None):
         self.say, self.clock, self.last, self.before = say, clock, 0.0, FLAT_S if flat else 0.0
+        self.guess = THREADS / (threads or os.cpu_count() or THREADS)   # (what a usual second takes here)
         self.recent, self.marks, self.hold = [], [], 0.0
 
     def at(self, seconds):
@@ -338,7 +340,8 @@ class Bar:
             self.marks = [m for m in self.marks if now - m[0] <= self.WINDOW] + [(now, done)]
             t, d = self.marks[0]
             if now - t >= self.FIRST and done - d >= 5:
-                left = int((now - t) * (total - done) / (done - d))
+                seen = min(1.0, (now - t) / self.WINDOW) ** 2
+                left = int((total - done) * (seen * (now - t) / (done - d) + (1 - seen) * self.guess))
         self.say("progress", overall=min(1.0, done / total), left=left)
 
 
