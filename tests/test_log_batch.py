@@ -55,7 +55,9 @@ ENV = {"sync": {"HOS_LOG_SYNC": "1"}}
 
 def log_block(source):
     """From the queue's first line to the other platforms' stand-ins, whatever guard or comment is above it"""
-    return between(source, "static SRWLOCK log_lock", "\n#else\nstatic int log_queue(")
+    # (Grapnel Shot Next's has the console's older queue in between, another platform's stand-in too)
+    end = "\n#elif defined(__PROSPERO__)\n#include <pthread.h>"
+    return between(source, "static SRWLOCK log_lock", end if end in source else "\n#else\nstatic int log_queue(")
 
 
 def main():
@@ -75,7 +77,9 @@ def main():
     # Pause with log_lock held, after the old crash recheck and before the queue admission.
     enqueue = "        log_q[(log_head + log_count) % 2048] = s;"
     gated_block = block.replace(enqueue, "        pause_producer(&pause_enqueue);\n" + enqueue, 1)
-    fixture = template.replace("/* ACTUAL_WAIT */", waits).replace("/* ACTUAL_LOG */", gated_block)
+    # (what the waits say when one took long: Grapnel Shot Next's)
+    WAIT_NEEDS = "static int64_t hos_now_ns(void) { return (int64_t)GetTickCount64() * 1000000; }\nstatic void hos_log(const char *fmt, ...) { (void)fmt; }\nstatic void *hos_self(void) { return NULL; }\nstatic void hos_thread_name_copy(void *t, char *out, size_t n) { (void)t, (void)out, (void)n; }\n"
+    fixture = template.replace("/* ACTUAL_WAIT */", (WAIT_NEEDS if "hos_now_ns(" in waits else "") + waits).replace("/* ACTUAL_LOG */", gated_block)
     # (what an older hos_thread.c lacks: its case fails as such rather than the fixture not building)
     features = ["-DLOG_CRASH=%d" % crash_begin,
                 "-DLOG_CLOSE=%d" % ("static void log_close(" in block),
