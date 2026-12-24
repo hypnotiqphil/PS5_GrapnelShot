@@ -3,8 +3,8 @@
   Grapnel Shot Next
 </h1>
 
-<p align="center"><b>The Legend of Zelda: Ocarina of Time (Nintendo Switch 2 Edition), running on a jailbroken PS5.</b><br>
-Your own PC makes it, from your own copy of the game. No emulator.</p>
+<p align="center"><b>Longshot's recompilation of a classic console game, running natively on a jailbroken PS5.</b><br>
+Your own PC makes it, from your own copy of the game. No emulator, and no game files here.</p>
 
 > [!NOTE]
 > **Grapnel Shot Next takes the place of Grapnel Shot**, whose last version was 0.2.7. It is made anew from Longshot 4.1. On the PS5 it is
@@ -14,7 +14,8 @@ Your own PC makes it, from your own copy of the game. No emulator.</p>
 
 - **A PS5 with a jailbreak**: kstuff, an ELF loader, [ShadowMountPlus](https://github.com/drakmor/ShadowMountPlus) 1.7beta3 or later, and
   36 GB of free storage. It was made on a standard PS5; nobody has tried a PS5 Pro yet.
-- **Your own copy of the game** with its update v131072, as one `.nup` file. This page does not say how to get one.
+- **Your own copy of the game**, *The Legend of Zelda: Ocarina of Time, Nintendo Switch 2 Edition*, with its update v131072, as one `.nup`
+  file. This page does not say how to get one.
 - **A PC with Windows 10 or 11**, from about 2015 or later, with 8 GB of memory (16 is better) and 20 GB of free disk space. Nothing gets
   installed.
 
@@ -57,7 +58,8 @@ Measured on a standard PS5 in December 2026:
 **Too slow for you?** Pause the game, *System*, *Longshot Options*, *Upscaler*: **MAKO** is the fastest. The render resolution is in the first
 menu too, under *Settings*.
 
-Kokiri Forest, the Deku Tree, Hyrule Field and Castle Town have been played. Later parts of the game have not been tried yet.
+Kokiri Forest, the Deku Tree, Hyrule Field and Castle Town have been played, for up to half an hour at a time. Later parts of the game have
+not been tried yet.
 
 ## If something goes wrong
 
