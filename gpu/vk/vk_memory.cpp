@@ -219,6 +219,15 @@ struct GuestPool {
         }
         return -1;
     }
+    /// The addresses round a, which a pool holds, that holding(pools, ., 1) finds that same pool for: [from, until). The pools overlap,
+    /// if only by their alignment (16 KB on the PS5, where the game's own is 4): from the next one's start on, that one is found
+    static std::pair<uint64_t, uint64_t> found_for(const std::vector<GuestPool>& pools, uint64_t a) {
+        const auto next = std::upper_bound(pools.begin(), pools.end(), a, [](uint64_t v, const GuestPool& p) { return v < p.lo; });
+        uint32_t i = (uint32_t)(next - pools.begin() - 1);
+        uint64_t from = pools[i].lo;
+        for (; pools[i].hi <= a; i = pools[i].outer) from = std::max(from, pools[i].hi);   // (inside it, and over before a)
+        return {from, next == pools.end() ? pools[i].hi : std::min(pools[i].hi, next->lo)};
+    }
     /// Whether a pool overlaps [a, b)
     static bool overlapping(const std::vector<GuestPool>& pools, uint64_t a, uint64_t b) {
         const auto at = std::lower_bound(pools.begin(), pools.end(), b, [](const GuestPool& p, uint64_t v) { return p.lo < v; });
@@ -6350,18 +6359,23 @@ static bool game_pool_of(uint64_t gpu, uint64_t& lo, uint64_t& hi) {   // (pools
 bool guest_span_covers(uint64_t gpu, uint64_t lo, uint64_t hi, uint64_t cached_gen, uint64_t gen) {
     return cached_gen == gen && lo < hi && gpu >= lo && gpu < hi;
 }
-struct GuestSpan { uint64_t lo = 1, hi = 0, gen = 0; };
+/// The pool last found [lo, hi), and the addresses it is the one for [from, until). (Its whole span was taken for these: on the
+/// PS5 the end of a table's one list, aligned, was past the next one's start, and that one was bound for 4 or 8 KB of its 400.
+/// What a program wrote past them was dropped: plants cut in Kokiri Forest gave their rupee and stayed, by where the lists lay)
+struct GuestSpan { uint64_t lo = 1, hi = 0, gen = 0, from = 1, until = 0; };
 thread_local GuestSpan guest_span;
 bool guest_span_cached(uint64_t gpu, uint64_t* lo, uint64_t* hi) {
     if (gpu >= (1ull << 40)) return false;
     const uint64_t gen = guest_pools_gen.load(std::memory_order_relaxed);
-    if (!guest_span_covers(gpu, guest_span.lo, guest_span.hi, guest_span.gen, gen)) return false;
+    if (!guest_span_covers(gpu, guest_span.from, guest_span.until, guest_span.gen, gen)) return false;
     *lo = guest_span.lo;
     *hi = guest_span.hi;
     return true;
 }
-void guest_span_store(uint64_t lo, uint64_t hi) {   // (pools_mu held: the generation matches the table just read)
-    guest_span = {lo, hi, guest_pools_gen.load(std::memory_order_relaxed)};
+/// What game_pool_of found for gpu, kept (pools_mu held: the generation matches the table just read)
+void guest_span_store(uint64_t gpu, uint64_t lo, uint64_t hi) {
+    const auto [from, until] = GuestPool::found_for(guest_pools, gpu);
+    guest_span = {lo, hi, guest_pools_gen.load(std::memory_order_relaxed), from, until};
 }
 uint64_t gpu_pool_end(uint64_t gpu) {
     uint64_t lo, hi;
@@ -6370,7 +6384,7 @@ uint64_t gpu_pool_end(uint64_t gpu) {
     if (guest_span_cached(gpu, &lo, &hi)) return hi;
     std::lock_guard lk(pools_mu);
     if (game_pool_of(gpu, lo, hi)) {
-        guest_span_store(lo, hi);
+        guest_span_store(gpu, lo, hi);
         return hi;
     }
     const Pool* p = pool_of(gpu, 1);
@@ -6381,7 +6395,7 @@ uint64_t gpu_pool_start(uint64_t gpu) {   // (EvilOOT) where it begins
     if (guest_span_cached(gpu, &lo, &hi)) return lo;
     std::lock_guard lk(pools_mu);
     if (game_pool_of(gpu, lo, hi)) {
-        guest_span_store(lo, hi);
+        guest_span_store(gpu, lo, hi);
         return lo;
     }
     const Pool* p = pool_of(gpu, 1);
