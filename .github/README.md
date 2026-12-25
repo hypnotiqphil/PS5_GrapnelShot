@@ -14,6 +14,10 @@ Your own PC makes it, from your own copy of the game. No emulator, and no game f
 
 - **A PS5 with a jailbreak**: kstuff, an ELF loader, [ShadowMountPlus](https://github.com/drakmor/ShadowMountPlus) 1.7beta3 or later, and
   36 GB of free storage. It was made on a standard PS5; nobody has tried a PS5 Pro yet.
+  - **On system 14.00 or later** (on the PS5: *Settings*, *System*, *System Software*, *Console Information*) you need newer tools:
+    ShadowMountPlus **1.7beta13a** or later, a kstuff made for your version (kstuff-lite 1.11 and kstuff-ng 1.05 stop at 13.60), and an FTP
+    server you start on the PS5 yourself, on port 2121: the one in this program does not start there. Next is not proven on 14.x yet: one
+    player on 14.40 could not start it.
 - **Your own copy of the game**, *The Legend of Zelda: Ocarina of Time, Nintendo Switch 2 Edition*, with its update v131072, as one `.nup`
   file. This page does not say how to get one.
 - **A PC with Windows 10 or 11**, from about 2015 or later, with 8 GB of memory (16 is better) and 20 GB of free disk space. Nothing gets
@@ -70,9 +74,10 @@ not been tried yet.
 | "files are missing or changed" | An antivirus took some away. Tell it to allow the folder, then unzip the download again. |
 | Your game file is refused | It must be the Switch 2 Edition with the update v131072. The program says what it found instead. |
 | The build stops | Press **Go on**: it goes on where it stopped. If it stops at the same place again, press **Copy a report**. |
-| "The PS5 did not answer" | Is the jailbreak started, and are the PC and the PS5 on the same network? Look at the address again. |
+| "The PS5 did not answer" | Is the jailbreak started, and are the PC and the PS5 on the same network? Look at the address again. On system 14.00 or later, start an FTP server on the PS5 first (port 2121). |
 | The send stops | Close the game on the PS5, then press **Send** again: what arrived is not sent twice. |
 | The game is not on the home screen | Start ShadowMountPlus on the PS5 again. |
+| "Please wait..." and back to the home screen | That is the PS5's own loading screen: most likely the jailbreak did not let the game start. Start kstuff again, then ShadowMountPlus, and try another homebrew title. On system 14.00 or later you need newer versions of both: see [What you need](#what-you-need). |
 | The game itself has a problem | In the program's last step press **Get the PS5's logs**: one zip file, without your saves. |
 
 For help, open an [issue](https://github.com/hypnotiqphil/PS5_GrapnelShot/issues) and add the report or the logs. Please do not ask Longshot
